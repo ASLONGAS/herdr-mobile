@@ -102,12 +102,21 @@ function parseCleanTranscript(raw: string): Block[] {
       continue;
     }
 
-    const fenceMatch = trimmed.match(/^```([\w.+-]*)\s*$/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || undefined;
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([^\s`~]*)/);
+    if (fenceMatch && !(fenceMatch[1][0] === '`' && trimmed.slice(fenceMatch[1].length).includes('`'))) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2] || undefined;
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+      while (i < lines.length) {
+        const closeTrim = lines[i].trim();
+        if (
+          closeTrim.length >= fenceLen &&
+          [...closeTrim].every((ch) => ch === fenceChar)
+        ) {
+          break;
+        }
         codeLines.push(lines[i]);
         i++;
       }

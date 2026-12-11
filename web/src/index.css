@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
+@import "katex/dist/katex.min.css";
 
 @layer base {
   :root {
@@ -124,4 +125,104 @@
 .xterm-viewport::-webkit-scrollbar-thumb {
   background-color: rgba(255, 255, 255, 0.15);
   border-radius: 9999px;
+}
+
+/* GitHub Dark syntax highlighting for rehype-highlight code blocks */
+.hljs {
+  color: #e4e4e7;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #71717a;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-template-tag {
+  color: #f472b6;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__ {
+  color: #fbbf24;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: #c084fc;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string,
+.hljs-attribute {
+  color: #34d399;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-tag .hljs-attr,
+.hljs-attr {
+  color: #7dd3fc;
+}
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link,
+.hljs-meta,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: #60a5fa;
+}
+.hljs-tag,
+.hljs-name {
+  color: #4ade80;
+}
+.hljs-params,
+.hljs-property {
+  color: #e4e4e7;
+}
+.hljs-addition {
+  color: #86efac;
+  background-color: rgba(16, 185, 129, 0.14);
+}
+.hljs-deletion {
+  color: #fda4af;
+  background-color: rgba(244, 63, 94, 0.14);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+
+/* KaTeX mobile overflow protection */
+.katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+/* Task list items without redundant bullet markers */
+.md-content ul.contains-task-list {
+  list-style: none;
+  padding-left: 0.25rem;
+}
+.md-content li.task-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.md-content li.task-list-item > input[type="checkbox"] {
+  margin-top: 0.35rem;
+  height: 0.95rem;
+  width: 0.95rem;
+  flex-shrink: 0;
+  accent-color: #10b981;
+  border-radius: 0.25rem;
 }
