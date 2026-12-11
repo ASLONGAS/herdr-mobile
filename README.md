@@ -17,6 +17,7 @@ Mobile-first PWA & web terminal for **[Herdr](https://herdr.dev/)** — brings a
 - **Inline Image Rendering & Upload** — renders Copilot CLI / agent-generated images inline with a tap-to-zoom lightbox, and lets you upload phone screenshots directly into prompts
 - **3 View Modes** — **Chat** (mobile default), **Term** (live single-pane ANSI with `Fit`/`Wide` scroll), and **TUI** (real ConPTY `herdr` TUI & `Shell` with native mobile command bar)
 - **1-Tap Session Launcher** — create tabs/workspaces and launch Claude Code, Codex CLI, Copilot CLI, or Shell in any repo folder from your phone
+- **Multi-Machine SSH Support** — automatically discovers saved Herdr SSH machines (e.g. `Local` + remote GPU/Linux servers) with a 1-tap switcher powered by persistent SSH socket forwarding
 - **Persistent DevTunnel + iPhone PWA** — saves your tunnel ID in `~/.herdr-web/tunnel.json` so your HTTPS URL and iPhone Home Screen shortcut stay the same across restarts
 
 ## Install & Run

@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
+import { RefreshCw, Server, Terminal as TerminalIcon } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -14,6 +14,8 @@ export interface RawTuiHandle {
 interface RawTuiViewProps {
   fontSize: number;
   ptyAvailable: boolean;
+  machineId: string;
+  machineLabel: string;
 }
 
 type PtyMode = 'herdr' | 'shell';
@@ -51,7 +53,7 @@ function isMobileViewport(): boolean {
 }
 
 export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function RawTuiView(
-  { fontSize, ptyAvailable },
+  { fontSize, ptyAvailable, machineId, machineLabel },
   ref
 ) {
   const [cmdMode, setCmdMode] = useState<PtyMode>('herdr');
@@ -216,7 +218,11 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
     setStatus('connecting');
     setStatusDetail('');
 
-    const ws = new WebSocket(getWsUrl(`/ws/pty?cols=${cols}&rows=${rows}&cmd=${cmdMode}`));
+    const ws = new WebSocket(
+      getWsUrl(
+        `/ws/pty?cols=${cols}&rows=${rows}&cmd=${cmdMode}&machine=${encodeURIComponent(machineId)}`
+      )
+    );
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -271,7 +277,7 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
         wsRef.current = null;
       }
     };
-  }, [cmdMode, reconnectSeq, ptyAvailable, measured, syncTerminalSize]);
+  }, [cmdMode, machineId, reconnectSeq, ptyAvailable, measured, syncTerminalSize]);
 
   const statusDot =
     status === 'connected'
@@ -320,6 +326,15 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
               Shell
             </button>
           </div>
+
+          {machineId !== 'local' && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
+              <Server className="h-3 w-3 text-sky-300" />
+              <span className="max-w-[140px] truncate">
+                {machineLabel} · {cmdMode === 'herdr' ? 'Herdr TUI' : 'Shell'}
+              </span>
+            </span>
+          )}
 
           <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-400">
             <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`} title={statusText} />

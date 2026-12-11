@@ -4,6 +4,7 @@ import type {
   CreateSessionResponse,
   FoldersResponse,
   HealthResponse,
+  MachinesResponse,
   SnapshotResponse,
   TunnelStatus,
   UploadImageResponse,
@@ -63,9 +64,18 @@ export function getWsUrl(path: string): string {
   return `${proto}//${window.location.host}${path}`;
 }
 
+function withMachine(path: string, machine?: string): string {
+  if (!machine) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}machine=${encodeURIComponent(machine)}`;
+}
+
 export const api = {
   health: () => request<HealthResponse>('/api/health'),
-  snapshot: () => request<SnapshotResponse>('/api/snapshot'),
+  getMachines: () => request<MachinesResponse>('/api/machines'),
+  snapshot: (machine?: string) => request<SnapshotResponse>(withMachine('/api/snapshot', machine)),
+  getSnapshot: (machine?: string) =>
+    request<SnapshotResponse>(withMachine('/api/snapshot', machine)),
   getTunnel: () => request<TunnelStatus>('/api/tunnel'),
   startTunnel: (anonymous = false) =>
     request<TunnelStatus>('/api/tunnel/start', {
@@ -77,42 +87,64 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
-  sendPrompt: (paneId: string, text: string, useAgentPrompt?: boolean) =>
-    request<{ ok: boolean; method?: string }>(`/api/pane/${encodeURIComponent(paneId)}/prompt`, {
-      method: 'POST',
-      body: JSON.stringify({ text, useAgentPrompt }),
-    }),
-  sendKeys: (paneId: string, keys: string[]) =>
-    request<{ ok: boolean }>(`/api/pane/${encodeURIComponent(paneId)}/keys`, {
+  sendPrompt: (paneId: string, text: string, useAgentPrompt?: boolean, machine?: string) =>
+    request<{ ok: boolean; method?: string }>(
+      withMachine(`/api/pane/${encodeURIComponent(paneId)}/prompt`, machine),
+      {
+        method: 'POST',
+        body: JSON.stringify({ text, useAgentPrompt }),
+      }
+    ),
+  sendKeys: (paneId: string, keys: string[], machine?: string) =>
+    request<{ ok: boolean }>(withMachine(`/api/pane/${encodeURIComponent(paneId)}/keys`, machine), {
       method: 'POST',
       body: JSON.stringify({ keys }),
     }),
-  sendText: (paneId: string, text: string) =>
-    request<{ ok: boolean }>(`/api/pane/${encodeURIComponent(paneId)}/text`, {
+  sendText: (paneId: string, text: string, machine?: string) =>
+    request<{ ok: boolean }>(withMachine(`/api/pane/${encodeURIComponent(paneId)}/text`, machine), {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
-  focusPane: (paneId: string) =>
-    request<{ ok: boolean }>(`/api/pane/${encodeURIComponent(paneId)}/focus`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    }),
-  splitPane: (paneId: string, opts?: { direction?: 'right' | 'down'; cwd?: string; focus?: boolean }) =>
-    request<{ ok: boolean; paneId?: string }>(`/api/pane/${encodeURIComponent(paneId)}/split`, {
-      method: 'POST',
-      body: JSON.stringify(opts ?? {}),
-    }),
-  closePane: (paneId: string) =>
-    request<{ ok: boolean }>(`/api/pane/${encodeURIComponent(paneId)}/close`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    }),
-  createTab: (opts?: { workspaceId?: string; cwd?: string; label?: string; focus?: boolean }) =>
+  focusPane: (paneId: string, machine?: string) =>
+    request<{ ok: boolean }>(
+      withMachine(`/api/pane/${encodeURIComponent(paneId)}/focus`, machine),
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
+  splitPane: (
+    paneId: string,
+    opts?: { direction?: 'right' | 'down'; cwd?: string; focus?: boolean },
+    machine?: string
+  ) =>
+    request<{ ok: boolean; paneId?: string }>(
+      withMachine(`/api/pane/${encodeURIComponent(paneId)}/split`, machine),
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {}),
+      }
+    ),
+  closePane: (paneId: string, machine?: string) =>
+    request<{ ok: boolean }>(
+      withMachine(`/api/pane/${encodeURIComponent(paneId)}/close`, machine),
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
+  createTab: (opts?: {
+    workspaceId?: string;
+    cwd?: string;
+    label?: string;
+    focus?: boolean;
+    machine?: string;
+  }) =>
     request<{ ok: boolean; tabId?: string; paneId?: string }>('/api/tab/create', {
       method: 'POST',
       body: JSON.stringify(opts ?? {}),
     }),
-  createWorkspace: (opts?: { cwd?: string; label?: string; focus?: boolean }) =>
+  createWorkspace: (opts?: { cwd?: string; label?: string; focus?: boolean; machine?: string }) =>
     request<{ ok: boolean; workspaceId?: string; tabId?: string; paneId?: string }>(
       '/api/workspace/create',
       {
@@ -120,12 +152,18 @@ export const api = {
         body: JSON.stringify(opts ?? {}),
       }
     ),
-  startAgent: (opts: { paneId: string; kind: string; name?: string; args?: string[] }) =>
+  startAgent: (opts: {
+    paneId: string;
+    kind: string;
+    name?: string;
+    args?: string[];
+    machine?: string;
+  }) =>
     request<{ ok: boolean }>('/api/agent/start', {
       method: 'POST',
       body: JSON.stringify(opts),
     }),
-  getFolders: () => request<FoldersResponse>('/api/folders'),
+  getFolders: (machine?: string) => request<FoldersResponse>(withMachine('/api/folders', machine)),
   createSession: (opts: CreateSessionRequest) =>
     request<CreateSessionResponse>('/api/session/create', {
       method: 'POST',

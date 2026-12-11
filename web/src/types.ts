@@ -69,6 +69,21 @@ export interface HealthResponse {
   authRequired: boolean;
 }
 
+export interface MachineSummary {
+  id: string; // 'local' or remote machine id
+  label: string; // 'Local', 'gpu', etc.
+  target?: string;
+  session?: string;
+  isLocal: boolean;
+  connected: boolean;
+  connecting: boolean;
+  error?: string | null;
+}
+
+export interface MachinesResponse {
+  machines: MachineSummary[];
+}
+
 export interface SnapshotResponse {
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
@@ -163,6 +178,7 @@ export interface FoldersResponse {
 export type CreateSessionAgentKind = 'claude' | 'codex' | 'copilot' | 'shell';
 
 export interface CreateSessionRequest {
+  machine?: string;
   mode: 'tab' | 'workspace' | 'split';
   workspaceId?: string;
   targetPaneId?: string;
@@ -193,13 +209,19 @@ export interface PaneOutput {
 
 export type HerdrServerMessage =
   | {
+      type: 'machines';
+      machines: MachineSummary[];
+    }
+  | {
       type: 'snapshot';
+      machineId?: string;
       snapshot: HerdrSnapshot | null;
       previews: Record<string, string>;
       connected: boolean;
     }
   | {
       type: 'pane_output';
+      machineId?: string;
       paneId: string;
       ansi: string;
       clean: string;
@@ -210,21 +232,31 @@ export type HerdrServerMessage =
     }
   | {
       type: 'status';
+      machineId?: string;
       herdrConnected: boolean;
+      connecting?: boolean;
       tunnelUrl: string | null;
       error?: string;
     }
   | {
       type: 'error';
+      machineId?: string;
       message: string;
     };
 
 export type HerdrClientMessage =
-  | { type: 'subscribe_pane'; paneId: string | null; lines?: number }
-  | { type: 'refresh_snapshot' }
-  | { type: 'pane_keys'; paneId: string; keys: string[] }
-  | { type: 'pane_text'; paneId: string; text: string }
-  | { type: 'pane_prompt'; paneId: string; text: string; useAgentPrompt?: boolean };
+  | { type: 'select_machine'; machineId: string }
+  | { type: 'subscribe_pane'; machineId?: string; paneId: string | null; lines?: number }
+  | { type: 'refresh_snapshot'; machineId?: string }
+  | { type: 'pane_keys'; machineId?: string; paneId: string; keys: string[] }
+  | { type: 'pane_text'; machineId?: string; paneId: string; text: string }
+  | {
+      type: 'pane_prompt';
+      machineId?: string;
+      paneId: string;
+      text: string;
+      useAgentPrompt?: boolean;
+    };
 
 export type PtyServerMessage =
   | { type: 'output'; data: string }

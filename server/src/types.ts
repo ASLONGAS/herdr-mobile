@@ -150,6 +150,23 @@ export interface IHerdrClient {
   off(event: 'disconnected', listener: (err?: Error) => void): this;
 }
 
+export interface MachineSummary {
+  id: string; // 'local' or machine id/label
+  label: string;
+  target?: string;
+  session?: string;
+  isLocal: boolean;
+  connected: boolean;
+  connecting: boolean;
+  error?: string | null;
+}
+
+export interface FolderEntry {
+  path: string;
+  name: string;
+  active: boolean;
+}
+
 export interface TunnelStatus {
   running: boolean;
   url: string | null;

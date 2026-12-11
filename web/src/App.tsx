@@ -11,6 +11,7 @@ import {
   PanelLeft,
   Plus,
   Rows2,
+  Server,
   Sparkles,
   Terminal,
   Trash2,
@@ -165,17 +166,29 @@ export function App() {
   const {
     socketState,
     herdrConnected,
+    machines,
+    activeMachineId,
+    machineConnecting,
+    machineError,
     snapshot,
     previews,
     paneOutputs,
     tunnelUrl,
     lastError,
+    selectMachine,
     subscribePane,
     refreshSnapshot,
     sendKeys,
     sendText,
     sendPrompt,
   } = useHerdrSocket(healthChecked && !authRequired);
+
+  const activeMachine = useMemo(
+    () => machines.find((m) => m.id === activeMachineId) ?? null,
+    [machines, activeMachineId]
+  );
+  const activeMachineLabel =
+    activeMachine?.label ?? (activeMachineId === 'local' ? 'Local' : activeMachineId);
 
   const tunnelActive = Boolean(tunnelUrl || tunnelStatus?.running);
 
@@ -374,6 +387,21 @@ export function App() {
     }
   }, [notificationsEnabled, notificationsSupported, showToast]);
 
+  const handleSelectMachine = useCallback(
+    (machineId: string) => {
+      const switching = machineId !== activeMachineId;
+      selectMachine(machineId);
+      if (switching) {
+        pendingPaneRef.current = null;
+        prevStatusesRef.current = new Map();
+        setSelectedPaneId(null);
+        setLightboxIndex(null);
+        setMobileScreen('list');
+      }
+    },
+    [activeMachineId, selectMachine]
+  );
+
   const handleSelectPane = useCallback((paneId: string) => {
     setSelectedPaneId(paneId);
     setMobileScreen('session');
@@ -404,19 +432,25 @@ export function App() {
     if (!activePane) return;
     setMenuOpen(false);
     try {
-      await api.focusPane(activePane.pane_id);
-      showToast('Focused on desktop');
+      await api.focusPane(activePane.pane_id, activeMachineId);
+      showToast(
+        activeMachineId !== 'local' ? `Focused on ${activeMachineLabel}` : 'Focused on desktop'
+      );
     } catch {
       showToast('Failed to focus pane');
     }
-  }, [activePane, showToast]);
+  }, [activePane, activeMachineId, activeMachineLabel, showToast]);
 
   const handleSplitQuick = useCallback(
     async (direction: 'right' | 'down') => {
       if (!activePane) return;
       setMenuOpen(false);
       try {
-        const res = await api.splitPane(activePane.pane_id, { direction, focus: true });
+        const res = await api.splitPane(
+          activePane.pane_id,
+          { direction, focus: true },
+          activeMachineId
+        );
         refreshSnapshot();
         if (res.paneId) {
           setSelectedPaneId(res.paneId);
@@ -426,21 +460,21 @@ export function App() {
         showToast('Failed to split pane');
       }
     },
-    [activePane, refreshSnapshot, showToast]
+    [activePane, activeMachineId, refreshSnapshot, showToast]
   );
 
   const handleClosePane = useCallback(async () => {
     if (!activePane) return;
     setMenuOpen(false);
     try {
-      await api.closePane(activePane.pane_id);
+      await api.closePane(activePane.pane_id, activeMachineId);
       refreshSnapshot();
       setMobileScreen('list');
       showToast('Pane closed');
     } catch {
       showToast('Failed to close pane');
     }
-  }, [activePane, refreshSnapshot, showToast]);
+  }, [activePane, activeMachineId, refreshSnapshot, showToast]);
 
   const handleSendPrompt = useCallback(
     async (text: string) => {
@@ -516,9 +550,14 @@ export function App() {
           selectedPaneId={selectedPaneId}
           socketState={socketState}
           herdrConnected={herdrConnected}
+          machines={machines}
+          activeMachineId={activeMachineId}
+          machineConnecting={machineConnecting}
+          machineError={machineError}
           tunnelActive={tunnelActive}
           notificationsEnabled={notificationsEnabled}
           notificationsSupported={notificationsSupported}
+          onSelectMachine={handleSelectMachine}
           onSelectPane={handleSelectPane}
           onOpenTunnel={() => setTunnelModalOpen(true)}
           onOpenNewModal={() => setNewModalOpen(true)}
@@ -570,6 +609,12 @@ export function App() {
                   <h2 className="truncate text-[14.5px] font-semibold tracking-tight text-zinc-100">
                     {viewMode === 'tui' ? 'Herdr TUI' : activeTitle}
                   </h2>
+                  {activeMachineId !== 'local' && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300">
+                      <Server className="h-2.5 w-2.5 shrink-0" />
+                      <span className="max-w-[72px] truncate">{activeMachineLabel}</span>
+                    </span>
+                  )}
                 </div>
                 {viewMode !== 'tui' && (activeFolder || activeStatus) && (
                   <p className="truncate text-[11px] text-zinc-500">
@@ -752,7 +797,13 @@ export function App() {
         {/* Active View Content */}
         <div className="relative min-h-0 flex-1 overflow-hidden">
           {viewMode === 'tui' ? (
-            <RawTuiView ref={rawTuiRef} fontSize={fontSize} ptyAvailable={ptyAvailable} />
+            <RawTuiView
+              ref={rawTuiRef}
+              fontSize={fontSize}
+              ptyAvailable={ptyAvailable}
+              machineId={activeMachineId}
+              machineLabel={activeMachineLabel}
+            />
           ) : activePane ? (
             viewMode === 'clean' ? (
               <CleanReaderView
@@ -837,6 +888,8 @@ export function App() {
 
       <NewSessionModal
         open={newModalOpen}
+        machineId={activeMachineId}
+        machineLabel={activeMachineLabel}
         activePane={activePane}
         workspaces={snapshot?.workspaces ?? []}
         onClose={() => setNewModalOpen(false)}

@@ -5,6 +5,7 @@ import type {
   HerdrClientMessage,
   HerdrServerMessage,
   HerdrSnapshot,
+  MachineSummary,
   PaneOutput,
 } from '../types';
 
@@ -45,11 +46,16 @@ export type SocketState = 'connecting' | 'connected' | 'reconnecting';
 export interface UseHerdrSocketResult {
   socketState: SocketState;
   herdrConnected: boolean;
+  machines: MachineSummary[];
+  activeMachineId: string;
+  machineConnecting: boolean;
+  machineError: string | null;
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
   paneOutputs: Record<string, PaneOutput>;
   tunnelUrl: string | null;
   lastError: string | null;
+  selectMachine: (machineId: string) => void;
   subscribePane: (paneId: string | null, lines?: number) => void;
   refreshSnapshot: () => void;
   sendKeys: (paneId: string, keys: string[]) => Promise<void>;
@@ -60,6 +66,10 @@ export interface UseHerdrSocketResult {
 export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   const [socketState, setSocketState] = useState<SocketState>('connecting');
   const [herdrConnected, setHerdrConnected] = useState(false);
+  const [machines, setMachines] = useState<MachineSummary[]>([]);
+  const [activeMachineId, setActiveMachineId] = useState<string>('local');
+  const [machineConnecting, setMachineConnecting] = useState(false);
+  const [machineError, setMachineError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<HerdrSnapshot | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [paneOutputs, setPaneOutputs] = useState<Record<string, PaneOutput>>({});
@@ -69,6 +79,8 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
+  const activeMachineIdRef = useRef<string>('local');
+  const machinesRef = useRef<MachineSummary[]>([]);
   const subscribedRef = useRef<{ paneId: string | null; lines?: number }>({
     paneId: null,
     lines: 400,
@@ -81,6 +93,20 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       return true;
     }
     return false;
+  }, []);
+
+  const fetchMachinesFallback = useCallback(() => {
+    api
+      .getMachines()
+      .then((res) => {
+        if (Array.isArray(res?.machines) && res.machines.length > 0) {
+          machinesRef.current = res.machines;
+          setMachines(res.machines);
+        }
+      })
+      .catch(() => {
+        // WS will deliver machines list
+      });
   }, []);
 
   const connect = useCallback(() => {
@@ -105,16 +131,32 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       retryCountRef.current = 0;
       setSocketState('connected');
       setLastError(null);
+      const mid = activeMachineIdRef.current;
+      if (mid !== 'local') {
+        ws.send(
+          JSON.stringify({
+            type: 'select_machine',
+            machineId: mid,
+          } satisfies HerdrClientMessage)
+        );
+      }
       if (subscribedRef.current.paneId) {
         ws.send(
           JSON.stringify({
             type: 'subscribe_pane',
+            machineId: mid,
             paneId: subscribedRef.current.paneId,
             lines: subscribedRef.current.lines ?? 400,
           } satisfies HerdrClientMessage)
         );
       }
-      ws.send(JSON.stringify({ type: 'refresh_snapshot' } satisfies HerdrClientMessage));
+      ws.send(
+        JSON.stringify({
+          type: 'refresh_snapshot',
+          machineId: mid,
+        } satisfies HerdrClientMessage)
+      );
+      fetchMachinesFallback();
     };
 
     ws.onmessage = (event) => {
@@ -126,13 +168,36 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       }
 
       switch (msg.type) {
-        case 'snapshot':
+        case 'machines': {
+          const list = Array.isArray(msg.machines) ? msg.machines : [];
+          machinesRef.current = list;
+          setMachines(list);
+          const active = list.find((m) => m.id === activeMachineIdRef.current);
+          if (active) {
+            setMachineConnecting(Boolean(active.connecting));
+            setMachineError(active.error ?? null);
+            setHerdrConnected(Boolean(active.connected));
+          }
+          break;
+        }
+        case 'snapshot': {
+          const msgMachineId = msg.machineId ?? 'local';
+          if (msgMachineId !== activeMachineIdRef.current) return;
           setSnapshot(msg.snapshot);
           setPreviews(msg.previews ?? {});
           setHerdrConnected(Boolean(msg.connected));
-          if (msg.connected) setLastError(null);
+          if (msg.connected || msg.snapshot) {
+            setMachineConnecting(false);
+          }
+          if (msg.connected) {
+            setLastError(null);
+            setMachineError(null);
+          }
           break;
-        case 'pane_output':
+        }
+        case 'pane_output': {
+          const msgMachineId = msg.machineId ?? 'local';
+          if (msgMachineId !== activeMachineIdRef.current) return;
           setPaneOutputs((prev) => {
             const current = prev[msg.paneId];
             const prevInline = current?.inlineImages ?? [];
@@ -164,15 +229,37 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
             };
           });
           break;
-        case 'status':
+        }
+        case 'status': {
+          if (msg.tunnelUrl !== undefined) {
+            setTunnelUrl(msg.tunnelUrl ?? null);
+          }
+          if (msg.machineId && msg.machineId !== activeMachineIdRef.current) return;
           setHerdrConnected(Boolean(msg.herdrConnected));
-          setTunnelUrl(msg.tunnelUrl ?? null);
-          if (msg.error) setLastError(msg.error);
-          else if (msg.herdrConnected) setLastError(null);
+          if (typeof msg.connecting === 'boolean') {
+            setMachineConnecting(msg.connecting);
+          } else if (msg.herdrConnected) {
+            setMachineConnecting(false);
+          }
+          if (msg.error) {
+            setLastError(msg.error);
+            setMachineError(msg.error);
+            setMachineConnecting(false);
+          } else if (msg.herdrConnected) {
+            setLastError(null);
+            setMachineError(null);
+          }
           break;
-        case 'error':
+        }
+        case 'error': {
+          if (msg.machineId && msg.machineId !== activeMachineIdRef.current) return;
           setLastError(msg.message);
+          if (activeMachineIdRef.current !== 'local') {
+            setMachineError(msg.message);
+            setMachineConnecting(false);
+          }
           break;
+        }
       }
     };
 
@@ -193,7 +280,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
         connect();
       }, delay);
     };
-  }, [enabled]);
+  }, [enabled, fetchMachinesFallback]);
 
   useEffect(() => {
     if (!enabled) {
@@ -203,11 +290,14 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
     }
 
     connect();
+    fetchMachinesFallback();
 
     // Hydrate initial snapshot via REST in parallel for instant first paint
+    const initialMachine = activeMachineIdRef.current;
     api
-      .snapshot()
+      .getSnapshot(initialMachine)
       .then((res) => {
+        if (activeMachineIdRef.current !== initialMachine) return;
         if (res.snapshot) {
           setSnapshot((prev) => prev ?? res.snapshot);
           setPreviews((prev) => (Object.keys(prev).length > 0 ? prev : res.previews ?? {}));
@@ -224,7 +314,12 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           retryCountRef.current = 0;
           connect();
         } else if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'refresh_snapshot' } satisfies HerdrClientMessage));
+          ws.send(
+            JSON.stringify({
+              type: 'refresh_snapshot',
+              machineId: activeMachineIdRef.current,
+            } satisfies HerdrClientMessage)
+          );
         }
       }
     };
@@ -246,21 +341,71 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [enabled, connect]);
+  }, [enabled, connect, fetchMachinesFallback]);
+
+  const selectMachine = useCallback(
+    (machineId: string) => {
+      const prevId = activeMachineIdRef.current;
+      const target = machinesRef.current.find((m) => m.id === machineId);
+      const isSwitching = prevId !== machineId;
+
+      activeMachineIdRef.current = machineId;
+      setActiveMachineId(machineId);
+      setLastError(null);
+      setMachineError(null);
+
+      if (isSwitching || !target?.connected) {
+        setSnapshot(null);
+        setPreviews({});
+        setPaneOutputs({});
+        subscribedRef.current = { paneId: null, lines: 400 };
+      }
+
+      setHerdrConnected(Boolean(target?.connected));
+      setMachineConnecting(machineId !== 'local' && !target?.connected);
+
+      if (!sendRaw({ type: 'select_machine', machineId })) {
+        api
+          .getSnapshot(machineId)
+          .then((res) => {
+            if (activeMachineIdRef.current !== machineId) return;
+            setSnapshot(res.snapshot);
+            setPreviews(res.previews ?? {});
+            setMachineConnecting(false);
+          })
+          .catch((err) => {
+            if (activeMachineIdRef.current !== machineId) return;
+            const message = err instanceof Error ? err.message : 'Failed to connect to machine';
+            setMachineConnecting(false);
+            if (machineId !== 'local') {
+              setMachineError(message);
+            }
+          });
+      }
+    },
+    [sendRaw]
+  );
 
   const subscribePane = useCallback(
     (paneId: string | null, lines = 400) => {
       subscribedRef.current = { paneId, lines };
-      sendRaw({ type: 'subscribe_pane', paneId, lines });
+      sendRaw({
+        type: 'subscribe_pane',
+        machineId: activeMachineIdRef.current,
+        paneId,
+        lines,
+      });
     },
     [sendRaw]
   );
 
   const refreshSnapshot = useCallback(() => {
-    if (!sendRaw({ type: 'refresh_snapshot' })) {
+    const mid = activeMachineIdRef.current;
+    if (!sendRaw({ type: 'refresh_snapshot', machineId: mid })) {
       api
-        .snapshot()
+        .getSnapshot(mid)
         .then((res) => {
+          if (activeMachineIdRef.current !== mid) return;
           setSnapshot(res.snapshot);
           setPreviews(res.previews ?? {});
         })
@@ -270,8 +415,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
 
   const sendKeys = useCallback(
     async (paneId: string, keys: string[]) => {
-      if (!sendRaw({ type: 'pane_keys', paneId, keys })) {
-        await api.sendKeys(paneId, keys);
+      const mid = activeMachineIdRef.current;
+      if (!sendRaw({ type: 'pane_keys', machineId: mid, paneId, keys })) {
+        await api.sendKeys(paneId, keys, mid);
       }
     },
     [sendRaw]
@@ -279,8 +425,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
 
   const sendText = useCallback(
     async (paneId: string, text: string) => {
-      if (!sendRaw({ type: 'pane_text', paneId, text })) {
-        await api.sendText(paneId, text);
+      const mid = activeMachineIdRef.current;
+      if (!sendRaw({ type: 'pane_text', machineId: mid, paneId, text })) {
+        await api.sendText(paneId, text, mid);
       }
     },
     [sendRaw]
@@ -288,8 +435,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
 
   const sendPrompt = useCallback(
     async (paneId: string, text: string, useAgentPrompt?: boolean) => {
-      if (!sendRaw({ type: 'pane_prompt', paneId, text, useAgentPrompt })) {
-        await api.sendPrompt(paneId, text, useAgentPrompt);
+      const mid = activeMachineIdRef.current;
+      if (!sendRaw({ type: 'pane_prompt', machineId: mid, paneId, text, useAgentPrompt })) {
+        await api.sendPrompt(paneId, text, useAgentPrompt, mid);
       }
     },
     [sendRaw]
@@ -298,11 +446,16 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   return {
     socketState,
     herdrConnected,
+    machines,
+    activeMachineId,
+    machineConnecting,
+    machineError,
     snapshot,
     previews,
     paneOutputs,
     tunnelUrl,
     lastError,
+    selectMachine,
     subscribePane,
     refreshSnapshot,
     sendKeys,

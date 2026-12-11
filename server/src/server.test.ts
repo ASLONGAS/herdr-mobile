@@ -5,13 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
-import { HerdrRpcError, extractId } from './herdr-client.js';
+import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
 import { extractInlineTerminalImages } from './image-utils.js';
+import { MachineManager } from './machine-manager.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
 import { createAppServer } from './server.js';
 import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
+  parseClaudeJsonlContent,
   readClaudeTranscript,
   readCodexTranscript,
 } from './transcript-reader.js';
@@ -1419,6 +1421,320 @@ describe('1-tap session creation and folder picker APIs', () => {
       assert.ok(!mock.calls.some((c) => c.method === 'startAgent'));
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
+  function makeSamePaneIdMock(label: string, cwd: string, outputText: string): MockHerdrClient {
+    const client = new MockHerdrClient();
+    client.snapshot = {
+      version: '0.10.0',
+      protocol: 2,
+      focused_workspace_id: 'w1',
+      focused_tab_id: 'w1:t1',
+      focused_pane_id: 'w1:p1',
+      workspaces: [{ workspace_id: 'w1', label }],
+      tabs: [{ tab_id: 'w1:t1', workspace_id: 'w1', label: `${label} Tab` }],
+      panes: [
+        {
+          pane_id: 'w1:p1',
+          workspace_id: 'w1',
+          tab_id: 'w1:t1',
+          title: `${label} Claude`,
+          cwd,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [{ pane_id: 'w1:p1', kind: 'claude', agent_status: 'idle' }],
+    };
+    client.paneContent = {
+      'w1:p1': {
+        ansi: `\x1b[36m${outputText}\x1b[0m`,
+        clean: outputText,
+      },
+    };
+    return client;
+  }
+
+  it('lists local + mocked remote machine via GET /api/machines and routes REST snapshot/prompt/folders strictly per machine', async () => {
+    const localMock = makeSamePaneIdMock('LocalWork', 'Q:\\src\\local-proj', 'LOCAL_OUTPUT_V1');
+    const gpuMock = makeSamePaneIdMock('GpuWork', '/home/ubuntu/my_vault', 'GPU_OUTPUT_V1');
+
+    // Verify POSIX Claude project dir encoding too
+    assert.equal(encodeClaudeProjectDir('/home/ubuntu/my_vault'), '-home-ubuntu-my-vault');
+    const parsedRemote = parseClaudeJsonlContent(
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-remote-1',
+        message: { id: 'm1', content: [{ type: 'text', text: 'Remote GPU reply' }] },
+      }),
+      'remote-sess-1',
+      123456,
+    );
+    assert.equal(parsedRemote.transcript.lastPreview, 'Remote GPU reply');
+
+    const machineManager = new MachineManager({
+      localClient: localMock,
+      discoverMachines: false,
+      machines: [
+        {
+          id: 'gpu-id-1',
+          label: 'gpu',
+          target: 'gpu',
+          session: 'default',
+          client: gpuMock,
+        },
+      ],
+    });
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: localMock,
+      machineManager,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. GET /api/machines returns local + gpu
+      const machinesRes = await fetch(`${baseUrl}/api/machines`);
+      assert.equal(machinesRes.status, 200);
+      const machinesBody = (await machinesRes.json()) as {
+        machines: Array<{ id: string; label: string; isLocal: boolean; connected: boolean }>;
+      };
+      assert.equal(machinesBody.machines.length, 2);
+      assert.equal(machinesBody.machines[0].id, 'local');
+      assert.equal(machinesBody.machines[0].isLocal, true);
+      assert.equal(machinesBody.machines[1].id, 'gpu-id-1');
+      assert.equal(machinesBody.machines[1].label, 'gpu');
+      assert.equal(machinesBody.machines[1].isLocal, false);
+      assert.equal(machinesBody.machines[1].connected, true);
+
+      // 2. GET /api/snapshot?machine=gpu resolves by label and does NOT touch localMock
+      localMock.calls = [];
+      gpuMock.calls = [];
+      const gpuSnapRes = await fetch(`${baseUrl}/api/snapshot?machine=gpu`);
+      assert.equal(gpuSnapRes.status, 200);
+      const gpuSnapBody = (await gpuSnapRes.json()) as {
+        machineId: string;
+        snapshot: HerdrSnapshot;
+        previews: Record<string, string>;
+      };
+      assert.equal(gpuSnapBody.machineId, 'gpu-id-1');
+      assert.equal(gpuSnapBody.snapshot.workspaces[0].label, 'GpuWork');
+      assert.equal(gpuSnapBody.previews['w1:p1'], 'GPU_OUTPUT_V1');
+      assert.equal(localMock.calls.length, 0);
+      assert.ok(gpuMock.calls.some((c) => c.method === 'getSnapshot'));
+
+      // 3. POST /api/pane/w1:p1/prompt?machine=gpu routes strictly to gpuMock without touching localMock
+      localMock.calls = [];
+      gpuMock.calls = [];
+      const gpuPromptRes = await fetch(`${baseUrl}/api/pane/w1:p1/prompt?machine=gpu`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'nvidia-smi' }),
+      });
+      assert.equal(gpuPromptRes.status, 200);
+      assert.deepEqual(await gpuPromptRes.json(), { ok: true, method: 'agent.prompt' });
+      assert.equal(localMock.calls.length, 0);
+      assert.deepEqual(gpuMock.calls, [{ method: 'promptAgent', args: ['w1:p1', 'nvidia-smi'] }]);
+
+      // 4. POST body.machine routing also routes strictly to gpuMock
+      localMock.calls = [];
+      gpuMock.calls = [];
+      const gpuKeysRes = await fetch(`${baseUrl}/api/pane/w1:p1/keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ machine: 'gpu', keys: ['ctrl+c'] }),
+      });
+      assert.equal(gpuKeysRes.status, 200);
+      assert.equal(localMock.calls.length, 0);
+      assert.deepEqual(gpuMock.calls, [{ method: 'sendKeys', args: ['w1:p1', ['ctrl+c']] }]);
+
+      // 5. GET /api/folders?machine=gpu uses POSIX basename cleanly
+      const foldersRes = await fetch(`${baseUrl}/api/folders?machine=gpu`);
+      assert.equal(foldersRes.status, 200);
+      const foldersBody = (await foldersRes.json()) as {
+        folders: Array<{ path: string; name: string; active: boolean }>;
+      };
+      assert.deepEqual(foldersBody.folders, [
+        { path: '/home/ubuntu/my_vault', name: 'my_vault', active: true },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('switches /ws/herdr snapshots and pane polling cleanly between local and gpu with identical pane_id w1:p1', async () => {
+    const localMock = makeSamePaneIdMock('LocalWork', 'Q:\\src\\local-proj', 'LOCAL_PANE_OUT');
+    const gpuMock = makeSamePaneIdMock('GpuWork', '/home/ubuntu/my_vault', 'GPU_PANE_OUT');
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: localMock,
+      machines: [
+        {
+          id: 'gpu',
+          label: 'gpu',
+          target: 'gpu',
+          session: 'default',
+          client: gpuMock,
+        },
+      ],
+      autoConnectHerdr: false,
+      pollFastMs: 35,
+      pollIdleMs: 70,
+    });
+    const { port } = await app.start();
+    let ws: WebSocket | null = null;
+
+    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+      const start = Date.now();
+      while (!fn()) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`Condition not met within ${timeoutMs}ms`);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const received: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        received.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      // Wait for initial machines, snapshot (local), and status (local)
+      await waitUntil(
+        () =>
+          received.some((m) => m.type === 'machines') &&
+          received.some((m) => m.type === 'snapshot' && m.machineId === 'local') &&
+          received.some((m) => m.type === 'status' && m.machineId === 'local'),
+      );
+
+      // Subscribe to w1:p1 on local
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'w1:p1' }));
+      await waitUntil(() =>
+        received.some(
+          (m) => m.type === 'pane_output' && m.machineId === 'local' && m.paneId === 'w1:p1',
+        ),
+      );
+      const localOut = received.find(
+        (m) => m.type === 'pane_output' && m.machineId === 'local' && m.paneId === 'w1:p1',
+      )!;
+      assert.equal(localOut.clean, 'LOCAL_PANE_OUT');
+
+      // Switch to gpu
+      received.length = 0;
+      ws.send(JSON.stringify({ type: 'select_machine', machineId: 'gpu' }));
+
+      await waitUntil(
+        () =>
+          received.some((m) => m.type === 'status' && m.machineId === 'gpu' && m.connecting === true) &&
+          received.some((m) => m.type === 'snapshot' && m.machineId === 'gpu') &&
+          received.some(
+            (m) =>
+              m.type === 'status' &&
+              m.machineId === 'gpu' &&
+              m.connecting === false &&
+              m.herdrConnected === true,
+          ),
+      );
+
+      const gpuSnap = received.find((m) => m.type === 'snapshot' && m.machineId === 'gpu')! as {
+        snapshot: HerdrSnapshot;
+        previews: Record<string, string>;
+      };
+      assert.equal(gpuSnap.snapshot.workspaces[0].label, 'GpuWork');
+      assert.equal(gpuSnap.previews['w1:p1'], 'GPU_PANE_OUT');
+
+      // Subscribe to the EXACT SAME pane_id 'w1:p1' on gpu -> must receive GPU_PANE_OUT and NOT local output
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'w1:p1' }));
+      await waitUntil(() =>
+        received.some(
+          (m) => m.type === 'pane_output' && m.machineId === 'gpu' && m.paneId === 'w1:p1',
+        ),
+      );
+      const gpuOut = received.find(
+        (m) => m.type === 'pane_output' && m.machineId === 'gpu' && m.paneId === 'w1:p1',
+      )!;
+      assert.equal(gpuOut.clean, 'GPU_PANE_OUT');
+
+      // Mutating local pane while viewing gpu must NOT push local pane_output to this client
+      localMock.paneContent['w1:p1'] = { ansi: 'LOCAL_MUTATED', clean: 'LOCAL_MUTATED' };
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(
+        !received.some((m) => m.type === 'pane_output' && m.clean === 'LOCAL_MUTATED'),
+        'Stale local pane_output leaked after switching to gpu',
+      );
+
+      // Mutating gpu pane pushes updated gpu pane_output
+      gpuMock.paneContent['w1:p1'] = { ansi: 'GPU_MUTATED', clean: 'GPU_MUTATED' };
+      await waitUntil(() =>
+        received.some(
+          (m) => m.type === 'pane_output' && m.machineId === 'gpu' && m.clean === 'GPU_MUTATED',
+        ),
+      );
+
+      // Switching back to local restores local snapshot & pane polling cleanly
+      received.length = 0;
+      ws.send(JSON.stringify({ type: 'select_machine', machineId: 'local' }));
+      await waitUntil(() => received.some((m) => m.type === 'snapshot' && m.machineId === 'local'));
+
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'w1:p1' }));
+      await waitUntil(() =>
+        received.some(
+          (m) => m.type === 'pane_output' && m.machineId === 'local' && m.clean === 'LOCAL_MUTATED',
+        ),
+      );
+    } finally {
+      ws?.close();
+      await app.close();
+    }
+  });
+
+  it('connects HerdrClient over TCP when tcpHost/tcpPort are configured', async () => {
+    const net = await import('node:net');
+    const tcpServer = net.createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx = buf.indexOf('\n');
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          idx = buf.indexOf('\n');
+          if (!line) continue;
+          const req = JSON.parse(line) as { id: string; method: string };
+          if (req.method === 'ping') {
+            socket.write(JSON.stringify({ id: req.id, result: { version: '0.10.0', protocol: 2 } }) + '\n');
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => tcpServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = tcpServer.address();
+    const tcpPort = addr && typeof addr === 'object' ? addr.port : 0;
+
+    try {
+      const client = new HerdrClient({ tcpHost: '127.0.0.1', tcpPort });
+      const res = await client.ping();
+      assert.equal(res.ok, true);
+      assert.equal(res.version, '0.10.0');
+      assert.equal(res.protocol, 2);
+      client.stopEventStream();
+    } finally {
+      await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
     }
   });
 });

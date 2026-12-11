@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveSshBinary } from './pty-manager.js';
 import type { HerdrPane } from './types.js';
 
 export interface ChatToolCall {
@@ -83,13 +85,21 @@ const GENERIC_CLAUDE_TITLES = new Set([
   'zsh',
 ]);
 
+interface RemoteTranscriptCacheEntry {
+  fetchedAt: number;
+  transcript: ChatTranscript | null;
+}
+
 const claudePathCache = new Map<string, string>();
 const codexPathCache = new Map<string, string>();
 const transcriptCache = new Map<string, CachedTranscriptEntry>();
 const fileTitleCache = new Map<string, CachedFileTitles>();
 const titleLookupCache = new Map<string, { filePath: string | null; checkedAt: number }>();
+const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
+const remoteTranscriptInFlight = new Map<string, Promise<ChatTranscript | null>>();
 
 const TITLE_LOOKUP_TTL_MS = 3000;
+const REMOTE_TRANSCRIPT_TTL_MS = 4000;
 
 function normalizeClaudePaneTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -242,10 +252,13 @@ export function clearTranscriptCaches(): void {
   claudePathCache.clear();
   codexPathCache.clear();
   transcriptCache.clear();
+  fileTitleCache.clear();
+  titleLookupCache.clear();
+  remoteTranscriptCache.clear();
 }
 
 export function encodeClaudeProjectDir(cwd: string): string {
-  return cwd.replace(/[:\\/]/g, '-');
+  return cwd.replace(/[:\\/_]/g, '-');
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -480,7 +493,7 @@ function computeLastPreview(messages: ChatMessage[]): string {
   return '';
 }
 
-function parseClaudeJsonlContent(
+export function parseClaudeJsonlContent(
   rawContent: string,
   sessionId: string,
   updatedAt: number,
@@ -1180,4 +1193,104 @@ export async function readPaneTranscript(
   }
 
   return null;
+}
+
+function shSingleQuote(str: string): string {
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
+
+export async function readRemotePaneTranscript(
+  target: string,
+  pane: HerdrPane | undefined,
+): Promise<ChatTranscript | null> {
+  if (!pane || !target.trim()) return null;
+
+  const agentSession = pane.agent_session;
+  const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+  if (!value || /[\0\r\n]/.test(value)) return null;
+
+  const agentName = (
+    (typeof agentSession?.agent === 'string' && agentSession.agent) ||
+    (typeof pane.agent === 'string' && pane.agent) ||
+    (typeof pane.display_agent === 'string' && pane.display_agent) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (agentName !== 'claude' && !agentName.includes('claude')) {
+    return null;
+  }
+
+  const sessionId =
+    agentSession?.kind === 'path' || value.endsWith('.jsonl')
+      ? path.posix.basename(value, '.jsonl')
+      : value;
+  const cacheKey = `${target}\0${sessionId}`;
+  const now = Date.now();
+  const cached = remoteTranscriptCache.get(cacheKey);
+  if (cached && now - cached.fetchedAt < REMOTE_TRANSCRIPT_TTL_MS) {
+    return cached.transcript;
+  }
+
+  const inFlight = remoteTranscriptInFlight.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const promise = (async (): Promise<ChatTranscript | null> => {
+    const cwd = typeof pane.cwd === 'string' && !/[\0\r\n]/.test(pane.cwd) ? pane.cwd.trim() : '';
+    const encodedDir = cwd ? encodeClaudeProjectDir(cwd) : '';
+    const filename = `${sessionId}.jsonl`;
+
+    const checks: string[] = ['f=""'];
+    if (agentSession?.kind === 'path' && value.startsWith('/')) {
+      checks.push(`if [ -f ${shSingleQuote(value)} ]; then f=${shSingleQuote(value)}; fi`);
+    }
+    if (encodedDir) {
+      checks.push(
+        `if [ -z "$f" ] && [ -f "$HOME/.claude/projects/"${shSingleQuote(encodedDir)}"/"${shSingleQuote(filename)} ]; then f="$HOME/.claude/projects/"${shSingleQuote(encodedDir)}"/"${shSingleQuote(filename)}; fi`,
+      );
+    }
+    checks.push(
+      `if [ -z "$f" ]; then for c in "$HOME"/.claude/projects/*/${shSingleQuote(filename)}; do if [ -f "$c" ]; then f="$c"; break; fi; done; fi`,
+    );
+    checks.push('if [ -n "$f" ]; then tail -c 524288 "$f"; fi');
+    const remoteCmd = checks.join('; ');
+
+    try {
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(
+          resolveSshBinary(),
+          ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', target, remoteCmd],
+          { timeout: 6000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+          (err, out) => {
+            if (err) {
+              reject(err);
+              return;
+            }
+            resolve(out);
+          },
+        );
+      });
+
+      const trimmed = stdout.trim();
+      if (!trimmed) {
+        remoteTranscriptCache.set(cacheKey, { fetchedAt: Date.now(), transcript: null });
+        return null;
+      }
+
+      const { transcript } = parseClaudeJsonlContent(trimmed, sessionId, Date.now());
+      remoteTranscriptCache.set(cacheKey, { fetchedAt: Date.now(), transcript });
+      return transcript;
+    } catch {
+      remoteTranscriptCache.set(cacheKey, { fetchedAt: Date.now(), transcript: null });
+      return null;
+    }
+  })().finally(() => {
+    remoteTranscriptInFlight.delete(cacheKey);
+  });
+
+  remoteTranscriptInFlight.set(cacheKey, promise);
+  return promise;
 }

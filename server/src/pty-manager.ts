@@ -63,6 +63,13 @@ export function resolveHerdrBinary(): string {
   return findInPath(['herdr']) ?? 'herdr';
 }
 
+export function resolveSshBinary(): string {
+  if (process.platform === 'win32') {
+    return findInPath(['ssh.exe']) ?? 'ssh.exe';
+  }
+  return findInPath(['ssh']) ?? 'ssh';
+}
+
 export function resolveShellBinary(): { file: string; args: string[] } {
   const override = process.env.HERDR_WEB_SHELL?.trim();
   if (override) {
@@ -102,7 +109,10 @@ export interface SpawnPtyOptions {
   rows?: number;
   cwd?: string;
   session?: string;
+  remoteTarget?: string;
 }
+
+export type PtySpawnOptions = SpawnPtyOptions;
 
 const MAX_BUFFER_CHARS = 64 * 1024;
 
@@ -226,10 +236,34 @@ export class PtyManager {
     const rows = clampInt(opts.rows, 24, 4, 200);
     const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
 
+    const remoteTarget = opts.remoteTarget?.trim() || undefined;
     let file: string;
     let args: string[];
 
-    if (mode === 'herdr') {
+    if (remoteTarget) {
+      const remoteSession =
+        opts.session && opts.session.trim() && opts.session.trim() !== 'default'
+          ? opts.session.trim()
+          : undefined;
+      if (mode === 'shell') {
+        file = resolveSshBinary();
+        args = ['-t', remoteTarget];
+      } else if (mode === 'attach') {
+        const paneId = opts.paneId?.trim();
+        if (!paneId) {
+          throw new Error('paneId is required for attach mode');
+        }
+        file = resolveHerdrBinary();
+        args = remoteSession
+          ? ['--remote', remoteTarget, '--session', remoteSession, 'agent', 'attach', paneId]
+          : ['--remote', remoteTarget, 'agent', 'attach', paneId];
+      } else {
+        file = resolveHerdrBinary();
+        args = remoteSession
+          ? ['--remote', remoteTarget, '--session', remoteSession]
+          : ['--remote', remoteTarget];
+      }
+    } else if (mode === 'herdr') {
       file = resolveHerdrBinary();
       const session = opts.session ?? this.defaultSession;
       args = session ? ['--session', session] : [];

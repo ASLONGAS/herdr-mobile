@@ -5,6 +5,7 @@ import {
   Folder,
   Loader2,
   Rows2,
+  Server,
   Sparkles,
   Terminal,
   X,
@@ -20,6 +21,8 @@ import { basenamePath } from '../utils/format';
 
 interface NewSessionModalProps {
   open: boolean;
+  machineId: string;
+  machineLabel: string;
   activePane: PaneInfo | null;
   workspaces: WorkspaceInfo[];
   onClose: () => void;
@@ -67,6 +70,8 @@ const AGENT_CARDS: {
 
 export function NewSessionModal({
   open,
+  machineId,
+  machineLabel,
   activePane,
   workspaces,
   onClose,
@@ -99,7 +104,7 @@ export function NewSessionModal({
     let cancelled = false;
     setLoadingFolders(true);
     api
-      .getFolders()
+      .getFolders(machineId)
       .then((res) => {
         if (cancelled) return;
         const list = Array.isArray(res?.folders) ? res.folders : [];
@@ -119,7 +124,7 @@ export function NewSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [open, activePane, workspaces]);
+  }, [open, machineId, activePane, workspaces]);
 
   useEffect(() => {
     if (!open) return;
@@ -169,6 +174,7 @@ export function NewSessionModal({
           : [];
 
       const res = await api.createSession({
+        machine: machineId,
         mode,
         workspaceId: mode === 'tab' ? workspaceId || undefined : undefined,
         targetPaneId: mode === 'split' ? activePane?.pane_id : undefined,
@@ -204,8 +210,16 @@ export function NewSessionModal({
 
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
-          <div>
-            <h2 className="text-[16px] font-semibold tracking-tight text-zinc-50">New Session</h2>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="text-[16px] font-semibold tracking-tight text-zinc-50">New Session</h2>
+              {machineId !== 'local' && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
+                  <Server className="h-3 w-3 text-sky-300" />
+                  <span>Launching on {machineLabel}</span>
+                </span>
+              )}
+            </div>
             <p className="text-[12px] text-zinc-400">Pick an agent and folder to launch</p>
           </div>
           <button
@@ -305,7 +319,11 @@ export function NewSessionModal({
               type="text"
               value={cwd}
               onChange={(e) => setCwd(e.target.value)}
-              placeholder="Custom folder path (e.g. Q:\src\my-repo)"
+              placeholder={
+                machineId !== 'local'
+                  ? 'Custom folder path (e.g. /home/ubuntu/repo)'
+                  : 'Custom folder path (e.g. Q:\\src\\my-repo)'
+              }
               className="h-11 w-full rounded-xl border border-white/[0.09] bg-[#0c0c10] px-3.5 font-mono text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none sm:h-10 sm:text-[13px]"
             />
           </div>

@@ -16,17 +16,25 @@ import {
   saveUploadedImage,
   type InlineTerminalImage,
 } from './image-utils.js';
+import {
+  MachineManager,
+  type MachineConfig,
+  type MachineEntry,
+} from './machine-manager.js';
 import { PtyManager } from './pty-manager.js';
 import {
   readPaneTranscript,
+  readRemotePaneTranscript,
   type ChatTranscript,
   type TranscriptReaderOptions,
 } from './transcript-reader.js';
 import { TunnelManager, stripAnsi } from './tunnel-manager.js';
 import type {
+  FolderEntry,
   HerdrPane,
   HerdrSnapshot,
   IHerdrClient,
+  MachineSummary,
   PaneReadFormat,
   PaneReadSource,
   TunnelStatus,
@@ -69,6 +77,9 @@ export interface AppServerOptions {
   session?: string;
   tunnelId?: string;
   herdrClient?: IHerdrClient;
+  machineManager?: MachineManager;
+  discoverMachines?: boolean;
+  machines?: MachineConfig[];
   ptyManager?: PtyManager;
   tunnelManager?: TunnelManager;
   staticDir?: string;
@@ -85,6 +96,7 @@ export interface AppServerInstance {
   wssHerdr: WebSocketServer;
   wssPty: WebSocketServer;
   herdrClient: IHerdrClient;
+  machineManager: MachineManager;
   ptyManager: PtyManager;
   tunnelManager: TunnelManager;
   authManager: AuthManager;
@@ -93,7 +105,23 @@ export interface AppServerInstance {
   getPort(): number;
 }
 
+class UnknownMachineError extends Error {
+  constructor(machineId: string) {
+    super(`Unknown machine: ${machineId}`);
+    this.name = 'UnknownMachineError';
+  }
+}
+
+interface MachineRuntimeState {
+  cachedSnapshot: HerdrSnapshot | null;
+  cachedPreviews: Record<string, string>;
+  lastPreviewRefreshAt: number;
+  previewRefreshPromise: Promise<Record<string, string>> | null;
+  snapshotDebounceTimer: NodeJS.Timeout | null;
+}
+
 interface PanePollState {
+  machineId: string;
   paneId: string;
   subscribers: Set<WebSocket>;
   ansiLines: number;
@@ -113,8 +141,22 @@ interface PanePollState {
 }
 
 interface HerdrClientSocketMeta {
+  machineId: string;
   subscribedPaneId: string | null;
   lines?: number;
+  selectSeq: number;
+}
+
+function panePollerKey(machineId: string, paneId: string): string {
+  return `${machineId}\0${paneId}`;
+}
+
+function extractRequestedMachineId(url: URL, body?: Record<string, unknown>): string {
+  const fromQuery = url.searchParams.get('machine')?.trim();
+  if (fromQuery) return fromQuery;
+  const fromBody = typeof body?.machine === 'string' ? body.machine.trim() : '';
+  if (fromBody) return fromBody;
+  return 'local';
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -245,12 +287,6 @@ function hashPaneOutput(ansi: string, clean: string, chat?: ChatTranscript | nul
   return hash.digest('hex');
 }
 
-interface FolderEntry {
-  path: string;
-  name: string;
-  active: boolean;
-}
-
 function normalizePathKey(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -336,6 +372,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       socketPath: options.socketPath,
       session: options.session,
     });
+  const shouldDiscoverMachines =
+    options.discoverMachines ??
+    (options.herdrClient === undefined && options.machineManager === undefined);
+  const machineManager =
+    options.machineManager ??
+    new MachineManager({
+      localClient: herdrClient,
+      discoverMachines: shouldDiscoverMachines,
+      machines: options.machines,
+    });
   const ptyManager = options.ptyManager ?? new PtyManager({ session: options.session });
   const tunnelManager =
     options.tunnelManager ??
@@ -353,11 +399,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   const transcriptReaderOptions = options.transcriptReaderOptions;
   const agentStartDelayMs = options.agentStartDelayMs ?? 600;
 
-  let cachedSnapshot: HerdrSnapshot | null = null;
-  let cachedPreviews: Record<string, string> = {};
-  let lastPreviewRefreshAt = 0;
-  let previewRefreshPromise: Promise<Record<string, string>> | null = null;
-  let snapshotDebounceTimer: NodeJS.Timeout | null = null;
+  const machineStates = new Map<string, MachineRuntimeState>();
   let periodicPreviewTimer: NodeJS.Timeout | null = null;
   let fallbackSnapshotTimer: NodeJS.Timeout | null = null;
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
@@ -367,7 +409,56 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   const herdrSockets = new Map<WebSocket, HerdrClientSocketMeta>();
   const panePollers = new Map<string, PanePollState>();
 
-  function broadcastHerdr(payload: unknown): void {
+  function getMachineState(machineId: string): MachineRuntimeState {
+    let state = machineStates.get(machineId);
+    if (!state) {
+      state = {
+        cachedSnapshot: null,
+        cachedPreviews: {},
+        lastPreviewRefreshAt: 0,
+        previewRefreshPromise: null,
+        snapshotDebounceTimer: null,
+      };
+      machineStates.set(machineId, state);
+    }
+    return state;
+  }
+
+  async function resolveMachineEntry(requestedId: string): Promise<MachineEntry> {
+    let machine = machineManager.getMachine(requestedId);
+    if (!machine && requestedId !== 'local' && !machineManager.hasDiscovered()) {
+      await machineManager.refreshMachines();
+      machine = machineManager.getMachine(requestedId);
+    }
+    if (!machine) {
+      throw new UnknownMachineError(requestedId);
+    }
+    return machine;
+  }
+
+  async function resolveMachineClient(
+    requestedId: string,
+  ): Promise<{ machine: MachineEntry; client: IHerdrClient }> {
+    const machine = await resolveMachineEntry(requestedId);
+    const client = await machineManager.ensureConnected(machine.id);
+    return { machine, client };
+  }
+
+  async function readTranscriptForMachine(
+    machine: MachineEntry,
+    pane: HerdrPane | undefined,
+  ): Promise<ChatTranscript | null> {
+    if (!pane) return null;
+    if (machine.isLocal) {
+      return readPaneTranscript(pane, transcriptReaderOptions);
+    }
+    if (machine.target && !machine.isCustomClient) {
+      return readRemotePaneTranscript(machine.target, pane);
+    }
+    return null;
+  }
+
+  function broadcastAllHerdr(payload: unknown): void {
     const serialized = JSON.stringify(payload);
     for (const ws of herdrSockets.keys()) {
       if (ws.readyState === WebSocket.OPEN) {
@@ -376,34 +467,59 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
   }
 
-  function broadcastStatus(): void {
+  function broadcastToMachine(machineId: string, payload: unknown): void {
+    const serialized = JSON.stringify(payload);
+    for (const [ws, meta] of herdrSockets.entries()) {
+      if (meta.machineId === machineId && ws.readyState === WebSocket.OPEN) {
+        ws.send(serialized);
+      }
+    }
+  }
+
+  function buildStatusPayload(machineId: string): Record<string, unknown> {
+    const entry = machineManager.getMachine(machineId);
     const tunnelStatus = tunnelManager.getStatus();
-    broadcastHerdr({
+    const herdrConnected = entry ? (entry.client?.isConnected() ?? entry.connected) : false;
+    return {
       type: 'status',
-      herdrConnected: herdrClient.isConnected(),
+      machineId,
+      herdrConnected,
+      connecting: entry?.connecting ?? false,
+      ...(entry?.error ? { error: entry.error } : {}),
       tunnelUrl: tunnelStatus.url,
-    });
+    };
+  }
+
+  function broadcastStatusForMachine(machineId: string): void {
+    broadcastToMachine(machineId, buildStatusPayload(machineId));
   }
 
   async function refreshPreviews(
+    machine: MachineEntry,
+    client: IHerdrClient,
     snapshot: HerdrSnapshot | null,
     force = false,
   ): Promise<Record<string, string>> {
+    const mState = getMachineState(machine.id);
     if (!snapshot || snapshot.panes.length === 0) {
-      cachedPreviews = {};
-      return cachedPreviews;
+      mState.cachedPreviews = {};
+      return mState.cachedPreviews;
     }
 
     const now = Date.now();
-    if (!force && now - lastPreviewRefreshAt < previewRefreshMs && Object.keys(cachedPreviews).length > 0) {
-      return cachedPreviews;
+    if (
+      !force &&
+      now - mState.lastPreviewRefreshAt < previewRefreshMs &&
+      Object.keys(mState.cachedPreviews).length > 0
+    ) {
+      return mState.cachedPreviews;
     }
 
-    if (previewRefreshPromise) {
-      return previewRefreshPromise;
+    if (mState.previewRefreshPromise) {
+      return mState.previewRefreshPromise;
     }
 
-    previewRefreshPromise = (async () => {
+    mState.previewRefreshPromise = (async () => {
       const nextPreviews: Record<string, string> = {};
       const panes = snapshot.panes;
       const concurrency = 6;
@@ -416,22 +532,22 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const paneId = pane.pane_id ?? pane.id;
           if (!paneId) continue;
           try {
-            const chatTranscript = await readPaneTranscript(pane, transcriptReaderOptions);
+            const chatTranscript = await readTranscriptForMachine(machine, pane);
             if (chatTranscript && chatTranscript.lastPreview) {
               nextPreviews[paneId] = chatTranscript.lastPreview;
               continue;
             }
             // Use 'visible' (never 'recent' with lines) so background preview
             // refreshes never trigger Herdr's alternate-screen synthetic scrolling.
-            const text = await herdrClient.readPane(paneId, {
+            const text = await client.readPane(paneId, {
               source: 'visible',
               format: 'text',
               strip_ansi: true,
             });
             nextPreviews[paneId] = extractPreviewLine(text);
           } catch {
-            if (cachedPreviews[paneId] !== undefined) {
-              nextPreviews[paneId] = cachedPreviews[paneId];
+            if (mState.cachedPreviews[paneId] !== undefined) {
+              nextPreviews[paneId] = mState.cachedPreviews[paneId];
             } else {
               nextPreviews[paneId] = '';
             }
@@ -442,49 +558,60 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const workers = Array.from({ length: Math.min(concurrency, panes.length) }, () => worker());
       await Promise.all(workers);
 
-      cachedPreviews = nextPreviews;
-      lastPreviewRefreshAt = Date.now();
-      return cachedPreviews;
+      mState.cachedPreviews = nextPreviews;
+      mState.lastPreviewRefreshAt = Date.now();
+      return mState.cachedPreviews;
     })().finally(() => {
-      previewRefreshPromise = null;
+      mState.previewRefreshPromise = null;
     });
 
-    return previewRefreshPromise;
+    return mState.previewRefreshPromise;
   }
 
-  async function fetchSnapshotAndPreviews(forcePreviews = false): Promise<{
+  async function fetchSnapshotAndPreviews(
+    machine: MachineEntry,
+    client: IHerdrClient,
+    forcePreviews = false,
+  ): Promise<{
     snapshot: HerdrSnapshot | null;
     previews: Record<string, string>;
   }> {
+    const mState = getMachineState(machine.id);
     try {
-      const snap = await herdrClient.getSnapshot();
-      cachedSnapshot = snap;
-      const previews = await refreshPreviews(snap, forcePreviews);
+      const snap = await client.getSnapshot();
+      mState.cachedSnapshot = snap;
+      const previews = await refreshPreviews(machine, client, snap, forcePreviews);
       return { snapshot: snap, previews };
     } catch {
-      return { snapshot: cachedSnapshot, previews: cachedPreviews };
+      return { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews };
     }
   }
 
-  async function broadcastSnapshot(forcePreviews = false): Promise<void> {
-    const { snapshot, previews } = await fetchSnapshotAndPreviews(forcePreviews);
-    broadcastHerdr({
+  async function broadcastSnapshot(machineId: string, forcePreviews = false): Promise<void> {
+    const machine = machineManager.getMachine(machineId);
+    const client = machine?.client;
+    if (!machine || !client) return;
+    const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, forcePreviews);
+    broadcastToMachine(machineId, {
       type: 'snapshot',
+      machineId,
       snapshot,
       previews,
-      connected: herdrClient.isConnected(),
+      connected: client.isConnected(),
     });
   }
 
-  function scheduleSnapshotBroadcast(): void {
-    if (snapshotDebounceTimer) return;
-    snapshotDebounceTimer = setTimeout(() => {
-      snapshotDebounceTimer = null;
-      void broadcastSnapshot(false);
+  function scheduleSnapshotBroadcast(machineId: string): void {
+    const mState = getMachineState(machineId);
+    if (mState.snapshotDebounceTimer) return;
+    mState.snapshotDebounceTimer = setTimeout(() => {
+      mState.snapshotDebounceTimer = null;
+      void broadcastSnapshot(machineId, false);
     }, 50);
   }
 
-  function isPaneActiveAgent(paneId: string): boolean {
+  function isPaneActiveAgent(machineId: string, paneId: string): boolean {
+    const cachedSnapshot = getMachineState(machineId).cachedSnapshot;
     if (!cachedSnapshot) return false;
     const agent = cachedSnapshot.agents.find((a) => a.pane_id === paneId);
     const pane = cachedSnapshot.panes.find((p) => (p.pane_id ?? p.id) === paneId);
@@ -494,16 +621,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   }
 
   async function sendPanePrompt(
+    machineId: string,
+    client: IHerdrClient,
     paneId: string,
     text: string,
     useAgentPrompt?: boolean,
   ): Promise<{ method: 'agent.prompt' | 'pane.send_text' }> {
     const fallbackSend = async (): Promise<{ method: 'pane.send_text' }> => {
-      if (typeof herdrClient.sendInput === 'function') {
-        await herdrClient.sendInput(paneId, { text, keys: ['enter'] });
+      if (typeof client.sendInput === 'function') {
+        await client.sendInput(paneId, { text, keys: ['enter'] });
       } else {
-        await herdrClient.sendText(paneId, text);
-        await herdrClient.sendKeys(paneId, ['enter']);
+        await client.sendText(paneId, text);
+        await client.sendKeys(paneId, ['enter']);
       }
       return { method: 'pane.send_text' };
     };
@@ -513,21 +642,22 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
 
     if (useAgentPrompt === true) {
-      await herdrClient.promptAgent(paneId, text);
+      await client.promptAgent(paneId, text);
       return { method: 'agent.prompt' };
     }
 
     // Automatic mode: check if pane has a recognized agent whose status !== 'blocked'
-    if (!cachedSnapshot) {
+    const mState = getMachineState(machineId);
+    if (!mState.cachedSnapshot) {
       try {
-        cachedSnapshot = await herdrClient.getSnapshot();
+        mState.cachedSnapshot = await client.getSnapshot();
       } catch {
         // Proceed without cached snapshot
       }
     }
 
-    const agent = cachedSnapshot?.agents.find((a) => a.pane_id === paneId);
-    const pane = cachedSnapshot?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+    const agent = mState.cachedSnapshot?.agents.find((a) => a.pane_id === paneId);
+    const pane = mState.cachedSnapshot?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
     const agentStatus = (agent?.agent_status ?? agent?.status ?? pane?.agent_status)?.toLowerCase();
     const hasAgent =
       Boolean(agent) ||
@@ -542,7 +672,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
 
     try {
-      await herdrClient.promptAgent(paneId, text);
+      await client.promptAgent(paneId, text);
       return { method: 'agent.prompt' };
     } catch (err) {
       if (isAgentPromptFallbackError(err)) {
@@ -578,8 +708,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }, delayMs);
   }
 
-  function findPaneInSnapshot(paneId: string): HerdrPane | undefined {
-    return cachedSnapshot?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+  function findPaneInSnapshot(machineId: string, paneId: string): HerdrPane | undefined {
+    return getMachineState(machineId).cachedSnapshot?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
   }
 
   async function runPanePoll(state: PanePollState, initialTarget?: WebSocket): Promise<void> {
@@ -594,23 +724,30 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
     let changed = false;
     try {
-      const pane = findPaneInSnapshot(state.paneId);
+      const machine = machineManager.getMachine(state.machineId);
+      const client = machine?.client;
+      if (!machine || !client) {
+        state.unchangedCount += 1;
+        return;
+      }
+
+      const pane = findPaneInSnapshot(state.machineId, state.paneId);
       // Always use source: 'visible' (without lines) during polling so Herdr reads
       // strictly from the in-memory viewport and NEVER synthetically scrolls the
       // user's live PC alternate-screen pane up and down. Full Claude/Codex chat
-      // history is read directly from local JSONL transcripts via readPaneTranscript.
+      // history is read directly from JSONL transcripts via readTranscriptForMachine.
       const [ansi, clean, chat] = await Promise.all([
-        herdrClient.readPane(state.paneId, {
+        client.readPane(state.paneId, {
           source: 'visible',
           format: 'ansi',
           strip_ansi: false,
         }),
-        herdrClient.readPane(state.paneId, {
+        client.readPane(state.paneId, {
           source: 'visible',
           format: 'text',
           strip_ansi: true,
         }),
-        readPaneTranscript(pane, transcriptReaderOptions),
+        readTranscriptForMachine(machine, pane),
       ]);
 
       if (state.disposed) return;
@@ -631,10 +768,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         state.unchangedCount = 0;
 
         // Also keep 1-line preview in sync with latest transcript or clean read
-        cachedPreviews[state.paneId] = chat?.lastPreview || extractPreviewLine(clean);
+        getMachineState(state.machineId).cachedPreviews[state.paneId] =
+          chat?.lastPreview || extractPreviewLine(clean);
 
         const msg = JSON.stringify({
           type: 'pane_output',
+          machineId: state.machineId,
           paneId: state.paneId,
           ansi,
           clean,
@@ -653,6 +792,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         if (initialTarget && state.subscribers.has(initialTarget)) {
           sendWsJson(initialTarget, {
             type: 'pane_output',
+            machineId: state.machineId,
             paneId: state.paneId,
             ansi: state.lastAnsi,
             clean: state.lastClean,
@@ -676,7 +816,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       return;
     }
 
-    const active = changed || isPaneActiveAgent(state.paneId);
+    const active = changed || isPaneActiveAgent(state.machineId, state.paneId);
     const delay = active
       ? pollFastMs
       : Math.min(pollIdleMs, pollFastMs + state.unchangedCount * Math.round((pollIdleMs - pollFastMs) / 4));
@@ -687,9 +827,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const meta = herdrSockets.get(ws);
     if (!meta) return;
 
+    const machineId = meta.machineId;
     const prevPaneId = meta.subscribedPaneId;
     if (prevPaneId && prevPaneId !== paneId) {
-      unsubscribeSocketFromPane(ws, prevPaneId);
+      unsubscribeSocketFromPane(ws, machineId, prevPaneId);
     }
 
     meta.subscribedPaneId = paneId;
@@ -697,9 +838,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
     if (!paneId) return;
 
-    let state = panePollers.get(paneId);
+    const key = panePollerKey(machineId, paneId);
+    let state = panePollers.get(key);
     if (!state) {
       state = {
+        machineId,
         paneId,
         subscribers: new Set(),
         ansiLines: 180,
@@ -717,7 +860,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         nudgeRequested: false,
         disposed: false,
       };
-      panePollers.set(paneId, state);
+      panePollers.set(key, state);
     }
 
     state.subscribers.add(ws);
@@ -727,6 +870,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       // Immediately send cached output to the newly subscribed client
       sendWsJson(ws, {
         type: 'pane_output',
+        machineId: state.machineId,
         paneId: state.paneId,
         ansi: state.lastAnsi,
         clean: state.lastClean,
@@ -735,14 +879,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         revision: state.revision,
         ts: state.lastTs,
       });
-      nudgePanePoller(paneId);
+      nudgePanePoller(machineId, paneId);
     } else {
       void runPanePoll(state, ws);
     }
   }
 
-  function unsubscribeSocketFromPane(ws: WebSocket, paneId: string): void {
-    const state = panePollers.get(paneId);
+  function unsubscribeSocketFromPane(ws: WebSocket, machineId: string, paneId: string): void {
+    const key = panePollerKey(machineId, paneId);
+    const state = panePollers.get(key);
     if (!state) return;
     state.subscribers.delete(ws);
     if (state.subscribers.size === 0) {
@@ -751,14 +896,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         clearTimeout(state.timer);
         state.timer = null;
       }
-      panePollers.delete(paneId);
+      panePollers.delete(key);
     } else {
       recomputePollerLines(state);
     }
   }
 
-  function nudgePanePoller(paneId: string): void {
-    const state = panePollers.get(paneId);
+  function nudgePanePoller(machineId: string, paneId: string): void {
+    const state = panePollers.get(panePollerKey(machineId, paneId));
     if (!state || state.disposed || state.subscribers.size === 0) return;
     state.unchangedCount = 0;
     if (state.polling) {
@@ -768,47 +913,67 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     scheduleNextPanePoll(state, 35);
   }
 
-  // Subscribe to Herdr client events
-  const onHerdrEvent = () => {
-    scheduleSnapshotBroadcast();
+  // Subscribe to MachineManager events (covers both local and remote Herdr clients)
+  const onMachinesChanged = (machines: MachineSummary[]) => {
+    broadcastAllHerdr({ type: 'machines', machines });
   };
-  const onHerdrConnected = () => {
-    broadcastStatus();
-    scheduleSnapshotBroadcast();
+  const onMachineEvent = (machineId: string) => {
+    scheduleSnapshotBroadcast(machineId);
   };
-  const onHerdrDisconnected = () => {
-    broadcastStatus();
+  const onMachineConnected = (machineId: string) => {
+    broadcastStatusForMachine(machineId);
+    scheduleSnapshotBroadcast(machineId);
+  };
+  const onMachineDisconnected = (machineId: string) => {
+    broadcastStatusForMachine(machineId);
   };
 
-  herdrClient.on('event', onHerdrEvent);
-  herdrClient.on('connected', onHerdrConnected);
-  herdrClient.on('disconnected', onHerdrDisconnected);
+  machineManager.on('machines', onMachinesChanged);
+  machineManager.on('machine-event', onMachineEvent);
+  machineManager.on('machine-connected', onMachineConnected);
+  machineManager.on('machine-disconnected', onMachineDisconnected);
 
   // Subscribe to Tunnel status updates
   const onTunnelStatus = (_status: TunnelStatus) => {
-    broadcastStatus();
+    for (const [ws, meta] of herdrSockets.entries()) {
+      sendWsJson(ws, buildStatusPayload(meta.machineId));
+    }
   };
   tunnelManager.on('status', onTunnelStatus);
 
   // /ws/herdr connection handler
   wssHerdr.on('connection', (ws: WebSocket) => {
-    herdrSockets.set(ws, { subscribedPaneId: null });
+    const meta: HerdrClientSocketMeta = {
+      machineId: 'local',
+      subscribedPaneId: null,
+      selectSeq: 0,
+    };
+    herdrSockets.set(ws, meta);
+
+    sendWsJson(ws, {
+      type: 'machines',
+      machines: machineManager.listMachines(),
+    });
+    if (!machineManager.hasDiscovered()) {
+      void machineManager.refreshMachines();
+    }
 
     void (async () => {
-      const { snapshot, previews } = cachedSnapshot
-        ? { snapshot: cachedSnapshot, previews: cachedPreviews }
-        : await fetchSnapshotAndPreviews(false);
+      const localMachine = machineManager.getMachine('local');
+      if (!localMachine || !localMachine.client) return;
+      const mState = getMachineState('local');
+      const { snapshot, previews } = mState.cachedSnapshot
+        ? { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews }
+        : await fetchSnapshotAndPreviews(localMachine, localMachine.client, false);
+      if (meta.machineId !== 'local' || ws.readyState !== WebSocket.OPEN) return;
       sendWsJson(ws, {
         type: 'snapshot',
+        machineId: 'local',
         snapshot,
         previews,
-        connected: herdrClient.isConnected(),
+        connected: localMachine.client.isConnected(),
       });
-      sendWsJson(ws, {
-        type: 'status',
-        herdrConnected: herdrClient.isConnected(),
-        tunnelUrl: tunnelManager.getStatus().url,
-      });
+      sendWsJson(ws, buildStatusPayload('local'));
     })();
 
     ws.on('message', (raw: RawData) => {
@@ -821,6 +986,92 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
 
       const type = msg.type;
+      if (type === 'select_machine') {
+        const requestedId =
+          typeof msg.machineId === 'string' && msg.machineId.trim()
+            ? msg.machineId.trim()
+            : 'local';
+        const seq = ++meta.selectSeq;
+
+        void (async () => {
+          let targetMachine: MachineEntry;
+          try {
+            targetMachine = await resolveMachineEntry(requestedId);
+          } catch (err) {
+            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+            sendWsJson(ws, {
+              type: 'error',
+              message: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+
+          if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+
+          if (meta.subscribedPaneId) {
+            unsubscribeSocketFromPane(ws, meta.machineId, meta.subscribedPaneId);
+            meta.subscribedPaneId = null;
+          }
+          meta.machineId = targetMachine.id;
+
+          sendWsJson(ws, {
+            type: 'status',
+            machineId: targetMachine.id,
+            herdrConnected: false,
+            connecting: true,
+            tunnelUrl: tunnelManager.getStatus().url,
+          });
+
+          try {
+            const client = await machineManager.ensureConnected(targetMachine.id);
+            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+
+            const { snapshot, previews } = await fetchSnapshotAndPreviews(targetMachine, client, false);
+            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+
+            sendWsJson(ws, {
+              type: 'machines',
+              machines: machineManager.listMachines(),
+            });
+            sendWsJson(ws, {
+              type: 'snapshot',
+              machineId: targetMachine.id,
+              snapshot,
+              previews,
+              connected: client.isConnected(),
+            });
+            sendWsJson(ws, {
+              type: 'status',
+              machineId: targetMachine.id,
+              herdrConnected: client.isConnected(),
+              connecting: false,
+              tunnelUrl: tunnelManager.getStatus().url,
+            });
+          } catch (err) {
+            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            sendWsJson(ws, {
+              type: 'machines',
+              machines: machineManager.listMachines(),
+            });
+            sendWsJson(ws, {
+              type: 'status',
+              machineId: targetMachine.id,
+              herdrConnected: false,
+              connecting: false,
+              error: errMsg,
+              tunnelUrl: tunnelManager.getStatus().url,
+            });
+            sendWsJson(ws, {
+              type: 'error',
+              machineId: targetMachine.id,
+              message: errMsg,
+            });
+          }
+        })();
+        return;
+      }
+
       if (type === 'subscribe_pane') {
         const paneId = typeof msg.paneId === 'string' && msg.paneId.length > 0 ? msg.paneId : null;
         const lines = typeof msg.lines === 'number' ? msg.lines : undefined;
@@ -829,14 +1080,26 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
 
       if (type === 'refresh_snapshot') {
+        const currentMachineId = meta.machineId;
         void (async () => {
-          const { snapshot, previews } = await fetchSnapshotAndPreviews(true);
-          sendWsJson(ws, {
-            type: 'snapshot',
-            snapshot,
-            previews,
-            connected: herdrClient.isConnected(),
-          });
+          try {
+            const { machine, client } = await resolveMachineClient(currentMachineId);
+            const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, true);
+            if (meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
+            sendWsJson(ws, {
+              type: 'snapshot',
+              machineId: machine.id,
+              snapshot,
+              previews,
+              connected: client.isConnected(),
+            });
+          } catch (err) {
+            sendWsJson(ws, {
+              type: 'error',
+              machineId: currentMachineId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         })();
         return;
       }
@@ -850,11 +1113,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_keys requires paneId and keys[]' });
           return;
         }
-        void herdrClient
-          .sendKeys(paneId, keys)
-          .then(() => {
-            nudgePanePoller(paneId);
-          })
+        const currentMachineId = meta.machineId;
+        void resolveMachineClient(currentMachineId)
+          .then(({ machine, client }) =>
+            client.sendKeys(paneId, keys).then(() => {
+              nudgePanePoller(machine.id, paneId);
+            }),
+          )
           .catch((err) => {
             sendWsJson(ws, {
               type: 'error',
@@ -871,11 +1136,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_text requires paneId' });
           return;
         }
-        void herdrClient
-          .sendText(paneId, text)
-          .then(() => {
-            nudgePanePoller(paneId);
-          })
+        const currentMachineId = meta.machineId;
+        void resolveMachineClient(currentMachineId)
+          .then(({ machine, client }) =>
+            client.sendText(paneId, text).then(() => {
+              nudgePanePoller(machine.id, paneId);
+            }),
+          )
           .catch((err) => {
             sendWsJson(ws, {
               type: 'error',
@@ -894,11 +1161,20 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_prompt requires paneId' });
           return;
         }
-        void sendPanePrompt(paneId, text, useAgentPrompt)
-          .then(({ method }) => {
-            nudgePanePoller(paneId);
-            sendWsJson(ws, { type: 'prompt_ack', paneId, ok: true, method });
-          })
+        const currentMachineId = meta.machineId;
+        void resolveMachineClient(currentMachineId)
+          .then(({ machine, client }) =>
+            sendPanePrompt(machine.id, client, paneId, text, useAgentPrompt).then(({ method }) => {
+              nudgePanePoller(machine.id, paneId);
+              sendWsJson(ws, {
+                type: 'prompt_ack',
+                machineId: machine.id,
+                paneId,
+                ok: true,
+                method,
+              });
+            }),
+          )
           .catch((err) => {
             sendWsJson(ws, {
               type: 'error',
@@ -910,9 +1186,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     });
 
     ws.on('close', () => {
-      const meta = herdrSockets.get(ws);
-      if (meta?.subscribedPaneId) {
-        unsubscribeSocketFromPane(ws, meta.subscribedPaneId);
+      const currentMeta = herdrSockets.get(ws);
+      if (currentMeta?.subscribedPaneId) {
+        unsubscribeSocketFromPane(ws, currentMeta.machineId, currentMeta.subscribedPaneId);
       }
       herdrSockets.delete(ws);
     });
@@ -927,11 +1203,30 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const paneId = parsedUrl.searchParams.get('paneId') ?? undefined;
     const cols = Number.parseInt(parsedUrl.searchParams.get('cols') ?? '80', 10);
     const rows = Number.parseInt(parsedUrl.searchParams.get('rows') ?? '24', 10);
+    const machineParam = parsedUrl.searchParams.get('machine')?.trim() || 'local';
 
     if (!ptyManager.isAvailable()) {
       sendWsJson(ws, { type: 'error', message: 'PTY backend is not available on this host' });
       ws.close(1011, 'PTY unavailable');
       return;
+    }
+
+    let remoteTarget: string | undefined;
+    let remoteSession: string | undefined;
+    if (machineParam.toLowerCase() !== 'local') {
+      const machine = machineManager.getMachine(machineParam);
+      if (!machine || (!machine.isLocal && !machine.target)) {
+        sendWsJson(ws, {
+          type: 'error',
+          message: `Unknown or unconfigured remote machine: ${machineParam}`,
+        });
+        ws.close(1011, 'Unknown machine');
+        return;
+      }
+      if (!machine.isLocal) {
+        remoteTarget = machine.target;
+        remoteSession = machine.session;
+      }
     }
 
     let session;
@@ -941,6 +1236,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         paneId,
         cols: Number.isFinite(cols) ? cols : 80,
         rows: Number.isFinite(rows) ? rows : 24,
+        ...(remoteTarget ? { remoteTarget, session: remoteSession } : {}),
       });
     } catch (err) {
       sendWsJson(ws, {
@@ -1116,11 +1412,25 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
 
     try {
+      if (method === 'GET' && pathname === '/api/machines') {
+        if (url.searchParams.get('refresh') === '1') {
+          const machines = await machineManager.refreshMachines();
+          sendJson(res, 200, { machines });
+          return;
+        }
+        if (!machineManager.hasDiscovered()) {
+          void machineManager.refreshMachines();
+        }
+        sendJson(res, 200, { machines: machineManager.listMachines() });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/snapshot') {
-        const snapshot = await herdrClient.getSnapshot();
-        cachedSnapshot = snapshot;
-        const previews = await refreshPreviews(snapshot, false);
-        sendJson(res, 200, { snapshot, previews });
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url));
+        const snapshot = await client.getSnapshot();
+        getMachineState(machine.id).cachedSnapshot = snapshot;
+        const previews = await refreshPreviews(machine, client, snapshot, false);
+        sendJson(res, 200, { snapshot, previews, machineId: machine.id });
         return;
       }
 
@@ -1231,22 +1541,27 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
 
       if (method === 'GET' && pathname === '/api/folders') {
-        let snap = cachedSnapshot;
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url));
+        const mState = getMachineState(machine.id);
+        let snap = mState.cachedSnapshot;
         if (!snap) {
           try {
-            snap = await herdrClient.getSnapshot();
-            cachedSnapshot = snap;
+            snap = await client.getSnapshot();
+            mState.cachedSnapshot = snap;
           } catch {
             snap = null;
           }
         }
-        const folders = await collectFolders(snap);
+        const folders = machine.isLocal
+          ? await collectFolders(snap)
+          : await machineManager.getRemoteFolders(machine.id, snap);
         sendJson(res, 200, { folders });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/session/create') {
         const body = await readJsonBody(req);
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
         const rawMode = typeof body.mode === 'string' ? body.mode : 'tab';
         const mode: 'tab' | 'workspace' | 'split' =
           rawMode === 'workspace' || rawMode === 'split' ? rawMode : 'tab';
@@ -1281,7 +1596,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         let paneId: string | null = null;
 
         if (mode === 'workspace') {
-          const result = await herdrClient.createWorkspace({
+          const result = await client.createWorkspace({
             cwd,
             label,
             focus: true,
@@ -1290,7 +1605,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           tabId = result.tabId;
           paneId = result.paneId;
         } else if (mode === 'split') {
-          const result = await herdrClient.splitPane(targetPaneId!, {
+          const result = await client.splitPane(targetPaneId!, {
             direction,
             cwd,
             focus: true,
@@ -1298,7 +1613,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           paneId = result.paneId;
         } else {
           const tabLabel = label || (agentKind && agentKind !== 'shell' ? agentKind : undefined);
-          const result = await herdrClient.createTab({
+          const result = await client.createTab({
             workspace_id: workspaceIdInput,
             cwd,
             label: tabLabel,
@@ -1318,7 +1633,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             await new Promise((resolve) => setTimeout(resolve, agentStartDelayMs));
           }
           try {
-            await herdrClient.startAgent({
+            await client.startAgent({
               pane_id: paneId,
               kind: agentKind,
               name: uniqueName,
@@ -1328,17 +1643,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           } catch {
             try {
               const commandLine = [agentKind, ...(args ?? [])].join(' ');
-              await herdrClient.sendText(paneId, commandLine);
-              await herdrClient.sendKeys(paneId, ['enter']);
+              await client.sendText(paneId, commandLine);
+              await client.sendKeys(paneId, ['enter']);
               agentStarted = true;
             } catch {
               agentStarted = false;
             }
           }
-          nudgePanePoller(paneId);
+          nudgePanePoller(machine.id, paneId);
         }
 
-        await broadcastSnapshot(false);
+        await broadcastSnapshot(machine.id, false);
         sendJson(res, 200, {
           ok: true,
           workspaceId,
@@ -1351,25 +1666,27 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       if (method === 'POST' && pathname === '/api/tab/create') {
         const body = await readJsonBody(req);
-        const result = await herdrClient.createTab({
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+        const result = await client.createTab({
           workspace_id: typeof body.workspaceId === 'string' ? body.workspaceId : undefined,
           cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
           label: typeof body.label === 'string' ? body.label : undefined,
           focus: typeof body.focus === 'boolean' ? body.focus : undefined,
         });
-        scheduleSnapshotBroadcast();
+        scheduleSnapshotBroadcast(machine.id);
         sendJson(res, 200, { ok: true, tabId: result.tabId, paneId: result.paneId });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/workspace/create') {
         const body = await readJsonBody(req);
-        const result = await herdrClient.createWorkspace({
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+        const result = await client.createWorkspace({
           cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
           label: typeof body.label === 'string' ? body.label : undefined,
           focus: typeof body.focus === 'boolean' ? body.focus : undefined,
         });
-        scheduleSnapshotBroadcast();
+        scheduleSnapshotBroadcast(machine.id);
         sendJson(res, 200, {
           ok: true,
           workspaceId: result.workspaceId,
@@ -1381,6 +1698,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       if (method === 'POST' && pathname === '/api/agent/start') {
         const body = await readJsonBody(req);
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
         const paneId = typeof body.paneId === 'string' ? body.paneId : '';
         const kind = typeof body.kind === 'string' ? body.kind : '';
         if (!paneId || !kind) {
@@ -1390,14 +1708,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const args = Array.isArray(body.args)
           ? body.args.filter((a): a is string => typeof a === 'string')
           : undefined;
-        await herdrClient.startAgent({
+        await client.startAgent({
           pane_id: paneId,
           kind,
           name: typeof body.name === 'string' && body.name.length > 0 ? body.name : kind,
           args,
         });
-        scheduleSnapshotBroadcast();
-        nudgePanePoller(paneId);
+        scheduleSnapshotBroadcast(machine.id);
+        nudgePanePoller(machine.id, paneId);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1409,21 +1727,23 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const action = paneMatch[2];
 
         if (method === 'GET' && action === 'messages') {
-          let pane = findPaneInSnapshot(paneId);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url));
+          let pane = findPaneInSnapshot(machine.id, paneId);
           if (!pane) {
             try {
-              cachedSnapshot = await herdrClient.getSnapshot();
-              pane = findPaneInSnapshot(paneId);
+              getMachineState(machine.id).cachedSnapshot = await client.getSnapshot();
+              pane = findPaneInSnapshot(machine.id, paneId);
             } catch {
               // Ignore snapshot refresh failure
             }
           }
-          const chat = await readPaneTranscript(pane, transcriptReaderOptions);
+          const chat = await readTranscriptForMachine(machine, pane);
           sendJson(res, 200, { chat });
           return;
         }
 
         if (method === 'GET' && action === 'read') {
+          const { client } = await resolveMachineClient(extractRequestedMachineId(url));
           const sourceParam = (url.searchParams.get('source') ?? 'recent_unwrapped') as PaneReadSource;
           const formatParam = (url.searchParams.get('format') ?? 'text') as PaneReadFormat;
           const source: PaneReadSource = VALID_READ_SOURCES.has(sourceParam)
@@ -1436,7 +1756,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const strip_ansi =
             stripParam === 'true' ? true : stripParam === 'false' ? false : format !== 'ansi';
 
-          const text = await herdrClient.readPane(paneId, {
+          const text = await client.readPane(paneId, {
             source,
             format,
             strip_ansi,
@@ -1452,10 +1772,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             sendJson(res, 400, { error: 'text (string) is required' });
             return;
           }
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           const useAgentPrompt =
             typeof body.useAgentPrompt === 'boolean' ? body.useAgentPrompt : undefined;
-          const result = await sendPanePrompt(paneId, body.text, useAgentPrompt);
-          nudgePanePoller(paneId);
+          const result = await sendPanePrompt(machine.id, client, paneId, body.text, useAgentPrompt);
+          nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true, method: result.method });
           return;
         }
@@ -1469,8 +1790,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             sendJson(res, 400, { error: 'keys (non-empty string[]) is required' });
             return;
           }
-          await herdrClient.sendKeys(paneId, keys);
-          nudgePanePoller(paneId);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+          await client.sendKeys(paneId, keys);
+          nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -1481,35 +1803,41 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             sendJson(res, 400, { error: 'text (string) is required' });
             return;
           }
-          await herdrClient.sendText(paneId, body.text);
-          nudgePanePoller(paneId);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+          await client.sendText(paneId, body.text);
+          nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true });
           return;
         }
 
         if (method === 'POST' && action === 'focus') {
-          await herdrClient.focusPane(paneId);
-          scheduleSnapshotBroadcast();
+          const body = await readJsonBody(req);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+          await client.focusPane(paneId);
+          scheduleSnapshotBroadcast(machine.id);
           sendJson(res, 200, { ok: true });
           return;
         }
 
         if (method === 'POST' && action === 'split') {
           const body = await readJsonBody(req);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           const direction = body.direction === 'down' ? 'down' : 'right';
-          const result = await herdrClient.splitPane(paneId, {
+          const result = await client.splitPane(paneId, {
             direction,
             cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
             focus: typeof body.focus === 'boolean' ? body.focus : undefined,
           });
-          scheduleSnapshotBroadcast();
+          scheduleSnapshotBroadcast(machine.id);
           sendJson(res, 200, { ok: true, paneId: result.paneId });
           return;
         }
 
         if (method === 'POST' && action === 'close') {
-          await herdrClient.closePane(paneId);
-          scheduleSnapshotBroadcast();
+          const body = await readJsonBody(req);
+          const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
+          await client.closePane(paneId);
+          scheduleSnapshotBroadcast(machine.id);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -1519,6 +1847,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     } catch (err) {
       if (err instanceof ImageUploadError) {
         sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
+      if (err instanceof UnknownMachineError) {
+        sendJson(res, 404, { error: err.message });
         return;
       }
       const statusCode = err instanceof HerdrRpcError ? 502 : 500;
@@ -1604,36 +1936,65 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
     if (autoConnectHerdr) {
       herdrClient.startEventStream();
-      void fetchSnapshotAndPreviews(false);
+      const localMachine = machineManager.getMachine('local');
+      if (localMachine && localMachine.client) {
+        void fetchSnapshotAndPreviews(localMachine, localMachine.client, false);
+      }
+    }
+
+    if (shouldDiscoverMachines) {
+      void machineManager.refreshMachines();
     }
 
     // Soft periodic preview refresh when clients are connected
     periodicPreviewTimer = setInterval(() => {
-      if (herdrSockets.size === 0 || !cachedSnapshot) return;
-      void refreshPreviews(cachedSnapshot, false).then((previews) => {
-        broadcastHerdr({
-          type: 'snapshot',
-          snapshot: cachedSnapshot,
-          previews,
-          connected: herdrClient.isConnected(),
+      if (herdrSockets.size === 0) return;
+      const activeMachineIds = new Set<string>();
+      for (const meta of herdrSockets.values()) {
+        activeMachineIds.add(meta.machineId);
+      }
+      for (const machineId of activeMachineIds) {
+        const machine = machineManager.getMachine(machineId);
+        const mState = machineStates.get(machineId);
+        if (!machine || !machine.client || !mState?.cachedSnapshot) continue;
+        const client = machine.client;
+        const snap = mState.cachedSnapshot;
+        void refreshPreviews(machine, client, snap, false).then((previews) => {
+          broadcastToMachine(machineId, {
+            type: 'snapshot',
+            machineId,
+            snapshot: mState.cachedSnapshot,
+            previews,
+            connected: client.isConnected(),
+          });
         });
-      });
+      }
     }, Math.max(previewRefreshMs, 1000));
     periodicPreviewTimer.unref();
 
     // Fallback snapshot sync when Herdr event stream is down
     fallbackSnapshotTimer = setInterval(() => {
-      if (herdrSockets.size === 0 || herdrClient.isConnected()) return;
-      void fetchSnapshotAndPreviews(false).then(({ snapshot, previews }) => {
-        if (snapshot) {
-          broadcastHerdr({
-            type: 'snapshot',
-            snapshot,
-            previews,
-            connected: herdrClient.isConnected(),
-          });
-        }
-      });
+      if (herdrSockets.size === 0) return;
+      const activeMachineIds = new Set<string>();
+      for (const meta of herdrSockets.values()) {
+        activeMachineIds.add(meta.machineId);
+      }
+      for (const machineId of activeMachineIds) {
+        const machine = machineManager.getMachine(machineId);
+        const client = machine?.client;
+        if (!machine || !client || client.isConnected()) continue;
+        void fetchSnapshotAndPreviews(machine, client, false).then(({ snapshot, previews }) => {
+          if (snapshot) {
+            broadcastToMachine(machineId, {
+              type: 'snapshot',
+              machineId,
+              snapshot,
+              previews,
+              connected: client.isConnected(),
+            });
+          }
+        });
+      }
     }, 5000);
     fallbackSnapshotTimer.unref();
 
@@ -1656,9 +2017,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   }
 
   async function close(): Promise<void> {
-    if (snapshotDebounceTimer) {
-      clearTimeout(snapshotDebounceTimer);
-      snapshotDebounceTimer = null;
+    for (const mState of machineStates.values()) {
+      if (mState.snapshotDebounceTimer) {
+        clearTimeout(mState.snapshotDebounceTimer);
+        mState.snapshotDebounceTimer = null;
+      }
     }
     if (periodicPreviewTimer) {
       clearInterval(periodicPreviewTimer);
@@ -1682,9 +2045,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
     panePollers.clear();
 
-    herdrClient.off('event', onHerdrEvent);
-    herdrClient.off('connected', onHerdrConnected);
-    herdrClient.off('disconnected', onHerdrDisconnected);
+    machineManager.off('machines', onMachinesChanged);
+    machineManager.off('machine-event', onMachineEvent);
+    machineManager.off('machine-connected', onMachineConnected);
+    machineManager.off('machine-disconnected', onMachineDisconnected);
+    machineManager.closeAll();
+
     herdrClient.stopEventStream();
 
     tunnelManager.off('status', onTunnelStatus);
@@ -1715,6 +2081,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     wssHerdr,
     wssPty,
     herdrClient,
+    machineManager,
     ptyManager,
     tunnelManager,
     authManager,

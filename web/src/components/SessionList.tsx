@@ -6,13 +6,17 @@ import {
   Check,
   Folder,
   Globe,
+  Laptop,
+  Loader2,
   Plus,
+  RefreshCw,
   Search,
+  Server,
   Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
-import type { HerdrSnapshot, PaneInfo, SessionFilter, TabInfo } from '../types';
+import type { HerdrSnapshot, MachineSummary, PaneInfo, SessionFilter, TabInfo } from '../types';
 import type { SocketState } from '../hooks/useHerdrSocket';
 import { basenamePath, getAgentMeta, getPaneDisplayInfo, getPaneTitle, getStatusMeta } from '../utils/format';
 
@@ -22,9 +26,14 @@ interface SessionListProps {
   selectedPaneId: string | null;
   socketState: SocketState;
   herdrConnected: boolean;
+  machines: MachineSummary[];
+  activeMachineId: string;
+  machineConnecting: boolean;
+  machineError: string | null;
   tunnelActive: boolean;
   notificationsEnabled: boolean;
   notificationsSupported: boolean;
+  onSelectMachine: (machineId: string) => void;
   onSelectPane: (paneId: string) => void;
   onOpenTunnel: () => void;
   onOpenNewModal: () => void;
@@ -45,9 +54,14 @@ export function SessionList({
   selectedPaneId,
   socketState,
   herdrConnected,
+  machines,
+  activeMachineId,
+  machineConnecting,
+  machineError,
   tunnelActive,
   notificationsEnabled,
   notificationsSupported,
+  onSelectMachine,
   onSelectPane,
   onOpenTunnel,
   onOpenNewModal,
@@ -56,6 +70,14 @@ export function SessionList({
 }: SessionListProps) {
   const [filter, setFilter] = useState<SessionFilter>('all');
   const [query, setQuery] = useState('');
+
+  const activeMachine = useMemo(
+    () => machines.find((m) => m.id === activeMachineId) ?? null,
+    [machines, activeMachineId]
+  );
+  const activeMachineLabel =
+    activeMachine?.label ?? (activeMachineId === 'local' ? 'Local' : activeMachineId);
+  const isRemoteMachine = activeMachine ? !activeMachine.isLocal : activeMachineId !== 'local';
 
   const panes = snapshot?.panes ?? [];
   const workspaces = snapshot?.workspaces ?? [];
@@ -148,14 +170,22 @@ export function SessionList({
       ? 'Reconnecting'
       : socketState === 'connecting'
         ? 'Connecting'
-        : herdrConnected
-          ? 'Connected'
-          : 'Herdr offline';
+        : machineConnecting && isRemoteMachine
+          ? `Connecting to ${activeMachineLabel}…`
+          : machineError && isRemoteMachine
+            ? `${activeMachineLabel} unavailable`
+            : herdrConnected
+              ? isRemoteMachine
+                ? `${activeMachineLabel} connected`
+                : 'Connected'
+              : isRemoteMachine
+                ? `${activeMachineLabel} offline`
+                : 'Herdr offline';
 
   const connectionDotClass =
-    socketState === 'connected' && herdrConnected
+    socketState === 'connected' && herdrConnected && !machineConnecting
       ? 'bg-emerald-400'
-      : socketState === 'reconnecting' || socketState === 'connecting'
+      : socketState === 'reconnecting' || socketState === 'connecting' || machineConnecting
         ? 'bg-amber-400 animate-pulse'
         : 'bg-rose-400';
 
@@ -228,6 +258,62 @@ export function SessionList({
           </div>
         </div>
 
+        {/* Machine Switcher Bar (only when multiple machines are configured) */}
+        {machines.length > 1 && (
+          <div
+            role="tablist"
+            aria-label="Machines"
+            className="no-scrollbar mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
+            {machines.map((machine) => {
+              const isActive = machine.id === activeMachineId;
+              const isConnecting = machine.connecting || (isActive && machineConnecting);
+              const hasError = Boolean(machine.error || (isActive && machineError));
+              const isConnected = machine.connected && !isConnecting;
+
+              const dotClass = isConnecting
+                ? 'bg-amber-400 animate-pulse'
+                : hasError
+                  ? 'bg-rose-400'
+                  : isConnected
+                    ? 'bg-emerald-400'
+                    : 'bg-zinc-500';
+
+              const pillClass = isActive
+                ? machine.isLocal
+                  ? 'border-zinc-100 bg-zinc-100 text-zinc-950 shadow-sm'
+                  : 'border-sky-400/50 bg-sky-500/18 text-sky-100 shadow-[0_0_0_1px_rgba(56,189,248,0.18)]'
+                : 'border-white/[0.08] bg-[#111115] text-zinc-400 hover:border-white/15 hover:text-zinc-200';
+
+              const iconClass = isActive
+                ? machine.isLocal
+                  ? 'text-zinc-700'
+                  : 'text-sky-300'
+                : 'text-zinc-500';
+
+              return (
+                <button
+                  key={machine.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => onSelectMachine(machine.id)}
+                  title={machine.target ? `${machine.label} (${machine.target})` : machine.label}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all active:scale-95 ${pillClass}`}
+                >
+                  {machine.isLocal ? (
+                    <Laptop className={`h-3.5 w-3.5 shrink-0 ${iconClass}`} />
+                  ) : (
+                    <Server className={`h-3.5 w-3.5 shrink-0 ${iconClass}`} />
+                  )}
+                  <span className="max-w-[110px] truncate">{machine.label}</span>
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Search input (16px on mobile to prevent iOS Safari zoom) */}
         <div className="relative mt-2">
           <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
@@ -288,6 +374,29 @@ export function SessionList({
 
       {/* Scrollable Feed */}
       <div className="flex-1 overflow-y-auto px-3.5 py-3.5 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4">
+        {/* Remote Machine Error Banner */}
+        {isRemoteMachine && machineError && (
+          <div className="mb-3.5 flex items-center justify-between gap-2.5 rounded-2xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2.5 text-left">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-rose-200">
+                  {activeMachineLabel} connection error
+                </p>
+                <p className="truncate text-[11.5px] text-rose-300/85">{machineError}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectMachine(activeMachineId)}
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border border-rose-400/35 bg-rose-500/20 px-2.5 text-[11.5px] font-semibold text-rose-100 transition-all hover:bg-rose-500/30 active:scale-95"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
         {/* Urgent Blocked Banner */}
         {blockedPanes.length > 0 && (
           <button
@@ -432,6 +541,24 @@ export function SessionList({
                 </div>
               </section>
             ))}
+          </div>
+        ) : machineConnecting && !snapshot ? (
+          <div className="mt-4 space-y-3">
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-sky-500/20 bg-sky-500/[0.06] px-5 py-8 text-center">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-500/15 text-sky-300">
+                <Loader2 className="h-5 w-5 animate-spin" />
+              </div>
+              <p className="text-sm font-medium text-zinc-100">
+                Connecting to {activeMachineLabel} via SSH…
+              </p>
+              <p className="mt-1 max-w-[240px] text-xs leading-relaxed text-zinc-400">
+                Opening remote tunnel and loading active Herdr sessions.
+              </p>
+            </div>
+            <div className="space-y-2.5 opacity-60">
+              <div className="h-24 animate-pulse rounded-2xl border border-white/[0.06] bg-[#111115]" />
+              <div className="h-24 animate-pulse rounded-2xl border border-white/[0.06] bg-[#111115]" />
+            </div>
           </div>
         ) : (
           <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-[#111114]/60 px-5 py-10 text-center">

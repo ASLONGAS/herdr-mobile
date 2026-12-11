@@ -48,6 +48,8 @@ export interface HerdrClientOptions {
   socketPath?: string;
   session?: string;
   rpcTimeoutMs?: number;
+  tcpHost?: string;
+  tcpPort?: number;
 }
 
 export function resolveHerdrSocketPath(options?: { socketPath?: string; session?: string }): string {
@@ -125,6 +127,8 @@ export function extractId(obj: unknown, ...keys: string[]): string | null {
 export class HerdrClient extends EventEmitter implements IHerdrClient {
   readonly socketPath: string;
   readonly connectTarget: string;
+  private readonly tcpHost?: string;
+  private readonly tcpPort?: number;
   private readonly rpcTimeoutMs: number;
   private reqCounter = 0;
 
@@ -141,9 +145,27 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
 
   constructor(options?: HerdrClientOptions) {
     super();
-    this.socketPath = resolveHerdrSocketPath(options);
-    this.connectTarget = toConnectTarget(this.socketPath);
+    this.tcpHost = options?.tcpHost;
+    this.tcpPort = options?.tcpPort;
+    if (this.tcpPort) {
+      const host = this.tcpHost ?? '127.0.0.1';
+      this.socketPath = `${host}:${this.tcpPort}`;
+      this.connectTarget = `${host}:${this.tcpPort}`;
+    } else {
+      this.socketPath = resolveHerdrSocketPath(options);
+      this.connectTarget = toConnectTarget(this.socketPath);
+    }
     this.rpcTimeoutMs = options?.rpcTimeoutMs ?? 10_000;
+  }
+
+  private createSocket(): net.Socket {
+    if (this.tcpPort) {
+      return net.createConnection({
+        host: this.tcpHost ?? '127.0.0.1',
+        port: this.tcpPort,
+      });
+    }
+    return net.createConnection(this.connectTarget);
   }
 
   isConnected(): boolean {
@@ -212,7 +234,7 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
       let settled = false;
       let buffer = '';
 
-      const socket = net.createConnection(this.connectTarget);
+      const socket = this.createSocket();
 
       const finish = (err: Error | null, value?: T) => {
         if (settled) return;
@@ -486,7 +508,7 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
       this.subSocket = null;
     }
 
-    const socket = net.createConnection(this.connectTarget);
+    const socket = this.createSocket();
     this.subSocket = socket;
     let buffer = '';
     let subscribed = false;
