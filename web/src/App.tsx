@@ -35,7 +35,7 @@ import { SessionList } from './components/SessionList';
 import { CleanReaderView } from './components/CleanReaderView';
 import { PaneTerminalView } from './components/PaneTerminalView';
 import { RawTuiView, type RawTuiHandle } from './components/RawTuiView';
-import { MobileComposer } from './components/MobileComposer';
+import { MobileComposer, type MobileComposerHandle } from './components/MobileComposer';
 import { TunnelModal } from './components/TunnelModal';
 import { NewSessionModal } from './components/NewSessionModal';
 import { NotificationsModal } from './components/NotificationsModal';
@@ -114,6 +114,7 @@ export function App() {
   const push = usePushNotifications(healthChecked && !authRequired);
 
   const rawTuiRef = useRef<RawTuiHandle | null>(null);
+  const composerRef = useRef<MobileComposerHandle | null>(null);
   const prevStatusesRef = useRef<Map<string, AgentStatus>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(null);
@@ -534,7 +535,7 @@ export function App() {
   const handleSendPrompt = useCallback(
     async (text: string) => {
       if (!activePane) return;
-      await sendPrompt(activePane.pane_id, text, true);
+      await sendPrompt(activePane.pane_id, text);
     },
     [activePane, sendPrompt]
   );
@@ -555,8 +556,12 @@ export function App() {
     [activePane, sendText]
   );
 
-  const handleSendRawInput = useCallback((data: string) => {
-    rawTuiRef.current?.sendInput(data);
+  const handleSendRawInput = useCallback((data: string): boolean => {
+    return rawTuiRef.current?.sendInput(data) ?? false;
+  }, []);
+
+  const handleMobileTerminalTap = useCallback(() => {
+    composerRef.current?.focusInput();
   }, []);
 
   if (!healthChecked) {
@@ -872,6 +877,7 @@ export function App() {
               ptyAvailable={ptyAvailable}
               machineId={activeMachineId}
               machineLabel={activeMachineLabel}
+              onMobileTap={handleMobileTerminalTap}
             />
           ) : activePane ? (
             viewMode === 'clean' ? (
@@ -894,6 +900,7 @@ export function App() {
                 onOpenImage={handleOpenImage}
                 onSendKeys={(keys) => void handleSendKeys(keys)}
                 onSendText={(text) => void handleSendText(text)}
+                onMobileTap={handleMobileTerminalTap}
               />
             )
           ) : (
@@ -939,10 +946,12 @@ export function App() {
         {/* Bottom Composer & Quick Controls */}
         {(activePane || viewMode === 'tui') && (
           <MobileComposer
+            ref={composerRef}
             pane={activePane}
             viewMode={viewMode}
             onSendPrompt={handleSendPrompt}
             onSendKeys={handleSendKeys}
+            onSendText={handleSendText}
             onSendRawInput={handleSendRawInput}
           />
         )}

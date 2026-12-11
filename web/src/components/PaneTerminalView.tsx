@@ -14,6 +14,7 @@ interface PaneTerminalViewProps {
   onOpenImage?: (img: DetectedImage) => void;
   onSendKeys: (keys: string[]) => void;
   onSendText: (text: string) => void;
+  onMobileTap?: () => void;
 }
 
 type TermLayoutMode = 'fit' | 'wide';
@@ -91,10 +92,12 @@ export function PaneTerminalView({
   onOpenImage,
   onSendKeys,
   onSendText,
+  onMobileTap,
 }: PaneTerminalViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [trayOpen, setTrayOpen] = useState(false);
   const [localFontSize, setLocalFontSize] = useState<number>(() =>
     typeof window !== 'undefined' && window.innerWidth < 640 ? Math.min(fontSize, 11) : fontSize
@@ -166,6 +169,12 @@ export function PaneTerminalView({
     term.loadAddon(fitAddon);
     term.loadAddon(linksAddon);
     term.open(container);
+    if (term.textarea) {
+      term.textarea.setAttribute('autocorrect', 'off');
+      term.textarea.setAttribute('autocapitalize', 'none');
+      term.textarea.setAttribute('autocomplete', 'off');
+      term.textarea.spellcheck = false;
+    }
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -266,6 +275,42 @@ export function PaneTerminalView({
     runWrite();
   }, [paneId, ansi, revision, layoutMode, localFontSize, doFit]);
 
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 1) {
+      touchStartRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+      };
+    } else {
+      touchStartRef.current = null;
+    }
+  }, []);
+
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      if (!start || e.changedTouches.length !== 1 || !onMobileTap) return;
+      const dx = Math.abs(e.changedTouches[0].clientX - start.x);
+      const dy = Math.abs(e.changedTouches[0].clientY - start.y);
+      if (
+        dx < 10 &&
+        dy < 10 &&
+        typeof window !== 'undefined' &&
+        window.matchMedia('(pointer: coarse)').matches
+      ) {
+        e.preventDefault();
+        termRef.current?.blur();
+        onMobileTap();
+      }
+    },
+    [onMobileTap]
+  );
+
+  const handleTouchCancel = useCallback(() => {
+    touchStartRef.current = null;
+  }, []);
+
   const latestImage = detectedImages.length > 0 ? detectedImages[detectedImages.length - 1] : null;
   const wideWidthPx = Math.ceil(WIDE_COLS * localFontSize * 0.64) + 24;
 
@@ -276,6 +321,9 @@ export function PaneTerminalView({
         className={`h-full w-full overflow-y-hidden ${
           layoutMode === 'wide' ? 'overflow-x-auto' : 'overflow-x-hidden'
         }`}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
       >
         <div
           ref={containerRef}

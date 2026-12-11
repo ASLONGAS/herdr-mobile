@@ -113,6 +113,10 @@
   padding: 6px 8px;
 }
 
+.xterm .xterm-helper-textarea {
+  font-size: 16px !important;
+}
+
 .xterm-viewport {
   background-color: #09090b !important;
   overscroll-behavior: contain;

@@ -7,7 +7,7 @@ import { getWsUrl } from '../api';
 import type { PtyClientMessage, PtyServerMessage } from '../types';
 
 export interface RawTuiHandle {
-  sendInput: (data: string) => void;
+  sendInput: (data: string) => boolean;
   focus: () => void;
 }
 
@@ -16,6 +16,7 @@ interface RawTuiViewProps {
   ptyAvailable: boolean;
   machineId: string;
   machineLabel: string;
+  onMobileTap?: () => void;
 }
 
 type PtyMode = 'herdr' | 'shell';
@@ -53,7 +54,7 @@ function isMobileViewport(): boolean {
 }
 
 export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function RawTuiView(
-  { fontSize, ptyAvailable, machineId, machineLabel },
+  { fontSize, ptyAvailable, machineId, machineLabel, onMobileTap },
   ref
 ) {
   const [cmdMode, setCmdMode] = useState<PtyMode>('herdr');
@@ -72,29 +73,66 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const dimsRef = useRef<{ cols: number; rows: number }>({ cols: 110, rows: 30 });
   const layoutModeRef = useRef<TuiLayoutMode>(layoutMode);
   layoutModeRef.current = layoutMode;
 
-  const sendWs = useCallback((msg: PtyClientMessage) => {
+  const sendWs = useCallback((msg: PtyClientMessage): boolean => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
+      return true;
     }
+    return false;
   }, []);
 
   useImperativeHandle(
     ref,
     () => ({
-      sendInput: (data: string) => {
-        sendWs({ type: 'input', data });
-      },
+      sendInput: (data: string) => sendWs({ type: 'input', data }),
       focus: () => {
         termRef.current?.focus();
       },
     }),
     [sendWs]
   );
+
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 1) {
+      touchStartRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+      };
+    } else {
+      touchStartRef.current = null;
+    }
+  }, []);
+
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      if (!start || e.changedTouches.length !== 1 || !onMobileTap) return;
+      const dx = Math.abs(e.changedTouches[0].clientX - start.x);
+      const dy = Math.abs(e.changedTouches[0].clientY - start.y);
+      if (
+        dx < 10 &&
+        dy < 10 &&
+        typeof window !== 'undefined' &&
+        window.matchMedia('(pointer: coarse)').matches
+      ) {
+        e.preventDefault();
+        termRef.current?.blur();
+        onMobileTap();
+      }
+    },
+    [onMobileTap]
+  );
+
+  const handleTouchCancel = useCallback(() => {
+    touchStartRef.current = null;
+  }, []);
 
   // Sync desktop font size updates from header menu (preserve mobile custom default unless changed)
   const prevPropFontRef = useRef(fontSize);
@@ -152,6 +190,13 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
     term.loadAddon(fitAddon);
     term.loadAddon(linksAddon);
     term.open(container);
+    if (term.textarea) {
+      term.textarea.setAttribute('autocorrect', 'off');
+      term.textarea.setAttribute('autocapitalize', 'none');
+      term.textarea.setAttribute('autocomplete', 'off');
+      term.textarea.spellcheck = false;
+      term.textarea.setAttribute('enterkeyhint', 'send');
+    }
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -424,6 +469,9 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
           className={`min-h-0 flex-1 overflow-y-hidden ${
             layoutMode === 'wide' ? 'overflow-x-auto' : 'overflow-x-hidden'
           }`}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchCancel}
         >
           <div
             ref={containerRef}

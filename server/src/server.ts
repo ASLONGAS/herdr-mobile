@@ -765,8 +765,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   function isPaneActiveAgent(machineId: string, paneId: string): boolean {
     const cachedSnapshot = getMachineState(machineId).cachedSnapshot;
     if (!cachedSnapshot) return false;
-    const agent = cachedSnapshot.agents.find((a) => a.pane_id === paneId);
-    const pane = cachedSnapshot.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+    const agent = cachedSnapshot.agents?.find((a) => a.pane_id === paneId);
+    const pane = cachedSnapshot.panes?.find((p) => (p.pane_id ?? p.id) === paneId);
     const status = (agent?.agent_status ?? agent?.status ?? pane?.agent_status)?.toLowerCase();
     if (!status) return false;
     return status === 'working' || status === 'running' || status === 'thinking' || status === 'busy';
@@ -781,11 +781,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   ): Promise<{ method: 'agent.prompt' | 'pane.send_text' }> {
     const fallbackSend = async (): Promise<{ method: 'pane.send_text' }> => {
       if (typeof client.sendInput === 'function') {
-        await client.sendInput(paneId, { text, keys: ['enter'] });
-      } else {
-        await client.sendText(paneId, text);
-        await client.sendKeys(paneId, ['enter']);
+        try {
+          await client.sendInput(paneId, { text, keys: ['enter'] });
+          return { method: 'pane.send_text' };
+        } catch {
+          // Fall back to sendText + sendKeys on older daemons without pane.send_input
+        }
       }
+      await client.sendText(paneId, text);
+      await client.sendKeys(paneId, ['enter']);
       return { method: 'pane.send_text' };
     };
 
@@ -794,8 +798,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
 
     if (useAgentPrompt === true) {
-      await client.promptAgent(paneId, text);
-      return { method: 'agent.prompt' };
+      try {
+        await client.promptAgent(paneId, text);
+        return { method: 'agent.prompt' };
+      } catch (err) {
+        if (isAgentPromptFallbackError(err)) {
+          return fallbackSend();
+        }
+        throw err;
+      }
     }
 
     // Automatic mode: check if pane has a recognized agent whose status !== 'blocked'
@@ -808,8 +819,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
     }
 
-    const agent = mState.cachedSnapshot?.agents.find((a) => a.pane_id === paneId);
-    const pane = mState.cachedSnapshot?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+    const agent = mState.cachedSnapshot?.agents?.find((a) => a.pane_id === paneId);
+    const pane = mState.cachedSnapshot?.panes?.find((p) => (p.pane_id ?? p.id) === paneId);
     const agentStatus = (agent?.agent_status ?? agent?.status ?? pane?.agent_status)?.toLowerCase();
     const hasAgent =
       Boolean(agent) ||

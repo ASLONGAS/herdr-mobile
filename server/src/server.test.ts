@@ -109,6 +109,8 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
     this.calls.push({ method: 'sendText', args: [paneId, text] });
   }
 
+  sendInput?: (paneId: string, opts: { text?: string; keys?: string[] }) => Promise<void>;
+
   async promptAgent(paneId: string, text: string): Promise<void> {
     this.calls.push({ method: 'promptAgent', args: [paneId, text] });
     if (this.failAgentPromptWith) {
@@ -452,6 +454,78 @@ describe('herdr-web REST API with mocked HerdrClient', () => {
       assert.equal(tunnelStatus.running, false);
       assert.equal(tunnelStatus.url, null);
       assert.equal(tunnelStatus.authMode, 'private');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('falls back cleanly for shell pane prompts (useAgentPrompt=true -> sendInput -> sendText+sendKeys)', async () => {
+    const mock = new MockHerdrClient();
+    let failSendInputWith: Error | null = null;
+    mock.sendInput = async (paneId: string, opts: { text?: string; keys?: string[] }) => {
+      mock.calls.push({ method: 'sendInput', args: [paneId, opts] });
+      if (failSendInputWith) {
+        throw failSendInputWith;
+      }
+    };
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. useAgentPrompt=true on a shell pane where promptAgent throws no_agent -> falls back to pane.send_input
+      mock.calls = [];
+      mock.failAgentPromptWith = new HerdrRpcError('no_agent', 'No agent in pane');
+      const shellFallbackRes = await fetch(`${baseUrl}/api/pane/pane-shell/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'ls -la', useAgentPrompt: true }),
+      });
+      mock.failAgentPromptWith = null;
+      assert.equal(shellFallbackRes.status, 200);
+      assert.deepEqual(await shellFallbackRes.json(), { ok: true, method: 'pane.send_text' });
+      assert.deepEqual(mock.calls, [
+        { method: 'promptAgent', args: ['pane-shell', 'ls -la'] },
+        { method: 'sendInput', args: ['pane-shell', { text: 'ls -la', keys: ['enter'] }] },
+      ]);
+
+      // 2. When pane.send_input fails on an older daemon -> falls back to sendText + sendKeys(['enter'])
+      mock.calls = [];
+      failSendInputWith = new HerdrRpcError('method_not_found', 'Unknown method pane.send_input');
+      const legacyDaemonRes = await fetch(`${baseUrl}/api/pane/pane-shell/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'pwd' }),
+      });
+      failSendInputWith = null;
+      assert.equal(legacyDaemonRes.status, 200);
+      assert.deepEqual(await legacyDaemonRes.json(), { ok: true, method: 'pane.send_text' });
+      assert.deepEqual(
+        mock.calls.filter((c) => c.method !== 'getSnapshot'),
+        [
+          { method: 'sendInput', args: ['pane-shell', { text: 'pwd', keys: ['enter'] }] },
+          { method: 'sendText', args: ['pane-shell', 'pwd'] },
+          { method: 'sendKeys', args: ['pane-shell', ['enter']] },
+        ],
+      );
+
+      // 3. Non-fallback error from promptAgent with useAgentPrompt=true still propagates as an error
+      mock.calls = [];
+      mock.failAgentPromptWith = new HerdrRpcError('internal_error', 'Unexpected daemon failure');
+      const nonFallbackRes = await fetch(`${baseUrl}/api/pane/pane-agent/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'hello', useAgentPrompt: true }),
+      });
+      mock.failAgentPromptWith = null;
+      assert.ok(nonFallbackRes.status >= 400);
+      assert.deepEqual(mock.calls, [{ method: 'promptAgent', args: ['pane-agent', 'hello'] }]);
     } finally {
       await app.close();
     }
