@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   Columns2,
@@ -91,15 +91,23 @@ export function NewSessionModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Keep latest activePane/workspaces in a ref so periodic live snapshot refreshes
+  // never reset the user's selected folder, label, or form inputs while the modal is open.
+  const latestRef = useRef({ activePane, workspaces });
+  latestRef.current = { activePane, workspaces };
+
   useEffect(() => {
     if (!open) return;
+    const { activePane: currentPane, workspaces: currentWorkspaces } = latestRef.current;
+    const initialCwd = currentPane?.cwd ?? '';
+
     setError(null);
-    setMode(workspaces.length === 0 ? 'workspace' : 'tab');
-    setCwd(activePane?.cwd ?? '');
+    setMode(currentWorkspaces.length === 0 ? 'workspace' : 'tab');
+    setCwd(initialCwd);
     setLabel('');
     setAgentArgs('');
     setShowAdvanced(false);
-    setWorkspaceId(activePane?.workspace_id ?? workspaces[0]?.workspace_id ?? '');
+    setWorkspaceId(currentPane?.workspace_id ?? currentWorkspaces[0]?.workspace_id ?? '');
 
     let cancelled = false;
     setLoadingFolders(true);
@@ -109,7 +117,7 @@ export function NewSessionModal({
         if (cancelled) return;
         const list = Array.isArray(res?.folders) ? res.folders : [];
         setFolders(list);
-        if (!activePane?.cwd && list.length > 0) {
+        if (!initialCwd && list.length > 0) {
           const active = list.find((f) => f.active) ?? list[0];
           setCwd((cur) => cur || active.path);
         }
@@ -124,7 +132,7 @@ export function NewSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [open, machineId, activePane, workspaces]);
+  }, [open, machineId]);
 
   useEffect(() => {
     if (!open) return;
