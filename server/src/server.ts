@@ -23,6 +23,12 @@ import {
 } from './machine-manager.js';
 import { PtyManager } from './pty-manager.js';
 import {
+  PushError,
+  PushManager,
+  type PushPreferences,
+  type PushSubscriptionInput,
+} from './push-manager.js';
+import {
   readPaneTranscript,
   readRemotePaneTranscript,
   type ChatTranscript,
@@ -82,6 +88,8 @@ export interface AppServerOptions {
   machines?: MachineConfig[];
   ptyManager?: PtyManager;
   tunnelManager?: TunnelManager;
+  pushManager?: PushManager;
+  pushConfigPath?: string;
   staticDir?: string;
   autoConnectHerdr?: boolean;
   pollFastMs?: number;
@@ -99,6 +107,7 @@ export interface AppServerInstance {
   machineManager: MachineManager;
   ptyManager: PtyManager;
   tunnelManager: TunnelManager;
+  pushManager: PushManager;
   authManager: AuthManager;
   start(): Promise<{ host: string; port: number }>;
   close(): Promise<void>;
@@ -287,6 +296,88 @@ function hashPaneOutput(ansi: string, clean: string, chat?: ChatTranscript | nul
   return hash.digest('hex');
 }
 
+const GENERIC_PANE_TITLES = new Set([
+  'claude',
+  'claude code',
+  'codex',
+  'codex cli',
+  'copilot',
+  'copilot cli',
+  'github copilot',
+  'pwsh',
+  'pwsh.exe',
+  'powershell',
+  'powershell.exe',
+  'windows powershell',
+  'cmd',
+  'cmd.exe',
+  'command prompt',
+  'bash',
+  'zsh',
+  'sh',
+  'fish',
+  'terminal',
+  'shell',
+]);
+
+function isGenericPaneTitle(raw: string, agent?: string): boolean {
+  const normalized = raw.trim().toLowerCase().replace(/^[^\p{L}\p{N}]+/u, '');
+  if (!normalized) return true;
+  if (GENERIC_PANE_TITLES.has(normalized)) return true;
+  if (agent && normalized === agent.trim().toLowerCase()) return true;
+  return false;
+}
+
+function basenameAnyPath(raw?: string): string | null {
+  if (!raw || !raw.trim()) return null;
+  const cleaned = raw.trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || null;
+}
+
+function resolvePaneNotificationTitle(pane: HerdrPane, snapshot: HerdrSnapshot): string {
+  const paneId = pane.pane_id ?? pane.id ?? '';
+  const tab = snapshot.tabs.find((t) => (t.tab_id ?? t.id) === pane.tab_id);
+  const tabLabel =
+    (typeof tab?.label === 'string' && tab.label.trim()) ||
+    (typeof tab?.name === 'string' && tab.name.trim()) ||
+    null;
+  if (tabLabel) return tabLabel;
+
+  const rawTermTitle = (
+    (typeof pane.terminal_title_stripped === 'string' ? pane.terminal_title_stripped.trim() : '') ||
+    (typeof pane.terminal_title === 'string' ? pane.terminal_title.trim() : '') ||
+    (typeof pane.label === 'string' ? pane.label.trim() : '') ||
+    (typeof pane.title === 'string' ? pane.title.trim() : '')
+  )
+    .replace(/^[✳◐●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+/, '')
+    .trim();
+
+  const displayAgent =
+    typeof pane.display_agent === 'string' ? pane.display_agent : pane.agent;
+  if (rawTermTitle && !isGenericPaneTitle(rawTermTitle, displayAgent)) {
+    return rawTermTitle;
+  }
+
+  const folder = basenameAnyPath(typeof pane.cwd === 'string' ? pane.cwd : undefined);
+  if (folder) return folder;
+
+  return rawTermTitle || displayAgent || `Pane ${paneId.slice(0, 6)}`;
+}
+
+function parsePushPreferencesPatch(raw: unknown): Partial<PushPreferences> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const obj = raw as Record<string, unknown>;
+  const patch: Partial<PushPreferences> = {};
+  if (typeof obj.enabled === 'boolean') patch.enabled = obj.enabled;
+  if (typeof obj.notifyBlocked === 'boolean') patch.notifyBlocked = obj.notifyBlocked;
+  if (typeof obj.notifyDone === 'boolean') patch.notifyDone = obj.notifyDone;
+  return patch;
+}
+
 function normalizePathKey(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -390,6 +481,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       localUrl: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${configuredPort}`,
       tunnelId: options.tunnelId,
     });
+  const pushManager =
+    options.pushManager ?? new PushManager({ configPath: options.pushConfigPath });
 
   const staticDir = options.staticDir ?? path.resolve(__dirname, '../../web/dist');
   const autoConnectHerdr = options.autoConnectHerdr ?? true;
@@ -400,8 +493,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   const agentStartDelayMs = options.agentStartDelayMs ?? 600;
 
   const machineStates = new Map<string, MachineRuntimeState>();
+  const lastKnownPaneStatus = new Map<string, string>();
+  const initializedMachines = new Set<string>();
   let periodicPreviewTimer: NodeJS.Timeout | null = null;
   let fallbackSnapshotTimer: NodeJS.Timeout | null = null;
+  let pushWatchTimer: NodeJS.Timeout | null = null;
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
   const wssHerdr = new WebSocketServer({ noServer: true });
@@ -568,6 +664,60 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     return mState.previewRefreshPromise;
   }
 
+  function checkPushTransitions(
+    machineId: string,
+    snapshot: HerdrSnapshot | null,
+    previews: Record<string, string>,
+  ): void {
+    if (!snapshot) return;
+    const isInitialized = initializedMachines.has(machineId);
+    const machineLabel = machineManager.getMachine(machineId)?.label ?? machineId;
+    const activeKeys = new Set<string>();
+
+    for (const pane of snapshot.panes) {
+      const paneId = pane.pane_id ?? pane.id;
+      if (!paneId) continue;
+      const key = panePollerKey(machineId, paneId);
+      activeKeys.add(key);
+
+      const agent = snapshot.agents.find((a) => a.pane_id === paneId);
+      const status = (pane.agent_status ?? agent?.agent_status ?? agent?.status ?? '').toLowerCase();
+      const prevStatus = lastKnownPaneStatus.get(key);
+      lastKnownPaneStatus.set(key, status);
+
+      if (isInitialized && prevStatus !== status && (status === 'blocked' || status === 'done')) {
+        const title = resolvePaneNotificationTitle(pane, snapshot);
+        const preview =
+          previews[paneId] ||
+          (typeof agent?.blocked_reason === 'string' && agent.blocked_reason.trim()
+            ? agent.blocked_reason.trim()
+            : undefined) ||
+          (typeof agent?.summary === 'string' && agent.summary.trim()
+            ? agent.summary.trim()
+            : undefined);
+        void pushManager.notifyAgentTransition({
+          machineId,
+          machineLabel,
+          paneId,
+          title,
+          status,
+          preview,
+        });
+      }
+    }
+
+    const prefix = `${machineId}\0`;
+    for (const key of lastKnownPaneStatus.keys()) {
+      if (key.startsWith(prefix) && !activeKeys.has(key)) {
+        lastKnownPaneStatus.delete(key);
+      }
+    }
+
+    if (!isInitialized) {
+      initializedMachines.add(machineId);
+    }
+  }
+
   async function fetchSnapshotAndPreviews(
     machine: MachineEntry,
     client: IHerdrClient,
@@ -581,6 +731,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const snap = await client.getSnapshot();
       mState.cachedSnapshot = snap;
       const previews = await refreshPreviews(machine, client, snap, forcePreviews);
+      checkPushTransitions(machine.id, snap, previews);
       return { snapshot: snap, previews };
     } catch {
       return { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews };
@@ -1430,7 +1581,92 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const snapshot = await client.getSnapshot();
         getMachineState(machine.id).cachedSnapshot = snapshot;
         const previews = await refreshPreviews(machine, client, snapshot, false);
+        checkPushTransitions(machine.id, snapshot, previews);
         sendJson(res, 200, { snapshot, previews, machineId: machine.id });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/push/config') {
+        sendJson(res, 200, {
+          supported: true,
+          publicKey: pushManager.getPublicKey(),
+          subscriptionCount: pushManager.getSubscriptionCount(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/subscribe') {
+        const body = await readJsonBody(req);
+        const rawSub = body.subscription;
+        if (!rawSub || typeof rawSub !== 'object' || Array.isArray(rawSub)) {
+          sendJson(res, 400, { error: 'subscription object is required' });
+          return;
+        }
+        const subObj = rawSub as Record<string, unknown>;
+        const rawKeys = subObj.keys as Record<string, unknown> | undefined;
+        const subscription: PushSubscriptionInput = {
+          endpoint: typeof subObj.endpoint === 'string' ? subObj.endpoint : '',
+          keys: {
+            p256dh: typeof rawKeys?.p256dh === 'string' ? rawKeys.p256dh : '',
+            auth: typeof rawKeys?.auth === 'string' ? rawKeys.auth : '',
+          },
+        };
+        const prefsPatch = parsePushPreferencesPatch(body.prefs);
+        const userAgent =
+          typeof body.userAgent === 'string'
+            ? body.userAgent
+            : typeof req.headers['user-agent'] === 'string'
+              ? req.headers['user-agent']
+              : undefined;
+        const prefs = pushManager.upsertSubscription(subscription, prefsPatch, userAgent);
+        sendJson(res, 200, { ok: true, prefs });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/preferences') {
+        const body = await readJsonBody(req);
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'endpoint (string) is required' });
+          return;
+        }
+        if (!body.prefs || typeof body.prefs !== 'object' || Array.isArray(body.prefs)) {
+          sendJson(res, 400, { error: 'prefs object is required' });
+          return;
+        }
+        const prefs = pushManager.updatePreferences(
+          endpoint,
+          parsePushPreferencesPatch(body.prefs),
+        );
+        if (!prefs) {
+          sendJson(res, 404, { error: 'Push subscription not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, prefs });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/unsubscribe') {
+        const body = await readJsonBody(req);
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'endpoint (string) is required' });
+          return;
+        }
+        pushManager.removeSubscription(endpoint);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/test') {
+        const body = await readJsonBody(req);
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'endpoint (string) is required' });
+          return;
+        }
+        await pushManager.sendTestNotification(endpoint);
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -1845,6 +2081,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       sendJson(res, 404, { error: 'API route not found' });
     } catch (err) {
+      if (err instanceof PushError) {
+        sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       if (err instanceof ImageUploadError) {
         sendJson(res, err.statusCode, { error: err.message });
         return;
@@ -1998,6 +2238,25 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }, 5000);
     fallbackSnapshotTimer.unref();
 
+    // Background agent transition watcher when push subscribers are active
+    // (runs even when iPhone is locked and 0 WebSockets are connected)
+    pushWatchTimer = setInterval(() => {
+      if (!pushManager.hasActiveSubscribers()) return;
+      const watchedMachineIds = new Set<string>(['local']);
+      for (const summary of machineManager.listMachines()) {
+        if (summary.connected) {
+          watchedMachineIds.add(summary.id);
+        }
+      }
+      for (const machineId of watchedMachineIds) {
+        const machine = machineManager.getMachine(machineId);
+        const client = machine?.client;
+        if (!machine || !client) continue;
+        void fetchSnapshotAndPreviews(machine, client, false);
+      }
+    }, 4000);
+    pushWatchTimer.unref();
+
     // Keep WebSockets alive through DevTunnel / mobile NAT proxies
     wsHeartbeatTimer = setInterval(() => {
       for (const ws of wssHerdr.clients) {
@@ -2030,6 +2289,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     if (fallbackSnapshotTimer) {
       clearInterval(fallbackSnapshotTimer);
       fallbackSnapshotTimer = null;
+    }
+    if (pushWatchTimer) {
+      clearInterval(pushWatchTimer);
+      pushWatchTimer = null;
     }
     if (wsHeartbeatTimer) {
       clearInterval(wsHeartbeatTimer);
@@ -2084,6 +2347,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     machineManager,
     ptyManager,
     tunnelManager,
+    pushManager,
     authManager,
     start,
     close,

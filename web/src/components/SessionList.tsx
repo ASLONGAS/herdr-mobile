@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
-  BellOff,
   Check,
   Folder,
   Globe,
@@ -32,12 +31,11 @@ interface SessionListProps {
   machineError: string | null;
   tunnelActive: boolean;
   notificationsEnabled: boolean;
-  notificationsSupported: boolean;
   onSelectMachine: (machineId: string) => void;
   onSelectPane: (paneId: string) => void;
   onOpenTunnel: () => void;
   onOpenNewModal: () => void;
-  onToggleNotifications: () => void;
+  onOpenNotifications: () => void;
   onOpenRawTui?: () => void;
 }
 
@@ -60,12 +58,11 @@ export function SessionList({
   machineError,
   tunnelActive,
   notificationsEnabled,
-  notificationsSupported,
   onSelectMachine,
   onSelectPane,
   onOpenTunnel,
   onOpenNewModal,
-  onToggleNotifications,
+  onOpenNotifications,
   onOpenRawTui,
 }: SessionListProps) {
   const [filter, setFilter] = useState<SessionFilter>('all');
@@ -212,25 +209,26 @@ export function SessionList({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {notificationsSupported && (
-              <button
-                type="button"
-                onClick={onToggleNotifications}
-                title={
-                  notificationsEnabled
-                    ? 'Notifications enabled (blocked/done alerts)'
-                    : 'Enable browser notifications'
-                }
-                aria-label="Toggle notifications"
-                className={`flex h-10 w-10 items-center justify-center rounded-xl border transition-all active:scale-95 ${
-                  notificationsEnabled
-                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-300'
-                    : 'border-white/[0.08] bg-[#111114] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
-                }`}
-              >
-                {notificationsEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              title={
+                notificationsEnabled
+                  ? 'Push notifications active'
+                  : 'Configure push notifications'
+              }
+              aria-label="Notifications"
+              className={`relative flex h-10 w-10 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                notificationsEnabled
+                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.18)]'
+                  : 'border-white/[0.08] bg-[#111114] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+              }`}
+            >
+              <Bell className="h-4 w-4" />
+              {notificationsEnabled && (
+                <span className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(16,185,129,0.9)]" />
+              )}
+            </button>
 
             <button
               type="button"

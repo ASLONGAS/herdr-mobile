@@ -98,6 +98,26 @@ export interface TunnelStatus {
   error?: string;
 }
 
+export interface PushPreferences {
+  enabled: boolean;
+  notifyBlocked: boolean;
+  notifyDone: boolean;
+}
+
+export interface PushConfigResponse {
+  supported: boolean;
+  publicKey: string;
+  subscriptionCount: number;
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
+
 export interface InlineImage {
   id: string;
   dataUrl: string;

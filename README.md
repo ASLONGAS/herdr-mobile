@@ -18,6 +18,7 @@ Mobile-first PWA & web terminal for **[Herdr](https://herdr.dev/)** — brings a
 - **3 View Modes** — **Chat** (mobile default), **Term** (live single-pane ANSI with `Fit`/`Wide` scroll), and **TUI** (real ConPTY `herdr` TUI & `Shell` with native mobile command bar)
 - **1-Tap Session Launcher** — create tabs/workspaces and launch Claude Code, Codex CLI, Copilot CLI, or Shell in any repo folder from your phone
 - **Multi-Machine SSH Support** — automatically discovers saved Herdr SSH machines (e.g. `Local` + remote GPU/Linux servers) with a 1-tap switcher powered by persistent SSH socket forwarding
+- **iOS Lock-Screen Push Notifications (Opt-In)** — built-in VAPID Web Push for iOS 16.4+ Home Screen PWAs & desktop browsers with user-controlled toggles for `blocked` (needs approval) and `done` (task finished) alerts, plus tap-to-open deep linking
 - **Persistent DevTunnel + iPhone PWA** — saves your tunnel ID in `~/.herdr-web/tunnel.json` so your HTTPS URL and iPhone Home Screen shortcut stay the same across restarts
 
 ## Install & Run

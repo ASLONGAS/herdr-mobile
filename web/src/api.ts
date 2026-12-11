@@ -5,6 +5,9 @@ import type {
   FoldersResponse,
   HealthResponse,
   MachinesResponse,
+  PushConfigResponse,
+  PushPreferences,
+  PushSubscriptionPayload,
   SnapshotResponse,
   TunnelStatus,
   UploadImageResponse,
@@ -183,5 +186,26 @@ export const api = {
     request<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ token }),
+    }),
+  getPushConfig: () => request<PushConfigResponse>('/api/push/config'),
+  subscribePush: (subscription: PushSubscriptionPayload, prefs?: Partial<PushPreferences>) =>
+    request<{ ok: true; prefs: PushPreferences }>('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ subscription, prefs }),
+    }),
+  updatePushPreferences: (endpoint: string, prefs: Partial<PushPreferences>) =>
+    request<{ ok: true; prefs: PushPreferences }>('/api/push/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint, prefs }),
+    }),
+  unsubscribePush: (endpoint: string) =>
+    request<{ ok: true }>('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+  sendTestPush: (endpoint: string) =>
+    request<{ ok: true }>('/api/push/test', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
     }),
 };

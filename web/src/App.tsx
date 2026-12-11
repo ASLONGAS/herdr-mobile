@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
   ChevronLeft,
   Columns2,
   Command,
@@ -27,6 +28,7 @@ import type {
 } from './types';
 import { useHerdrSocket } from './hooks/useHerdrSocket';
 import { useDetectedImages } from './hooks/useDetectedImages';
+import { usePushNotifications } from './hooks/usePushNotifications';
 import { useVisualViewport } from './hooks/useVisualViewport';
 import { basenamePath, getAgentMeta, getPaneTitle, getStatusMeta } from './utils/format';
 import { SessionList } from './components/SessionList';
@@ -36,6 +38,7 @@ import { RawTuiView, type RawTuiHandle } from './components/RawTuiView';
 import { MobileComposer } from './components/MobileComposer';
 import { TunnelModal } from './components/TunnelModal';
 import { NewSessionModal } from './components/NewSessionModal';
+import { NotificationsModal } from './components/NotificationsModal';
 import { AuthGate } from './components/AuthGate';
 import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { ImageLightbox } from './components/ImageLightbox';
@@ -101,25 +104,20 @@ export function App() {
 
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  const notificationsSupported = typeof window !== 'undefined' && 'Notification' in window;
-  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
-    if (!notificationsSupported) return false;
-    return (
-      Notification.permission === 'granted' &&
-      window.localStorage.getItem('herdr-notifications') === '1'
-    );
-  });
+  const push = usePushNotifications(healthChecked && !authRequired);
 
   const rawTuiRef = useRef<RawTuiHandle | null>(null);
   const prevStatusesRef = useRef<Map<string, AgentStatus>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(null);
+  const deepLinkConsumedRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -318,21 +316,27 @@ export function App() {
     };
   }, [menuOpen]);
 
-  // Browser Notifications when an agent transitions to blocked or done while backgrounded
+  // Lightweight in-tab fallback browser Notification ONLY when Web Push is NOT subscribed
+  // on this device AND the user enabled fallback alerts (avoids double notifications).
   useEffect(() => {
     const panes = snapshot?.panes ?? [];
     const prevMap = prevStatusesRef.current;
 
-    if (notificationsEnabled && notificationsSupported && Notification.permission === 'granted') {
+    const canFallbackNotify =
+      !push.subscribed &&
+      push.isActive &&
+      push.notificationSupported &&
+      Notification.permission === 'granted';
+
+    if (canFallbackNotify) {
       for (const pane of panes) {
         const nextStatus = pane.agent_status ?? 'unknown';
         const prevStatus = prevMap.get(pane.pane_id);
-        if (
-          prevStatus !== undefined &&
-          prevStatus !== nextStatus &&
-          (nextStatus === 'blocked' || nextStatus === 'done') &&
-          document.hidden
-        ) {
+        const wantsStatus =
+          (nextStatus === 'blocked' && push.prefs.notifyBlocked) ||
+          (nextStatus === 'done' && push.prefs.notifyDone);
+
+        if (prevStatus !== undefined && prevStatus !== nextStatus && wantsStatus && document.hidden) {
           const title = getPaneTitle(pane, tabsById.get(pane.tab_id));
           const agent = getAgentMeta(pane).label;
           const body =
@@ -349,6 +353,7 @@ export function App() {
               window.focus();
               setSelectedPaneId(pane.pane_id);
               setMobileScreen('session');
+              setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
               notif.close();
             };
           } catch {
@@ -363,29 +368,79 @@ export function App() {
       nextMap.set(pane.pane_id, pane.agent_status ?? 'unknown');
     }
     prevStatusesRef.current = nextMap;
-  }, [snapshot, notificationsEnabled, notificationsSupported, tabsById]);
+  }, [
+    snapshot,
+    push.subscribed,
+    push.isActive,
+    push.notificationSupported,
+    push.prefs.notifyBlocked,
+    push.prefs.notifyDone,
+    tabsById,
+  ]);
 
-  const handleToggleNotifications = useCallback(async () => {
-    if (!notificationsSupported) return;
-    if (notificationsEnabled) {
-      setNotificationsEnabled(false);
-      window.localStorage.setItem('herdr-notifications', '0');
-      showToast('Notifications muted');
-      return;
-    }
+  const navigateToPane = useCallback(
+    (machineId?: string, paneId?: string) => {
+      const targetMachine = machineId?.trim();
+      const targetPane = paneId?.trim();
 
-    let perm = Notification.permission;
-    if (perm === 'default') {
-      perm = await Notification.requestPermission();
+      if (targetMachine && targetMachine !== activeMachineId) {
+        selectMachine(targetMachine);
+        prevStatusesRef.current = new Map();
+        setLightboxIndex(null);
+      }
+
+      if (targetPane) {
+        pendingPaneRef.current = { paneId: targetPane, expiresAt: Date.now() + 15000 };
+        setSelectedPaneId(targetPane);
+        setMobileScreen('session');
+        setViewMode('clean');
+      } else if (targetMachine && targetMachine !== activeMachineId) {
+        pendingPaneRef.current = null;
+        setSelectedPaneId(null);
+        setMobileScreen('list');
+      }
+    },
+    [activeMachineId, selectMachine]
+  );
+
+  const navigateToPaneRef = useRef(navigateToPane);
+  navigateToPaneRef.current = navigateToPane;
+
+  // Listen for Service Worker push notification click messages ({ type: 'OPEN_PANE', machineId, paneId })
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | { type?: string; machineId?: string; paneId?: string }
+        | undefined;
+      if (data?.type === 'OPEN_PANE') {
+        navigateToPaneRef.current(data.machineId, data.paneId);
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, []);
+
+  // Read initial ?machine=...&pane=... deep-link params (e.g. cold-opening from an iOS lock-screen push)
+  useEffect(() => {
+    if (!healthChecked || authRequired || deepLinkConsumedRef.current) return;
+    deepLinkConsumedRef.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const machineParam = params.get('machine') ?? undefined;
+    const paneParam = params.get('pane') ?? undefined;
+
+    if (machineParam || paneParam) {
+      navigateToPaneRef.current(machineParam, paneParam);
+      params.delete('machine');
+      params.delete('pane');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
     }
-    if (perm === 'granted') {
-      setNotificationsEnabled(true);
-      window.localStorage.setItem('herdr-notifications', '1');
-      showToast('Alerts enabled for blocked/done agents');
-    } else {
-      showToast('Notifications blocked by browser settings');
-    }
-  }, [notificationsEnabled, notificationsSupported, showToast]);
+  }, [healthChecked, authRequired]);
 
   const handleSelectMachine = useCallback(
     (machineId: string) => {
@@ -555,13 +610,12 @@ export function App() {
           machineConnecting={machineConnecting}
           machineError={machineError}
           tunnelActive={tunnelActive}
-          notificationsEnabled={notificationsEnabled}
-          notificationsSupported={notificationsSupported}
+          notificationsEnabled={push.isActive}
           onSelectMachine={handleSelectMachine}
           onSelectPane={handleSelectPane}
           onOpenTunnel={() => setTunnelModalOpen(true)}
           onOpenNewModal={() => setNewModalOpen(true)}
-          onToggleNotifications={() => void handleToggleNotifications()}
+          onOpenNotifications={() => setNotificationsModalOpen(true)}
           onOpenRawTui={handleOpenRawTui}
         />
       </aside>
@@ -756,6 +810,21 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setMenuOpen(false);
+                        setNotificationsModalOpen(true);
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Bell className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>Notifications</span>
+                      </span>
+                      {push.isActive && <span className="h-2 w-2 rounded-full bg-emerald-400" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
                         setTunnelModalOpen(true);
                       }}
                       className="flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
@@ -880,6 +949,12 @@ export function App() {
       </main>
 
       {/* Modals */}
+      <NotificationsModal
+        open={notificationsModalOpen}
+        onClose={() => setNotificationsModalOpen(false)}
+        push={push}
+      />
+
       <TunnelModal
         open={tunnelModalOpen}
         onClose={() => setTunnelModalOpen(false)}

@@ -9,6 +9,7 @@ import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
 import { extractInlineTerminalImages } from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
+import { PushManager, type PushPayload, type PushSubscriptionInput } from './push-manager.js';
 import { createAppServer } from './server.js';
 import {
   clearTranscriptCaches,
@@ -1735,6 +1736,334 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
       client.stopEventStream();
     } finally {
       await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+    }
+  });
+});
+
+describe('Web Push (VAPID) notifications & user preferences', () => {
+  const sampleSub: PushSubscriptionInput = {
+    endpoint: 'https://web.push.apple.com/Qtest-endpoint-1',
+    keys: {
+      p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U',
+      auth: 'tBHItJI5svbpez7KI4CCXg',
+    },
+  };
+
+  const sampleSub2: PushSubscriptionInput = {
+    endpoint: 'https://web.push.apple.com/Qtest-endpoint-2',
+    keys: {
+      p256dh: 'BOtTestKeySecondSubscription1234567890abcdefghijklmnopqrstuvwxyz',
+      auth: 'secondAuthSecret987654',
+    },
+  };
+
+  it('serves VAPID config, subscribes, sends test push, respects preferences on blocked/done transitions, prunes 410, and unsubscribes', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-push-test-'));
+    const pushConfigPath = path.join(tmpDir, 'push.json');
+
+    const sent: Array<{ sub: PushSubscriptionInput; payload: PushPayload }> = [];
+    let failNextWithStatusCode: number | null = null;
+    const failEndpoints = new Map<string, number>();
+
+    const pushManager = new PushManager({
+      configPath: pushConfigPath,
+      sender: async (sub, rawPayload) => {
+        const endpointStatus = failEndpoints.get(sub.endpoint);
+        if (endpointStatus !== undefined) {
+          throw Object.assign(new Error(`Push error ${endpointStatus}`), {
+            statusCode: endpointStatus,
+          });
+        }
+        if (failNextWithStatusCode !== null) {
+          const code = failNextWithStatusCode;
+          failNextWithStatusCode = null;
+          throw Object.assign(new Error(`Push error ${code}`), { statusCode: code });
+        }
+        sent.push({ sub, payload: JSON.parse(rawPayload) as PushPayload });
+      },
+    });
+
+    const mock = new MockHerdrClient();
+    mock.snapshot = {
+      version: '0.10.0',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 'tab-1',
+      focused_pane_id: 'pane-1',
+      workspaces: [{ workspace_id: 'ws-1', label: 'Main' }],
+      tabs: [
+        { tab_id: 'tab-1', workspace_id: 'ws-1', label: 'API Refactor' },
+        { tab_id: 'tab-2', workspace_id: 'ws-1', label: 'Test Runner' },
+      ],
+      panes: [
+        {
+          pane_id: 'pane-1',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-1',
+          title: 'Claude Code',
+          agent: 'claude',
+          agent_status: 'working',
+        },
+        {
+          pane_id: 'pane-2',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-2',
+          title: 'Codex',
+          agent: 'codex',
+          agent_status: 'working',
+        },
+      ],
+      agents: [
+        { pane_id: 'pane-1', kind: 'claude', agent_status: 'working' },
+        { pane_id: 'pane-2', kind: 'codex', agent_status: 'working' },
+      ],
+    };
+    mock.paneContent = {
+      'pane-1': { ansi: 'Working on files...', clean: 'Working on files...' },
+      'pane-2': { ansi: 'Running suite...', clean: 'Running suite...' },
+    };
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      pushManager,
+      autoConnectHerdr: false,
+      previewRefreshMs: 0,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const waitUntil = async (fn: () => boolean, timeoutMs = 2000) => {
+      const start = Date.now();
+      while (!fn()) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`Condition not met within ${timeoutMs}ms`);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // 1. GET /api/push/config returns VAPID public key and persists config file
+      const cfgRes = await fetch(`${baseUrl}/api/push/config`);
+      assert.equal(cfgRes.status, 200);
+      const cfg = (await cfgRes.json()) as {
+        supported: boolean;
+        publicKey: string;
+        subscriptionCount: number;
+      };
+      assert.equal(cfg.supported, true);
+      assert.ok(typeof cfg.publicKey === 'string' && cfg.publicKey.length > 20);
+      assert.equal(cfg.subscriptionCount, 0);
+      assert.equal(fs.existsSync(pushConfigPath), true);
+
+      // Reloading PushManager from the same configPath preserves VAPID key
+      const reloaded = new PushManager({ configPath: pushConfigPath });
+      assert.equal(reloaded.getPublicKey(), cfg.publicKey);
+
+      // 2. POST /api/push/subscribe stores subscription with default preferences
+      const subRes = await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: sampleSub }),
+      });
+      assert.equal(subRes.status, 200);
+      assert.deepEqual(await subRes.json(), {
+        ok: true,
+        prefs: { enabled: true, notifyBlocked: true, notifyDone: true },
+      });
+      assert.equal(pushManager.hasActiveSubscribers(), true);
+
+      // 3. POST /api/push/test triggers sender with test payload
+      const testRes = await fetch(`${baseUrl}/api/push/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: sampleSub.endpoint }),
+      });
+      assert.equal(testRes.status, 200);
+      assert.deepEqual(await testRes.json(), { ok: true });
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].sub.endpoint, sampleSub.endpoint);
+      assert.equal(sent[0].payload.title, 'Herdr Push Ready');
+      assert.equal(sent[0].payload.status, 'test');
+      assert.equal(sent[0].payload.tag, 'herdr-test');
+      assert.equal(sent[0].payload.url, '/');
+
+      // 4. First snapshot initializes pane statuses without firing spurious notifications
+      sent.length = 0;
+      const initSnapRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(initSnapRes.status, 200);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sent.length, 0);
+
+      // 5. Transition working -> blocked triggers push when notifyBlocked: true (via machine-event with 0 WebSockets!)
+      mock.snapshot.panes[0].agent_status = 'blocked';
+      mock.snapshot.agents[0].agent_status = 'blocked';
+      mock.paneContent['pane-1'] = {
+        ansi: 'Allow running npm test? [y/n]',
+        clean: 'Allow running npm test? [y/n]',
+      };
+      mock.emit('event', { type: 'pane_updated' });
+
+      await waitUntil(() => sent.length === 1);
+      // Prefers Herdr tab.label ('API Refactor') over generic 'Claude Code'
+      assert.equal(sent[0].payload.title, 'API Refactor needs your input');
+      assert.equal(sent[0].payload.body, 'Allow running npm test? [y/n]');
+      assert.equal(sent[0].payload.status, 'blocked');
+      assert.equal(sent[0].payload.tag, 'herdr-local-pane-1-blocked');
+      assert.equal(sent[0].payload.url, '/?machine=local&pane=pane-1');
+
+      // 6. Disable notifyBlocked via POST /api/push/preferences -> working -> blocked does NOT trigger push
+      sent.length = 0;
+      const prefBlockedOff = await fetch(`${baseUrl}/api/push/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: sampleSub.endpoint,
+          prefs: { notifyBlocked: false },
+        }),
+      });
+      assert.equal(prefBlockedOff.status, 200);
+      assert.deepEqual(await prefBlockedOff.json(), {
+        ok: true,
+        prefs: { enabled: true, notifyBlocked: false, notifyDone: true },
+      });
+
+      mock.snapshot.panes[1].agent_status = 'blocked';
+      mock.snapshot.agents[1].agent_status = 'blocked';
+      mock.paneContent['pane-2'] = { ansi: 'Approve?', clean: 'Approve?' };
+      await fetch(`${baseUrl}/api/snapshot`);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(sent.length, 0);
+
+      // 7. Transition blocked -> done triggers push when notifyDone: true
+      mock.snapshot.panes[1].agent_status = 'done';
+      mock.snapshot.agents[1].agent_status = 'done';
+      mock.paneContent['pane-2'] = { ansi: 'All 42 tests passed', clean: 'All 42 tests passed' };
+      await fetch(`${baseUrl}/api/snapshot`);
+      await waitUntil(() => sent.length === 1);
+      assert.equal(sent[0].payload.title, 'Test Runner finished');
+      assert.equal(sent[0].payload.body, 'All 42 tests passed');
+      assert.equal(sent[0].payload.status, 'done');
+      assert.equal(sent[0].payload.url, '/?machine=local&pane=pane-2');
+
+      // 8. Disable notifyDone -> working -> done does NOT trigger push
+      sent.length = 0;
+      const prefDoneOff = await fetch(`${baseUrl}/api/push/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: sampleSub.endpoint,
+          prefs: { notifyDone: false },
+        }),
+      });
+      assert.equal(prefDoneOff.status, 200);
+      assert.equal(pushManager.hasActiveSubscribers(), false);
+
+      mock.snapshot.panes[0].agent_status = 'working';
+      mock.snapshot.agents[0].agent_status = 'working';
+      await fetch(`${baseUrl}/api/snapshot`);
+      mock.snapshot.panes[0].agent_status = 'done';
+      mock.snapshot.agents[0].agent_status = 'done';
+      await fetch(`${baseUrl}/api/snapshot`);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(sent.length, 0);
+
+      // 9. Re-enable notifyBlocked & notifyDone, then disable master `enabled: false` -> skips push
+      await fetch(`${baseUrl}/api/push/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: sampleSub.endpoint,
+          prefs: { enabled: false, notifyBlocked: true, notifyDone: true },
+        }),
+      });
+      assert.equal(pushManager.hasActiveSubscribers(), false);
+      mock.snapshot.panes[1].agent_status = 'working';
+      mock.snapshot.agents[1].agent_status = 'working';
+      await fetch(`${baseUrl}/api/snapshot`);
+      mock.snapshot.panes[1].agent_status = 'blocked';
+      mock.snapshot.agents[1].agent_status = 'blocked';
+      await fetch(`${baseUrl}/api/snapshot`);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(sent.length, 0);
+
+      // 10. 410 Gone auto-prunes stale subscription on transition
+      await fetch(`${baseUrl}/api/push/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: sampleSub.endpoint,
+          prefs: { enabled: true, notifyBlocked: true, notifyDone: true },
+        }),
+      });
+      await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: sampleSub2 }),
+      });
+      assert.equal(pushManager.getSubscriptionCount(), 2);
+
+      failEndpoints.set(sampleSub.endpoint, 410);
+      const count = await pushManager.notifyAgentTransition({
+        machineId: 'gpu',
+        machineLabel: 'gpu',
+        paneId: 'pane-gpu-1',
+        title: 'Training',
+        status: 'done',
+        preview: 'Epoch 10 finished',
+      });
+      assert.equal(count, 1);
+      assert.equal(pushManager.getSubscriptionCount(), 1);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].sub.endpoint, sampleSub2.endpoint);
+      assert.equal(sent[0].payload.title, '[gpu] Training finished');
+      assert.equal(sent[0].payload.url, '/?machine=gpu&pane=pane-gpu-1');
+
+      // Pruned subscription returns 404 on POST /api/push/preferences
+      const missingPrefRes = await fetch(`${baseUrl}/api/push/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: sampleSub.endpoint,
+          prefs: { enabled: false },
+        }),
+      });
+      assert.equal(missingPrefRes.status, 404);
+
+      // 11. 410 Gone on POST /api/push/test auto-prunes and returns clear expired error
+      failNextWithStatusCode = 410;
+      const expiredTestRes = await fetch(`${baseUrl}/api/push/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: sampleSub2.endpoint }),
+      });
+      assert.equal(expiredTestRes.status, 400);
+      const expiredErr = (await expiredTestRes.json()) as { error: string };
+      assert.match(expiredErr.error, /Subscription expired/i);
+      assert.equal(pushManager.getSubscriptionCount(), 0);
+
+      // 12. POST /api/push/unsubscribe removes subscription cleanly
+      failEndpoints.clear();
+      await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: sampleSub }),
+      });
+      assert.equal(pushManager.getSubscriptionCount(), 1);
+
+      const unsubRes = await fetch(`${baseUrl}/api/push/unsubscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: sampleSub.endpoint }),
+      });
+      assert.equal(unsubRes.status, 200);
+      assert.deepEqual(await unsubRes.json(), { ok: true });
+      assert.equal(pushManager.getSubscriptionCount(), 0);
+    } finally {
+      await app.close();
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });
