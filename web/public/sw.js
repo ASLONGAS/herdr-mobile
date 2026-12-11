@@ -1,4 +1,6 @@
-const CACHE_NAME = 'herdr-pwa-v1';
+const CACHE_NAME = 'herdr-pwa-v2';
+const NAV_CACHE = 'herdr-nav-v1';
+const PENDING_NAV_KEY = '/__herdr_pending_nav';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -11,7 +13,13 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME && k !== NAV_CACHE)
+            .map((k) => caches.delete(k))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
@@ -99,44 +107,100 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
   const notifData = (event.notification && event.notification.data) || {};
-  const url = typeof notifData.url === 'string' && notifData.url ? notifData.url : '/';
-  const machineId = typeof notifData.machineId === 'string' ? notifData.machineId : undefined;
-  const paneId = typeof notifData.paneId === 'string' ? notifData.paneId : undefined;
+  const rawUrl = typeof notifData.url === 'string' && notifData.url ? notifData.url : '/';
+  const targetUrlObj = new URL(rawUrl, self.location.origin);
+
+  const machineId =
+    (typeof notifData.machineId === 'string' && notifData.machineId.trim()) ||
+    targetUrlObj.searchParams.get('machine') ||
+    undefined;
+  const paneId =
+    (typeof notifData.paneId === 'string' && notifData.paneId.trim()) ||
+    targetUrlObj.searchParams.get('pane') ||
+    undefined;
+
+  if (machineId && !targetUrlObj.searchParams.get('machine')) {
+    targetUrlObj.searchParams.set('machine', machineId);
+  }
+  if (paneId && !targetUrlObj.searchParams.get('pane')) {
+    targetUrlObj.searchParams.set('pane', paneId);
+  }
+
+  const targetUrl = targetUrlObj.href;
+  const navPayload = {
+    type: 'OPEN_PANE',
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    machineId,
+    paneId,
+    url: targetUrl,
+    ts: Date.now(),
+  };
 
   event.waitUntil(
-    self.clients
-      .matchAll({ type: 'window', includeUncontrolled: true })
-      .then(async (windowClients) => {
-        const sameOriginClients = windowClients.filter((client) => {
-          try {
-            return new URL(client.url).origin === self.location.origin;
-          } catch {
-            return false;
-          }
-        });
-
-        const existingClient =
-          sameOriginClients.find((client) => client.focused) || sameOriginClients[0];
-
-        if (existingClient) {
-          try {
-            await existingClient.focus();
-          } catch {
-            // Focus may be rejected by some browsers; still post navigation message
-          }
-          existingClient.postMessage({
-            type: 'OPEN_PANE',
-            machineId,
-            paneId,
-          });
-          return;
+    (async () => {
+      // 1. Persist pending navigation in Cache Storage so suspended/reloaded iOS PWAs
+      //    always pick it up on wake (visibilitychange/focus/mount) even if postMessage is dropped.
+      if (paneId || machineId) {
+        try {
+          const cache = await caches.open(NAV_CACHE);
+          await cache.put(
+            PENDING_NAV_KEY,
+            new Response(JSON.stringify(navPayload), {
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        } catch {
+          // Ignore cache write errors
         }
+      }
 
-        const targetUrl = new URL(url, self.location.origin).href;
-        if (self.clients.openWindow) {
-          await self.clients.openWindow(targetUrl);
+      // 2. Broadcast over BroadcastChannel for any active (even uncontrolled) window
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const bc = new BroadcastChannel('herdr-nav');
+          bc.postMessage(navPayload);
+          bc.close();
         }
-      })
+      } catch {
+        // BroadcastChannel optional
+      }
+
+      const windowClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+
+      const sameOriginClients = windowClients.filter((client) => {
+        try {
+          return new URL(client.url).origin === self.location.origin;
+        } catch {
+          return false;
+        }
+      });
+
+      const existingClient =
+        sameOriginClients.find((client) => client.focused) || sameOriginClients[0];
+
+      if (existingClient) {
+        try {
+          await existingClient.focus();
+        } catch {
+          // Focus may be rejected by some browsers; still post navigation message
+        }
+        for (const client of sameOriginClients) {
+          try {
+            client.postMessage(navPayload);
+          } catch {
+            // Ignore postMessage failures
+          }
+        }
+        return;
+      }
+
+      if (self.clients.openWindow) {
+        await self.clients.openWindow(targetUrl);
+      }
+    })()
   );
 });
 

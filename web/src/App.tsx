@@ -281,7 +281,7 @@ export function App() {
       return;
     }
     subscribePane(selectedPaneId, 500);
-  }, [selectedPaneId, viewMode, subscribePane]);
+  }, [activeMachineId, selectedPaneId, viewMode, subscribePane]);
 
   // Cmd/Ctrl+K quick switcher shortcut
   useEffect(() => {
@@ -379,15 +379,25 @@ export function App() {
     tabsById,
   ]);
 
+  const lastHandledNavIdRef = useRef<string | null>(null);
+
   const navigateToPane = useCallback(
     (machineId?: string, paneId?: string) => {
       const targetMachine = machineId?.trim();
       const targetPane = paneId?.trim();
 
-      if (targetMachine && targetMachine !== activeMachineId) {
+      // Dismiss any open modal/overlay so the user lands directly on the target session
+      setMenuOpen(false);
+      setNewModalOpen(false);
+      setNotificationsModalOpen(false);
+      setSwitcherOpen(false);
+      setTunnelModalOpen(false);
+      setLightboxIndex(null);
+
+      const switchingMachine = Boolean(targetMachine && targetMachine !== activeMachineId);
+      if (switchingMachine && targetMachine) {
         selectMachine(targetMachine);
         prevStatusesRef.current = new Map();
-        setLightboxIndex(null);
       }
 
       if (targetPane) {
@@ -395,36 +405,121 @@ export function App() {
         setSelectedPaneId(targetPane);
         setMobileScreen('session');
         setViewMode('clean');
-      } else if (targetMachine && targetMachine !== activeMachineId) {
+        if (!switchingMachine) {
+          refreshSnapshot();
+        }
+      } else if (switchingMachine) {
         pendingPaneRef.current = null;
         setSelectedPaneId(null);
         setMobileScreen('list');
       }
     },
-    [activeMachineId, selectMachine]
+    [activeMachineId, selectMachine, refreshSnapshot]
   );
 
   const navigateToPaneRef = useRef(navigateToPane);
   navigateToPaneRef.current = navigateToPane;
 
-  // Listen for Service Worker push notification click messages ({ type: 'OPEN_PANE', machineId, paneId })
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  const consumePendingNavCache = useCallback(async () => {
+    if (typeof caches === 'undefined') return;
+    try {
+      const cache = await caches.open('herdr-nav-v1');
+      const cached = await cache.match('/__herdr_pending_nav');
+      if (!cached) return;
+      await cache.delete('/__herdr_pending_nav');
 
-    const handleSwMessage = (event: MessageEvent) => {
-      const data = event.data as
-        | { type?: string; machineId?: string; paneId?: string }
-        | undefined;
-      if (data?.type === 'OPEN_PANE') {
+      const data = (await cached.json()) as {
+        id?: string;
+        machineId?: string;
+        paneId?: string;
+        ts?: number;
+      };
+      if (!data) return;
+      if (typeof data.ts === 'number' && Date.now() - data.ts > 60_000) return;
+      if (data.id && lastHandledNavIdRef.current === data.id) return;
+      if (data.id) {
+        lastHandledNavIdRef.current = data.id;
+      }
+      if (data.machineId || data.paneId) {
         navigateToPaneRef.current(data.machineId, data.paneId);
       }
-    };
-
-    navigator.serviceWorker.addEventListener('message', handleSwMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    } catch {
+      // Cache Storage unavailable or malformed
+    }
   }, []);
 
-  // Read initial ?machine=...&pane=... deep-link params (e.g. cold-opening from an iOS lock-screen push)
+  const clearPendingNavCache = useCallback(() => {
+    if (typeof caches === 'undefined') return;
+    void caches
+      .open('herdr-nav-v1')
+      .then((cache) => cache.delete('/__herdr_pending_nav'))
+      .catch(() => {});
+  }, []);
+
+  // Listen for push notification click deep-links via:
+  // 1) Service Worker postMessage
+  // 2) BroadcastChannel ('herdr-nav')
+  // 3) Cache Storage ('herdr-nav-v1') on visibilitychange / focus / pageshow (iOS PWA wake)
+  useEffect(() => {
+    const handleNavPayload = (data: unknown) => {
+      const payload = data as
+        | { type?: string; id?: string; machineId?: string; paneId?: string }
+        | undefined;
+      if (payload?.type !== 'OPEN_PANE') return;
+      if (payload.id && lastHandledNavIdRef.current === payload.id) return;
+      if (payload.id) {
+        lastHandledNavIdRef.current = payload.id;
+      }
+      clearPendingNavCache();
+      navigateToPaneRef.current(payload.machineId, payload.paneId);
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      handleNavPayload(event.data);
+    };
+
+    const hasSw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+    if (hasSw) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel('herdr-nav');
+        bc.onmessage = (event) => handleNavPayload(event.data);
+      } catch {
+        bc = null;
+      }
+    }
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        void consumePendingNavCache();
+      }
+    };
+    const handleFocus = () => {
+      void consumePendingNavCache();
+    };
+
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('pageshow', handleFocus);
+
+    return () => {
+      if (hasSw) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+      if (bc) {
+        bc.close();
+      }
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('pageshow', handleFocus);
+    };
+  }, [consumePendingNavCache, clearPendingNavCache]);
+
+  // Read initial ?machine=...&pane=... deep-link params AND any pending Cache Storage nav
   useEffect(() => {
     if (!healthChecked || authRequired || deepLinkConsumedRef.current) return;
     deepLinkConsumedRef.current = true;
@@ -434,14 +529,17 @@ export function App() {
     const paneParam = params.get('pane') ?? undefined;
 
     if (machineParam || paneParam) {
+      clearPendingNavCache();
       navigateToPaneRef.current(machineParam, paneParam);
       params.delete('machine');
       params.delete('pane');
       const nextSearch = params.toString();
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', nextUrl);
+    } else {
+      void consumePendingNavCache();
     }
-  }, [healthChecked, authRequired]);
+  }, [healthChecked, authRequired, consumePendingNavCache, clearPendingNavCache]);
 
   const handleSelectMachine = useCallback(
     (machineId: string) => {
