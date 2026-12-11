@@ -1,0 +1,18 @@
+{
+  "name": "herdr-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Modern mobile-first web terminal & PWA for Herdr with live agent controls, raw ttyd mode, and devtunnel remote access",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "npm --workspace web run build && npm --workspace server run build",
+    "start": "node server/dist/index.js",
+    "start:tunnel": "node server/dist/index.js --tunnel",
+    "tunnel": "node scripts/tunnel.mjs",
+    "test": "npm --workspace server run test && npm --workspace web run typecheck"
+  }
+}

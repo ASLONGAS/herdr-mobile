@@ -1,0 +1,1424 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { WebSocket } from 'ws';
+import { HerdrRpcError, extractId } from './herdr-client.js';
+import { extractInlineTerminalImages } from './image-utils.js';
+import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
+import { createAppServer } from './server.js';
+import {
+  clearTranscriptCaches,
+  encodeClaudeProjectDir,
+  readClaudeTranscript,
+  readCodexTranscript,
+} from './transcript-reader.js';
+import { extractDevtunnelUrls } from './tunnel-manager.js';
+import type {
+  AgentStartOptions,
+  HerdrSnapshot,
+  IHerdrClient,
+  PaneReadOptions,
+  PaneSplitOptions,
+  TabCreateOptions,
+  WorkspaceCreateOptions,
+} from './types.js';
+
+interface RecordedCall {
+  method: string;
+  args: unknown[];
+}
+
+class MockHerdrClient extends EventEmitter implements IHerdrClient {
+  connected = true;
+  version: string | null = '0.9.1';
+  protocol: string | number | null = 2;
+  calls: RecordedCall[] = [];
+  failAgentPromptWith: Error | null = null;
+  failStartAgentWith: Error | null = null;
+
+  snapshot: HerdrSnapshot = {
+    version: '0.9.1',
+    protocol: 2,
+    focused_workspace_id: 'ws-1',
+    focused_tab_id: 'tab-1',
+    focused_pane_id: 'pane-agent',
+    workspaces: [{ id: 'ws-1', label: 'Main' }],
+    tabs: [{ id: 'tab-1', workspace_id: 'ws-1', label: 'Tab 1' }],
+    panes: [
+      { id: 'pane-agent', workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Claude' },
+      { id: 'pane-blocked', workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Codex' },
+      { id: 'pane-shell', workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Shell' },
+    ],
+    layouts: {},
+    agents: [
+      { id: 'ag-1', pane_id: 'pane-agent', kind: 'claude', name: 'claude', status: 'idle' },
+      { id: 'ag-2', pane_id: 'pane-blocked', kind: 'codex', name: 'codex', status: 'blocked' },
+    ],
+  };
+
+  paneContent: Record<string, { ansi: string; clean: string }> = {
+    'pane-agent': {
+      ansi: '\x1b[32mReady>\x1b[0m awaiting prompt\n──────────\n',
+      clean: 'Ready> awaiting prompt\n──────────\n',
+    },
+    'pane-blocked': {
+      ansi: '\x1b[33mApprove command? [y/n]\x1b[0m',
+      clean: 'Approve command? [y/n]',
+    },
+    'pane-shell': {
+      ansi: 'PS Q:\\src> ls',
+      clean: 'PS Q:\\src> ls',
+    },
+  };
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getVersionInfo(): { version: string | null; protocol: string | number | null } {
+    return { version: this.version, protocol: this.protocol };
+  }
+
+  async ping(): Promise<{ ok: boolean; version?: string; protocol?: string | number }> {
+    this.calls.push({ method: 'ping', args: [] });
+    return { ok: this.connected, version: this.version ?? undefined, protocol: this.protocol ?? undefined };
+  }
+
+  async getSnapshot(): Promise<HerdrSnapshot> {
+    this.calls.push({ method: 'getSnapshot', args: [] });
+    return structuredClone(this.snapshot);
+  }
+
+  async readPane(paneId: string, opts?: PaneReadOptions): Promise<string> {
+    this.calls.push({ method: 'readPane', args: [paneId, opts] });
+    const entry = this.paneContent[paneId] ?? { ansi: '', clean: '' };
+    return opts?.format === 'ansi' ? entry.ansi : entry.clean;
+  }
+
+  async sendKeys(paneId: string, keys: string[]): Promise<void> {
+    this.calls.push({ method: 'sendKeys', args: [paneId, keys] });
+  }
+
+  async sendText(paneId: string, text: string): Promise<void> {
+    this.calls.push({ method: 'sendText', args: [paneId, text] });
+  }
+
+  async promptAgent(paneId: string, text: string): Promise<void> {
+    this.calls.push({ method: 'promptAgent', args: [paneId, text] });
+    if (this.failAgentPromptWith) {
+      throw this.failAgentPromptWith;
+    }
+  }
+
+  async focusPane(paneId: string): Promise<void> {
+    this.calls.push({ method: 'focusPane', args: [paneId] });
+  }
+
+  async splitPane(paneId: string, opts?: PaneSplitOptions): Promise<{ paneId: string | null }> {
+    this.calls.push({ method: 'splitPane', args: [paneId, opts] });
+    return { paneId: 'pane-new-split' };
+  }
+
+  async closePane(paneId: string): Promise<void> {
+    this.calls.push({ method: 'closePane', args: [paneId] });
+  }
+
+  async createTab(opts?: TabCreateOptions): Promise<{ tabId: string | null; paneId: string | null }> {
+    this.calls.push({ method: 'createTab', args: [opts] });
+    return { tabId: 'tab-2', paneId: 'pane-tab-2' };
+  }
+
+  async createWorkspace(opts?: WorkspaceCreateOptions): Promise<{
+    workspaceId: string | null;
+    tabId: string | null;
+    paneId: string | null;
+  }> {
+    this.calls.push({ method: 'createWorkspace', args: [opts] });
+    return { workspaceId: 'ws-2', tabId: 'tab-3', paneId: 'pane-ws-2' };
+  }
+
+  async startAgent(opts: AgentStartOptions): Promise<void> {
+    this.calls.push({ method: 'startAgent', args: [opts] });
+    if (this.failStartAgentWith) {
+      throw this.failStartAgentWith;
+    }
+  }
+
+  startEventStream(): void {
+    this.calls.push({ method: 'startEventStream', args: [] });
+  }
+
+  stopEventStream(): void {
+    this.calls.push({ method: 'stopEventStream', args: [] });
+  }
+}
+
+function waitForWsMessage(
+  ws: WebSocket,
+  predicate: (msg: Record<string, unknown>) => boolean,
+  timeoutMs = 5000,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for WebSocket message`));
+    }, timeoutMs);
+
+    const onMessage = (raw: WebSocket.RawData) => {
+      try {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (predicate(parsed)) {
+          cleanup();
+          resolve(parsed);
+        }
+      } catch {
+        // Ignore non-JSON
+      }
+    };
+
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+
+    const onClose = () => {
+      cleanup();
+      reject(new Error('WebSocket closed before expected message arrived'));
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.off('message', onMessage);
+      ws.off('error', onError);
+      ws.off('close', onClose);
+    };
+
+    ws.on('message', onMessage);
+    ws.on('error', onError);
+    ws.on('close', onClose);
+  });
+}
+
+describe('herdr-web server authentication', () => {
+  it('enforces token via Bearer header, query param, and cookie login', async () => {
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      token: 'super-secret-token-123',
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. /api/health is accessible without auth and reports authRequired: true
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as Record<string, unknown>;
+      assert.equal(health.ok, true);
+      assert.equal(health.authRequired, true);
+
+      // 2. Unauthenticated /api/snapshot rejected with 401
+      const unauthRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(unauthRes.status, 401);
+
+      // 3. Invalid Bearer token rejected with 401
+      const badBearerRes = await fetch(`${baseUrl}/api/snapshot`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      assert.equal(badBearerRes.status, 401);
+
+      // 4. Valid Bearer token succeeds
+      const bearerRes = await fetch(`${baseUrl}/api/snapshot`, {
+        headers: { Authorization: 'Bearer super-secret-token-123' },
+      });
+      assert.equal(bearerRes.status, 200);
+
+      // 5. Valid query param ?token=... succeeds
+      const queryRes = await fetch(`${baseUrl}/api/snapshot?token=super-secret-token-123`);
+      assert.equal(queryRes.status, 200);
+
+      // 6. POST /api/auth/login rejects bad token
+      const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'nope' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      // 7. POST /api/auth/login sets HttpOnly cookie and cookie authenticates subsequent requests
+      const goodLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'super-secret-token-123' }),
+      });
+      assert.equal(goodLogin.status, 200);
+      const setCookie = goodLogin.headers.get('set-cookie') ?? '';
+      assert.match(setCookie, /herdr_web_token=super-secret-token-123/);
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Lax/i);
+
+      const cookiePair = setCookie.split(';')[0];
+      const cookieRes = await fetch(`${baseUrl}/api/snapshot`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(cookieRes.status, 200);
+
+      // 8. Unauthorized WebSocket upgrade rejected with 401
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+            ws.once('open', () => {
+              ws.close();
+              resolve();
+            });
+            ws.once('unexpected-response', (_req, res) => {
+              reject(new Error(`WS HTTP ${res.statusCode}`));
+            });
+            ws.once('error', reject);
+          }),
+        /401/,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('herdr-web REST API with mocked HerdrClient', () => {
+  it('handles health, snapshot, previews, read, prompt routing, keys, split, tab/workspace/agent ops', async () => {
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // GET /api/health
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as Record<string, unknown>;
+      assert.equal(health.ok, true);
+      assert.equal(health.herdrConnected, true);
+      assert.equal(health.version, '0.9.1');
+      assert.equal(health.protocol, 2);
+      assert.equal(health.authRequired, false);
+      assert.equal(typeof health.ptyAvailable, 'boolean');
+
+      // GET /api/snapshot -> includes meaningful 1-line previews (skipping divider line)
+      const snapRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(snapRes.status, 200);
+      const snapBody = (await snapRes.json()) as {
+        snapshot: HerdrSnapshot;
+        previews: Record<string, string>;
+      };
+      assert.equal(snapBody.snapshot.panes.length, 3);
+      assert.equal(snapBody.previews['pane-agent'], 'Ready> awaiting prompt');
+      assert.equal(snapBody.previews['pane-blocked'], 'Approve command? [y/n]');
+      assert.equal(snapBody.previews['pane-shell'], 'PS Q:\\src> ls');
+
+      // GET /api/pane/:id/read
+      const readRes = await fetch(
+        `${baseUrl}/api/pane/pane-agent/read?source=recent&format=ansi&lines=120`,
+      );
+      assert.equal(readRes.status, 200);
+      const readBody = (await readRes.json()) as Record<string, unknown>;
+      assert.equal(readBody.paneId, 'pane-agent');
+      assert.equal(readBody.source, 'recent');
+      assert.equal(readBody.format, 'ansi');
+      assert.match(String(readBody.text), /Ready>/);
+
+      // POST /api/pane/pane-agent/prompt -> uses agent.prompt for idle agent
+      mock.calls = [];
+      const agentPromptRes = await fetch(`${baseUrl}/api/pane/pane-agent/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'run tests' }),
+      });
+      assert.equal(agentPromptRes.status, 200);
+      assert.deepEqual(await agentPromptRes.json(), { ok: true, method: 'agent.prompt' });
+      assert.deepEqual(mock.calls, [{ method: 'promptAgent', args: ['pane-agent', 'run tests'] }]);
+
+      // POST /api/pane/pane-blocked/prompt -> blocked agent falls back directly to send_text + enter
+      mock.calls = [];
+      const blockedPromptRes = await fetch(`${baseUrl}/api/pane/pane-blocked/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'y' }),
+      });
+      assert.equal(blockedPromptRes.status, 200);
+      assert.deepEqual(await blockedPromptRes.json(), { ok: true, method: 'pane.send_text' });
+      assert.deepEqual(mock.calls, [
+        { method: 'sendText', args: ['pane-blocked', 'y'] },
+        { method: 'sendKeys', args: ['pane-blocked', ['enter']] },
+      ]);
+
+      // POST /api/pane/pane-shell/prompt -> shell pane uses send_text + enter
+      mock.calls = [];
+      const shellPromptRes = await fetch(`${baseUrl}/api/pane/pane-shell/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'git status' }),
+      });
+      assert.equal(shellPromptRes.status, 200);
+      assert.deepEqual(await shellPromptRes.json(), { ok: true, method: 'pane.send_text' });
+      assert.deepEqual(mock.calls, [
+        { method: 'sendText', args: ['pane-shell', 'git status'] },
+        { method: 'sendKeys', args: ['pane-shell', ['enter']] },
+      ]);
+
+      // POST /api/pane/pane-agent/prompt -> fallback if agent.prompt returns agent_not_found
+      mock.calls = [];
+      mock.failAgentPromptWith = new HerdrRpcError('agent_not_found', 'No agent in pane');
+      const fallbackPromptRes = await fetch(`${baseUrl}/api/pane/pane-agent/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'hello' }),
+      });
+      mock.failAgentPromptWith = null;
+      assert.equal(fallbackPromptRes.status, 200);
+      assert.deepEqual(await fallbackPromptRes.json(), { ok: true, method: 'pane.send_text' });
+      assert.deepEqual(mock.calls, [
+        { method: 'promptAgent', args: ['pane-agent', 'hello'] },
+        { method: 'sendText', args: ['pane-agent', 'hello'] },
+        { method: 'sendKeys', args: ['pane-agent', ['enter']] },
+      ]);
+
+      // POST /api/pane/:id/keys
+      mock.calls = [];
+      const keysRes = await fetch(`${baseUrl}/api/pane/pane-shell/keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: ['ctrl+c'] }),
+      });
+      assert.equal(keysRes.status, 200);
+      assert.deepEqual(await keysRes.json(), { ok: true });
+      assert.deepEqual(mock.calls, [{ method: 'sendKeys', args: ['pane-shell', ['ctrl+c']] }]);
+
+      // POST /api/pane/:id/split, /tab/create, /workspace/create, /agent/start, /tunnel
+      const splitRes = await fetch(`${baseUrl}/api/pane/pane-shell/split`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direction: 'down', focus: true }),
+      });
+      assert.equal(splitRes.status, 200);
+      assert.deepEqual(await splitRes.json(), { ok: true, paneId: 'pane-new-split' });
+
+      const tabRes = await fetch(`${baseUrl}/api/tab/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceId: 'ws-1', label: 'New Tab' }),
+      });
+      assert.equal(tabRes.status, 200);
+      assert.deepEqual(await tabRes.json(), { ok: true, tabId: 'tab-2', paneId: 'pane-tab-2' });
+
+      const wsCreateRes = await fetch(`${baseUrl}/api/workspace/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: 'Work' }),
+      });
+      assert.equal(wsCreateRes.status, 200);
+      assert.deepEqual(await wsCreateRes.json(), {
+        ok: true,
+        workspaceId: 'ws-2',
+        tabId: 'tab-3',
+        paneId: 'pane-ws-2',
+      });
+
+      const startAgentRes = await fetch(`${baseUrl}/api/agent/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paneId: 'pane-shell', kind: 'claude', name: 'claude-1' }),
+      });
+      assert.equal(startAgentRes.status, 200);
+      assert.deepEqual(await startAgentRes.json(), { ok: true });
+
+      const tunnelRes = await fetch(`${baseUrl}/api/tunnel`);
+      assert.equal(tunnelRes.status, 200);
+      const tunnelStatus = (await tunnelRes.json()) as Record<string, unknown>;
+      assert.equal(tunnelStatus.running, false);
+      assert.equal(tunnelStatus.url, null);
+      assert.equal(tunnelStatus.authMode, 'private');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('herdr-web /ws/herdr live streaming & diff push', () => {
+  it('sends initial snapshot/status, pushes pane_output only on changes, and handles actions', async () => {
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      pollFastMs: 40,
+      pollIdleMs: 80,
+    });
+
+    const { port } = await app.start();
+    let ws: WebSocket | null = null;
+
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const received: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        received.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      // Wait for initial snapshot and status
+      const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+        const start = Date.now();
+        while (!fn()) {
+          if (Date.now() - start > timeoutMs) {
+            throw new Error(`Condition not met within ${timeoutMs}ms`);
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+
+      await waitUntil(
+        () =>
+          received.some((m) => m.type === 'snapshot') &&
+          received.some((m) => m.type === 'status'),
+      );
+
+      const snapMsg = received.find((m) => m.type === 'snapshot')!;
+      assert.equal(snapMsg.connected, true);
+      assert.ok(snapMsg.snapshot);
+
+      // Subscribe to pane-agent
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'pane-agent' }));
+
+      await waitUntil(
+        () => received.filter((m) => m.type === 'pane_output').length >= 1,
+      );
+
+      const firstOut = received.find((m) => m.type === 'pane_output')!;
+      assert.equal(firstOut.paneId, 'pane-agent');
+      assert.equal(firstOut.revision, 1);
+      assert.match(String(firstOut.clean), /awaiting prompt/);
+
+      // Wait 180ms without modifying pane output -> should NOT push duplicate pane_output
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(received.filter((m) => m.type === 'pane_output').length, 1);
+
+      // Mutate pane output -> poller should detect hash diff and push revision 2
+      mock.paneContent['pane-agent'] = {
+        ansi: '\x1b[32mDone!\x1b[0m All tests passed.',
+        clean: 'Done! All tests passed.',
+      };
+
+      await waitUntil(
+        () => received.filter((m) => m.type === 'pane_output').length >= 2,
+      );
+      const outputs = received.filter((m) => m.type === 'pane_output');
+      assert.equal(outputs[1].revision, 2);
+      assert.equal(outputs[1].clean, 'Done! All tests passed.');
+
+      // Test WS pane_keys action
+      mock.calls = [];
+      ws.send(JSON.stringify({ type: 'pane_keys', paneId: 'pane-agent', keys: ['escape'] }));
+      await waitUntil(() => mock.calls.some((c) => c.method === 'sendKeys'));
+      assert.deepEqual(
+        mock.calls.find((c) => c.method === 'sendKeys'),
+        { method: 'sendKeys', args: ['pane-agent', ['escape']] },
+      );
+    } finally {
+      ws?.close();
+      await app.close();
+    }
+  });
+});
+
+describe('devtunnel URL extraction helper', () => {
+  it('prefers Connect via browser URL and strips ANSI and trailing punctuation', () => {
+    const sample = [
+      '\x1b[36mHosting port 7681...\x1b[0m',
+      'Inspect network activity: https://abc123-7681-inspect.euw.devtunnels.ms/',
+      'Connect via browser: \x1b[32mhttps://abc123-7681.euw.devtunnels.ms.\x1b[0m',
+    ].join('\n');
+
+    const { browserUrl, anyUrl } = extractDevtunnelUrls(sample);
+    assert.equal(browserUrl, 'https://abc123-7681.euw.devtunnels.ms');
+    assert.equal(anyUrl, 'https://abc123-7681.euw.devtunnels.ms');
+  });
+});
+
+describe('herdr-web /ws/pty real ConPTY echo test', () => {
+  it('spawns a real shell PTY, accepts input and resize, and streams echoed output', async (t) => {
+    if (!isPtyAvailable()) {
+      t.skip('@lydell/node-pty is unavailable in this environment');
+      return;
+    }
+
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    let ws: WebSocket | null = null;
+
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=shell&cols=100&rows=30`);
+
+      let output = '';
+      const readyPromise = waitForWsMessage(ws, (m) => m.type === 'ready', 8000);
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+          if (msg.type === 'output' && typeof msg.data === 'string') {
+            output += msg.data;
+          }
+        } catch {
+          // Ignore
+        }
+      });
+
+      const readyMsg = await readyPromise;
+      assert.equal(readyMsg.type, 'ready');
+      assert.equal(typeof readyMsg.pid, 'number');
+      assert.ok((readyMsg.pid as number) >= 0);
+      assert.equal(typeof readyMsg.command, 'string');
+
+      // Resize and echo a unique marker
+      ws.send(JSON.stringify({ type: 'resize', cols: 110, rows: 32 }));
+      const marker = 'HERDR_PTY_E2E_OK_9472';
+      // Delay briefly so shell prompt finishes initializing, then send echo
+      await new Promise((r) => setTimeout(r, 400));
+      ws.send(JSON.stringify({ type: 'input', data: `echo ${marker}\r\n` }));
+
+      const start = Date.now();
+      while (!output.includes(marker)) {
+        if (Date.now() - start > 10_000) {
+          assert.fail(`Expected PTY output to contain ${marker}, got:\n${output.slice(-500)}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      assert.ok(output.includes(marker));
+    } finally {
+      ws?.close();
+      await app.close();
+    }
+  });
+});
+
+// Valid 1x1 transparent PNG
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+describe('real Herdr snapshot field names & nested RPC IDs', () => {
+  it('supports pane_id, tab_id, workspace_id, and agent_status across previews and prompt routing', async () => {
+    const mock = new MockHerdrClient();
+    mock.snapshot = {
+      version: '0.10.0',
+      protocol: 2,
+      focused_workspace_id: 'ws-real-1',
+      focused_tab_id: 'tab-real-1',
+      focused_pane_id: 'pane-real-idle',
+      workspaces: [{ workspace_id: 'ws-real-1', label: 'Real Workspace' }],
+      tabs: [{ tab_id: 'tab-real-1', workspace_id: 'ws-real-1', label: 'Real Tab' }],
+      panes: [
+        {
+          pane_id: 'pane-real-idle',
+          workspace_id: 'ws-real-1',
+          tab_id: 'tab-real-1',
+          agent_status: 'idle',
+          title: 'Claude',
+        },
+        {
+          pane_id: 'pane-real-blocked',
+          workspace_id: 'ws-real-1',
+          tab_id: 'tab-real-1',
+          agent_status: 'blocked',
+          title: 'Codex',
+        },
+        {
+          pane_id: 'pane-real-shell',
+          workspace_id: 'ws-real-1',
+          tab_id: 'tab-real-1',
+          title: 'PowerShell',
+        },
+      ],
+      agents: [
+        { pane_id: 'pane-real-idle', kind: 'claude', agent_status: 'idle' },
+        { pane_id: 'pane-real-blocked', kind: 'codex', agent_status: 'blocked' },
+      ],
+    };
+    mock.paneContent = {
+      'pane-real-idle': { ansi: 'Claude ready', clean: 'Claude ready' },
+      'pane-real-blocked': { ansi: 'Approve? [y/n]', clean: 'Approve? [y/n]' },
+      'pane-real-shell': { ansi: 'PS> echo ok', clean: 'PS> echo ok' },
+    };
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // Previews keyed by pane_id
+      const snapRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(snapRes.status, 200);
+      const snapBody = (await snapRes.json()) as {
+        snapshot: HerdrSnapshot;
+        previews: Record<string, string>;
+      };
+      assert.equal(snapBody.previews['pane-real-idle'], 'Claude ready');
+      assert.equal(snapBody.previews['pane-real-blocked'], 'Approve? [y/n]');
+      assert.equal(snapBody.previews['pane-real-shell'], 'PS> echo ok');
+
+      // Idle agent with agent_status uses agent.prompt
+      mock.calls = [];
+      const idleRes = await fetch(`${baseUrl}/api/pane/pane-real-idle/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'inspect diff' }),
+      });
+      assert.equal(idleRes.status, 200);
+      assert.deepEqual(await idleRes.json(), { ok: true, method: 'agent.prompt' });
+
+      // Blocked agent with agent_status falls back to pane.send_text
+      mock.calls = [];
+      const blockedRes = await fetch(`${baseUrl}/api/pane/pane-real-blocked/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'y' }),
+      });
+      assert.equal(blockedRes.status, 200);
+      assert.deepEqual(await blockedRes.json(), { ok: true, method: 'pane.send_text' });
+
+      // Verify extractId handles real nested Herdr RPC responses
+      assert.equal(
+        extractId({ pane: { pane_id: 'p-split-1' } }, 'pane_id', 'paneId', 'pane', 'root_pane', 'id'),
+        'p-split-1',
+      );
+      const tabCreatePayload = {
+        tab: { tab_id: 't-create-1', workspace_id: 'w-1' },
+        root_pane: { pane_id: 'p-root-1', tab_id: 't-create-1' },
+      };
+      assert.equal(extractId(tabCreatePayload, 'tab_id', 'tabId', 'tab'), 't-create-1');
+      assert.equal(
+        extractId(tabCreatePayload, 'pane_id', 'paneId', 'root_pane', 'pane'),
+        'p-root-1',
+      );
+      const wsCreatePayload = {
+        workspace: { workspace_id: 'w-create-1' },
+        tab: { tab_id: 't-create-2', workspace_id: 'w-create-1' },
+        root_pane: { pane_id: 'p-root-2', tab_id: 't-create-2', workspace_id: 'w-create-1' },
+      };
+      assert.equal(
+        extractId(wsCreatePayload, 'workspace_id', 'workspaceId', 'workspace'),
+        'w-create-1',
+      );
+      assert.equal(extractId(wsCreatePayload, 'tab_id', 'tabId', 'tab'), 't-create-2');
+      assert.equal(
+        extractId(wsCreatePayload, 'pane_id', 'paneId', 'root_pane', 'pane'),
+        'p-root-2',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('image upload, path verification, safe serving, and inline terminal images', () => {
+  it('supports POST /api/upload -> POST /api/images/check -> GET /api/image and blocks non-images', async () => {
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-img-test-'));
+    const txtFile = path.join(tmpDir, 'notes.txt');
+    const envFile = path.join(tmpDir, '.env');
+    const svgFile = path.join(tmpDir, 'diagram.svg');
+    let uploadedPath: string | null = null;
+
+    try {
+      await fs.promises.writeFile(txtFile, 'secret text');
+      await fs.promises.writeFile(envFile, 'API_KEY=123');
+      await fs.promises.writeFile(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+      // 1. POST /api/upload with valid PNG data URL
+      const uploadRes = await fetch(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'screenshot.png',
+          dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}`,
+        }),
+      });
+      assert.equal(uploadRes.status, 200);
+      const uploaded = (await uploadRes.json()) as {
+        ok: boolean;
+        path: string;
+        name: string;
+        size: number;
+        url: string;
+      };
+      assert.equal(uploaded.ok, true);
+      assert.ok(uploaded.path.endsWith('.png'));
+      assert.ok(uploaded.name.endsWith('-screenshot.png'));
+      assert.equal(uploaded.size, Buffer.from(TINY_PNG_BASE64, 'base64').length);
+      assert.ok(uploaded.url.startsWith('/api/image?path='));
+      uploadedPath = uploaded.path;
+
+      // SVG upload must be rejected
+      const svgUploadRes = await fetch(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'evil.svg',
+          dataUrl: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}`,
+        }),
+      });
+      assert.equal(svgUploadRes.status, 400);
+
+      // 2. POST /api/images/check validates existing images & rejects non-images / missing files
+      const checkRes = await fetch(`${baseUrl}/api/images/check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          candidates: [
+            `"${uploaded.path}"`,
+            'diagram.svg',
+            txtFile,
+            envFile,
+            path.join(tmpDir, 'missing.png'),
+          ],
+          cwd: tmpDir,
+        }),
+      });
+      assert.equal(checkRes.status, 200);
+      const checkBody = (await checkRes.json()) as {
+        existing: Array<{ raw: string; resolved: string; name: string; size: number; url: string }>;
+      };
+      assert.equal(checkBody.existing.length, 2);
+      assert.equal(checkBody.existing[0].resolved, path.resolve(uploaded.path));
+      assert.equal(checkBody.existing[1].resolved, path.resolve(svgFile));
+
+      // 3. GET /api/image serves uploaded PNG bytes with safe headers
+      const imgRes = await fetch(`${baseUrl}${uploaded.url}`);
+      assert.equal(imgRes.status, 200);
+      assert.equal(imgRes.headers.get('content-type'), 'image/png');
+      assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(imgRes.headers.get('cache-control'), 'private, max-age=15');
+      const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+      assert.deepEqual(imgBuf, Buffer.from(TINY_PNG_BASE64, 'base64'));
+
+      // GET /api/image serves SVG with sandbox CSP
+      const svgRes = await fetch(
+        `${baseUrl}/api/image?path=${encodeURIComponent('diagram.svg')}&cwd=${encodeURIComponent(tmpDir)}`,
+      );
+      assert.equal(svgRes.status, 200);
+      assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
+      assert.match(svgRes.headers.get('content-security-policy') ?? '', /sandbox/);
+
+      // 4. GET /api/image rejects .txt and .env with 403
+      const txtRes = await fetch(`${baseUrl}/api/image?path=${encodeURIComponent(txtFile)}`);
+      assert.equal(txtRes.status, 403);
+      const envRes = await fetch(`${baseUrl}/api/image?path=${encodeURIComponent(envFile)}`);
+      assert.equal(envRes.status, 403);
+    } finally {
+      await app.close();
+      if (uploadedPath) {
+        await fs.promises.rm(uploadedPath, { force: true }).catch(() => {});
+      }
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('extracts iTerm2 OSC 1337 PNG inline images and streams them in WS pane_output', async () => {
+    const encodedName = Buffer.from('plot.png', 'utf8').toString('base64');
+    const osc1337 = `\x1b]1337;File=inline=1;name=${encodedName}:${TINY_PNG_BASE64}\x07`;
+    const extracted = extractInlineTerminalImages(`before\n${osc1337}\nafter`);
+
+    assert.equal(extracted.length, 1);
+    assert.equal(extracted[0].name, 'plot.png');
+    assert.equal(extracted[0].dataUrl, `data:image/png;base64,${TINY_PNG_BASE64}`);
+    assert.ok(extracted[0].id.length >= 8);
+
+    // Also verify Kitty single-frame PNG extraction
+    const kittyAnsi = `\x1b_Ga=T,f=100;${TINY_PNG_BASE64}\x1b\\`;
+    const kittyExtracted = extractInlineTerminalImages(kittyAnsi);
+    assert.equal(kittyExtracted.length, 1);
+    assert.equal(kittyExtracted[0].dataUrl, `data:image/png;base64,${TINY_PNG_BASE64}`);
+
+    // Verify WS pane_output includes inlineImages automatically
+    const mock = new MockHerdrClient();
+    mock.paneContent['pane-agent'] = {
+      ansi: `Chart:\n${osc1337}\n`,
+      clean: 'Chart:\n',
+    };
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      pollFastMs: 40,
+      pollIdleMs: 80,
+    });
+    const { port } = await app.start();
+    let ws: WebSocket | null = null;
+
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      const outPromise = waitForWsMessage(ws, (m) => m.type === 'pane_output', 3000);
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'pane-agent' }));
+      const outMsg = await outPromise;
+      const inlineImages = outMsg.inlineImages as Array<{ id: string; dataUrl: string; name?: string }>;
+      assert.equal(inlineImages.length, 1);
+      assert.equal(inlineImages[0].name, 'plot.png');
+      assert.equal(inlineImages[0].dataUrl, `data:image/png;base64,${TINY_PNG_BASE64}`);
+    } finally {
+      ws?.close();
+      await app.close();
+    }
+  });
+});
+
+describe('pty-manager HERDR_* env sanitization and attach mode', () => {
+  it('strips all HERDR_* env vars while preserving other vars and setting TERM/COLORTERM', () => {
+    const dirtyEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HOME: '/home/dev',
+      HERDR_ENV: '1',
+      HERDR_PANE_ID: 'pane-123',
+      HERDR_TAB_ID: 'tab-456',
+      HERDR_WORKSPACE_ID: 'ws-789',
+      HERDR_TERMINAL_ID: 'term-1',
+      HERDR_CLIENT_ID: 'client-1',
+      HERDR_SOCKET_PATH: '\\\\.\\pipe\\herdr.sock',
+      herdr_custom: 'lower-case',
+      TERM: 'dumb',
+    };
+
+    const clean = buildCleanPtyEnv(dirtyEnv);
+    assert.equal(clean.PATH, '/usr/bin');
+    assert.equal(clean.HOME, '/home/dev');
+    assert.equal(clean.TERM, 'xterm-256color');
+    assert.equal(clean.COLORTERM, 'truecolor');
+    for (const key of Object.keys(clean)) {
+      assert.ok(!key.toUpperCase().startsWith('HERDR_'), `Unexpected leaked key: ${key}`);
+    }
+  });
+
+  it('rejects attach mode without paneId and strips HERDR_* in real spawned PTY', async (t) => {
+    if (!isPtyAvailable()) {
+      t.skip('@lydell/node-pty is unavailable in this environment');
+      return;
+    }
+
+    const ptyManager = new PtyManager();
+    assert.throws(() => ptyManager.spawn({ cmd: 'attach' }), /paneId is required/i);
+
+    const prevHerdrEnv = process.env.HERDR_ENV;
+    const prevHerdrPaneId = process.env.HERDR_PANE_ID;
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'nested-pane-guard';
+
+    let session;
+    try {
+      session = ptyManager.spawn({ cmd: 'shell', cols: 100, rows: 30 });
+      let output = '';
+      session.onData((chunk) => {
+        output += chunk;
+      });
+
+      await new Promise((r) => setTimeout(r, 400));
+      const probeCmd =
+        process.platform === 'win32'
+          ? 'Write-Output "HERDR_CHECK=[$env:HERDR_ENV][$env:HERDR_PANE_ID]"\r\n'
+          : 'printf "HERDR_CHECK=[%s][%s]\\n" "$HERDR_ENV" "$HERDR_PANE_ID"\n';
+      session.write(probeCmd);
+
+      const start = Date.now();
+      while (!output.includes('HERDR_CHECK=[][]')) {
+        if (Date.now() - start > 10_000) {
+          assert.fail(`Expected HERDR_CHECK=[][] in PTY output, got:\n${output.slice(-600)}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(output.includes('HERDR_CHECK=[][]'));
+    } finally {
+      session?.kill();
+      ptyManager.killAll();
+      if (prevHerdrEnv === undefined) delete process.env.HERDR_ENV;
+      else process.env.HERDR_ENV = prevHerdrEnv;
+      if (prevHerdrPaneId === undefined) delete process.env.HERDR_PANE_ID;
+      else process.env.HERDR_PANE_ID = prevHerdrPaneId;
+    }
+  });
+});
+
+describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () => {
+  it('parses Claude JSONL with merged assistant chunks, tool results, reminder stripping, and continued-in chain', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-transcript-test-'));
+    const claudeProjectsDir = path.join(tmpRoot, 'claude-projects');
+    const codexSessionsDir = path.join(tmpRoot, 'codex-sessions');
+    const fakeCwd = 'Q:\\src\\MyProject';
+    const encodedDir = encodeClaudeProjectDir(fakeCwd);
+    assert.equal(encodedDir, 'Q--src-MyProject');
+
+    const projectDir = path.join(claudeProjectsDir, encodedDir);
+    await fs.promises.mkdir(projectDir, { recursive: true });
+    await fs.promises.mkdir(path.join(codexSessionsDir, '2026', '12', '11'), { recursive: true });
+
+    try {
+      // Session 1 -> continued-in -> Session 2
+      const sess1Lines = [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-old',
+          message: { role: 'user', content: 'Old compacted turn' },
+        }),
+        JSON.stringify({
+          type: 'continued-in',
+          sessionId: 'sess-1',
+          continuedInSessionId: 'sess-2',
+        }),
+      ];
+      await fs.promises.writeFile(path.join(projectDir, 'sess-1.jsonl'), sess1Lines.join('\n') + '\n');
+
+      const sess2Lines = [
+        JSON.stringify({ type: 'file-history-snapshot', snapshot: {} }),
+        JSON.stringify({ type: 'api-request', id: 'req-1' }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-skip-cmd',
+          message: { role: 'user', content: '<command-name>/clear</command-name>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-skip-reminder-only',
+          message: { role: 'user', content: '<system-reminder>hidden prompt</system-reminder>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-sidechain',
+          isSidechain: true,
+          message: { role: 'user', content: 'Should be skipped' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-1',
+          timestamp: '2026-12-11T10:00:00Z',
+          message: {
+            role: 'user',
+            content: '<system-reminder>system note</system-reminder>\nPlease inspect server.ts and run tests',
+          },
+        }),
+        // Merged assistant chunks sharing message.id = 'msg_1'
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-1a',
+          timestamp: '2026-12-11T10:00:01Z',
+          message: {
+            id: 'msg_1',
+            model: 'claude-sonnet-4',
+            content: [{ type: 'thinking', thinking: 'Let me read server.ts first.' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-1b',
+          timestamp: '2026-12-11T10:00:02Z',
+          message: {
+            id: 'msg_1',
+            model: 'claude-sonnet-4',
+            content: [
+              { type: 'text', text: 'Checking **server.ts** now.' },
+              {
+                type: 'tool_use',
+                id: 'tu-read',
+                name: 'Read',
+                input: { file_path: 'Q:\\src\\MyProject\\src\\server.ts' },
+              },
+              {
+                type: 'tool_use',
+                id: 'tu-bash',
+                name: 'Bash',
+                input: { description: 'Run unit tests', command: 'npm test' },
+              },
+            ],
+          },
+        }),
+        // Tool results + system notification stripped in user array
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-tool-res',
+          timestamp: '2026-12-11T10:00:03Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu-read', content: 'export function createAppServer() {}' },
+              { type: 'tool_result', tool_use_id: 'tu-bash', content: '1 test failed', is_error: true },
+              { type: 'text', text: '[SYSTEM NOTIFICATION - NOT USER INPUT] Background task done' },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-2',
+          timestamp: '2026-12-11T10:00:05Z',
+          message: {
+            id: 'msg_2',
+            model: 'claude-sonnet-4',
+            content: [{ type: 'text', text: 'All **checks** completed cleanly!' }],
+          },
+        }),
+      ];
+      await fs.promises.writeFile(path.join(projectDir, 'sess-2.jsonl'), sess2Lines.join('\n') + '\n');
+
+      // Follow continued-in chain from sess-1 -> sess-2
+      const claudeChat = await readClaudeTranscript('sess-1', fakeCwd, { claudeProjectsDir });
+      assert.ok(claudeChat);
+      assert.equal(claudeChat.source, 'claude');
+      assert.equal(claudeChat.sessionId, 'sess-2');
+      assert.equal(claudeChat.messages.length, 3);
+
+      assert.equal(claudeChat.messages[0].role, 'user');
+      assert.equal(claudeChat.messages[0].text, 'Please inspect server.ts and run tests');
+
+      const mergedAssistant = claudeChat.messages[1];
+      assert.equal(mergedAssistant.role, 'assistant');
+      assert.equal(mergedAssistant.id, 'msg_1');
+      assert.equal(mergedAssistant.model, 'claude-sonnet-4');
+      assert.equal(mergedAssistant.thinking, 'Let me read server.ts first.');
+      assert.equal(mergedAssistant.text, 'Checking **server.ts** now.');
+      assert.equal(mergedAssistant.tools?.length, 2);
+      assert.equal(mergedAssistant.tools?.[0].summary, 'server.ts');
+      assert.equal(mergedAssistant.tools?.[0].status, 'done');
+      assert.match(mergedAssistant.tools?.[0].output ?? '', /createAppServer/);
+      assert.equal(mergedAssistant.tools?.[1].summary, 'Run unit tests');
+      assert.equal(mergedAssistant.tools?.[1].status, 'error');
+      assert.equal(mergedAssistant.tools?.[1].output, '1 test failed');
+
+      assert.equal(claudeChat.lastPreview, 'All checks completed cleanly!');
+
+      // Codex JSONL test
+      const codexFile = path.join(
+        codexSessionsDir,
+        '2026',
+        '12',
+        '11',
+        'rollout-2026-12-11T10-00-00-codex-abc-999.jsonl',
+      );
+      const codexLines = [
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-11T10:00:00Z',
+          payload: {
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: 'System instructions' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-11T10:00:01Z',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: '<environment_context><cwd>Q:\\src</cwd></environment_context>' },
+              { type: 'input_text', text: 'Summarize git status' },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-11T10:00:02Z',
+          payload: {
+            type: 'custom_tool_call',
+            call_id: 'call_1',
+            name: 'exec',
+            input: JSON.stringify({ cmd: 'git status' }),
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-11T10:00:03Z',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: 'call_1',
+            output: [{ type: 'text', text: 'On branch master' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-11T10:00:04Z',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Working tree is on master.' }],
+          },
+        }),
+      ];
+      await fs.promises.writeFile(codexFile, codexLines.join('\n') + '\n');
+
+      const codexChat = await readCodexTranscript('codex-abc-999', 'id', { codexSessionsDir });
+      assert.ok(codexChat);
+      assert.equal(codexChat.source, 'codex');
+      assert.equal(codexChat.messages.length, 2);
+      assert.equal(codexChat.messages[0].text, 'Summarize git status');
+      assert.equal(codexChat.messages[1].text, 'Working tree is on master.');
+      assert.equal(codexChat.messages[1].tools?.[0].summary, 'git status');
+      assert.equal(codexChat.messages[1].tools?.[0].status, 'done');
+      assert.equal(codexChat.messages[1].tools?.[0].output, 'On branch master');
+      assert.equal(codexChat.lastPreview, 'Working tree is on master.');
+
+      // Verify wiring into server: /api/snapshot preview preference, /api/pane/:id/messages, and WS pane_output
+      const mock = new MockHerdrClient();
+      mock.snapshot.panes[0] = {
+        ...mock.snapshot.panes[0],
+        agent: 'claude',
+        cwd: fakeCwd,
+        agent_session: { agent: 'claude', kind: 'id', source: 'herdr', value: 'sess-1' },
+      };
+      mock.paneContent['pane-agent'] = {
+        ansi: 'bypass permissions on (shift+tab to cycle)',
+        clean: 'bypass permissions on (shift+tab to cycle)',
+      };
+
+      const app = createAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        pollFastMs: 40,
+        pollIdleMs: 80,
+        transcriptReaderOptions: { claudeProjectsDir, codexSessionsDir },
+      });
+      const { port } = await app.start();
+      const baseUrl = `http://127.0.0.1:${port}`;
+      let ws: WebSocket | null = null;
+
+      try {
+        const snapRes = await fetch(`${baseUrl}/api/snapshot`);
+        assert.equal(snapRes.status, 200);
+        const snapBody = (await snapRes.json()) as { previews: Record<string, string> };
+        assert.equal(snapBody.previews['pane-agent'], 'All checks completed cleanly!');
+
+        const msgRes = await fetch(`${baseUrl}/api/pane/pane-agent/messages`);
+        assert.equal(msgRes.status, 200);
+        const msgBody = (await msgRes.json()) as { chat: { sessionId: string; messages: unknown[] } | null };
+        assert.ok(msgBody.chat);
+        assert.equal(msgBody.chat.sessionId, 'sess-2');
+        assert.equal(msgBody.chat.messages.length, 3);
+
+        ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+        await new Promise<void>((resolve, reject) => {
+          ws!.once('open', () => resolve());
+          ws!.once('error', reject);
+        });
+        const outPromise = waitForWsMessage(ws, (m) => m.type === 'pane_output', 3000);
+        ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'pane-agent' }));
+        const outMsg = await outPromise;
+        const wsChat = outMsg.chat as { sessionId: string; lastPreview: string } | null;
+        assert.ok(wsChat);
+        assert.equal(wsChat.sessionId, 'sess-2');
+        assert.equal(wsChat.lastPreview, 'All checks completed cleanly!');
+      } finally {
+        ws?.close();
+        await app.close();
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe('1-tap session creation and folder picker APIs', () => {
+  it('lists active cwds first followed by sibling directories via GET /api/folders', async () => {
+    const tmpParent = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-folders-test-'));
+    const activeDir = path.join(tmpParent, 'alpha-active');
+    const siblingDir = path.join(tmpParent, 'beta-sibling');
+    const hiddenDir = path.join(tmpParent, '.hidden-dir');
+
+    await fs.promises.mkdir(activeDir, { recursive: true });
+    await fs.promises.mkdir(siblingDir, { recursive: true });
+    await fs.promises.mkdir(hiddenDir, { recursive: true });
+
+    const mock = new MockHerdrClient();
+    mock.snapshot.panes[0].cwd = activeDir;
+    mock.snapshot.panes[1].cwd = activeDir; // duplicate should be deduped
+
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const res = await fetch(`${baseUrl}/api/folders`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        folders: Array<{ path: string; name: string; active: boolean }>;
+      };
+      assert.ok(body.folders.length >= 2);
+      assert.equal(body.folders[0].name, 'alpha-active');
+      assert.equal(body.folders[0].active, true);
+      assert.equal(body.folders[1].name, 'beta-sibling');
+      assert.equal(body.folders[1].active, false);
+      assert.ok(!body.folders.some((f) => f.name === '.hidden-dir'));
+    } finally {
+      await app.close();
+      await fs.promises.rm(tmpParent, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('creates tab/workspace/split sessions via POST /api/session/create and starts agent with fallback', async () => {
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      agentStartDelayMs: 10,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Default tab mode with agentKind = 'claude'
+      mock.calls = [];
+      const tabRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'tab',
+          workspaceId: 'ws-1',
+          cwd: 'Q:\\src\\herdr-web',
+          agentKind: 'claude',
+        }),
+      });
+      assert.equal(tabRes.status, 200);
+      const tabBody = (await tabRes.json()) as Record<string, unknown>;
+      assert.deepEqual(tabBody, {
+        ok: true,
+        workspaceId: 'ws-1',
+        tabId: 'tab-2',
+        paneId: 'pane-tab-2',
+        agentStarted: true,
+      });
+
+      const createTabCall = mock.calls.find((c) => c.method === 'createTab');
+      assert.ok(createTabCall);
+      assert.deepEqual(createTabCall.args[0], {
+        workspace_id: 'ws-1',
+        cwd: 'Q:\\src\\herdr-web',
+        label: 'claude',
+        focus: true,
+      });
+
+      const startCall = mock.calls.find((c) => c.method === 'startAgent');
+      assert.ok(startCall);
+      const startOpts = startCall.args[0] as AgentStartOptions;
+      assert.equal(startOpts.pane_id, 'pane-tab-2');
+      assert.equal(startOpts.kind, 'claude');
+      assert.match(startOpts.name ?? '', /^[a-z][a-z0-9_-]{0,31}$/);
+      assert.ok((startOpts.name ?? '').startsWith('claude-'));
+
+      // 2. Workspace mode where startAgent fails -> falls back to sendText + sendKeys(['enter'])
+      mock.calls = [];
+      mock.failStartAgentWith = new HerdrRpcError('prompt_not_ready', 'Shell prompt not ready');
+      const wsRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'workspace',
+          cwd: 'C:\\src\\demo-project',
+          label: 'Demo Project',
+          agentKind: 'codex',
+          args: ['--model', 'gpt-5'],
+        }),
+      });
+      mock.failStartAgentWith = null;
+      assert.equal(wsRes.status, 200);
+      const wsBody = (await wsRes.json()) as Record<string, unknown>;
+      assert.deepEqual(wsBody, {
+        ok: true,
+        workspaceId: 'ws-2',
+        tabId: 'tab-3',
+        paneId: 'pane-ws-2',
+        agentStarted: true,
+      });
+      assert.ok(mock.calls.some((c) => c.method === 'createWorkspace'));
+      assert.ok(mock.calls.some((c) => c.method === 'startAgent'));
+      assert.deepEqual(
+        mock.calls.find((c) => c.method === 'sendText'),
+        { method: 'sendText', args: ['pane-ws-2', 'codex --model gpt-5'] },
+      );
+      assert.deepEqual(
+        mock.calls.find((c) => c.method === 'sendKeys'),
+        { method: 'sendKeys', args: ['pane-ws-2', ['enter']] },
+      );
+
+      // 3. Split mode requires targetPaneId
+      const badSplitRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'split' }),
+      });
+      assert.equal(badSplitRes.status, 400);
+
+      // 4. Split mode with shell does not call startAgent
+      mock.calls = [];
+      const splitRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'split',
+          targetPaneId: 'pane-shell',
+          direction: 'down',
+          agentKind: 'shell',
+        }),
+      });
+      assert.equal(splitRes.status, 200);
+      assert.deepEqual(await splitRes.json(), {
+        ok: true,
+        workspaceId: null,
+        tabId: null,
+        paneId: 'pane-new-split',
+        agentStarted: false,
+      });
+      assert.ok(!mock.calls.some((c) => c.method === 'startAgent'));
+    } finally {
+      await app.close();
+    }
+  });
+});

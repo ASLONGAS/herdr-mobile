@@ -1,0 +1,508 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  BellOff,
+  Check,
+  Folder,
+  Globe,
+  Plus,
+  Search,
+  Sparkles,
+  Terminal,
+  X,
+} from 'lucide-react';
+import type { HerdrSnapshot, PaneInfo, SessionFilter, TabInfo } from '../types';
+import type { SocketState } from '../hooks/useHerdrSocket';
+import { basenamePath, getAgentMeta, getPaneDisplayInfo, getPaneTitle, getStatusMeta } from '../utils/format';
+
+interface SessionListProps {
+  snapshot: HerdrSnapshot | null;
+  previews: Record<string, string>;
+  selectedPaneId: string | null;
+  socketState: SocketState;
+  herdrConnected: boolean;
+  tunnelActive: boolean;
+  notificationsEnabled: boolean;
+  notificationsSupported: boolean;
+  onSelectPane: (paneId: string) => void;
+  onOpenTunnel: () => void;
+  onOpenNewModal: () => void;
+  onToggleNotifications: () => void;
+  onOpenRawTui?: () => void;
+}
+
+const FILTERS: { id: SessionFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'active', label: 'Active' },
+  { id: 'blocked', label: 'Needs Input' },
+  { id: 'done', label: 'Done' },
+];
+
+export function SessionList({
+  snapshot,
+  previews,
+  selectedPaneId,
+  socketState,
+  herdrConnected,
+  tunnelActive,
+  notificationsEnabled,
+  notificationsSupported,
+  onSelectPane,
+  onOpenTunnel,
+  onOpenNewModal,
+  onToggleNotifications,
+  onOpenRawTui,
+}: SessionListProps) {
+  const [filter, setFilter] = useState<SessionFilter>('all');
+  const [query, setQuery] = useState('');
+
+  const panes = snapshot?.panes ?? [];
+  const workspaces = snapshot?.workspaces ?? [];
+  const tabsById = useMemo(() => {
+    const map = new Map<string, TabInfo>();
+    for (const tab of snapshot?.tabs ?? []) {
+      map.set(tab.tab_id, tab);
+    }
+    return map;
+  }, [snapshot]);
+
+  const blockedPanes = useMemo(
+    () => panes.filter((p) => p.agent_status === 'blocked'),
+    [panes]
+  );
+
+  const counts = useMemo(() => {
+    let active = 0;
+    let blocked = 0;
+    let done = 0;
+    for (const p of panes) {
+      if (p.agent_status === 'working' || p.agent_status === 'blocked') active++;
+      if (p.agent_status === 'blocked') blocked++;
+      if (p.agent_status === 'done') done++;
+    }
+    return { all: panes.length, active, blocked, done };
+  }, [panes]);
+
+  const filteredPanes = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return panes.filter((pane) => {
+      if (filter === 'active' && pane.agent_status !== 'working' && pane.agent_status !== 'blocked') {
+        return false;
+      }
+      if (filter === 'blocked' && pane.agent_status !== 'blocked') {
+        return false;
+      }
+      if (filter === 'done' && pane.agent_status !== 'done') {
+        return false;
+      }
+      if (!q) return true;
+
+      const tab = tabsById.get(pane.tab_id);
+      const title = getPaneTitle(pane, tab).toLowerCase();
+      const folder = basenamePath(pane.cwd).toLowerCase();
+      const agent = (pane.display_agent || pane.agent || '').toLowerCase();
+      const preview = (previews[pane.pane_id] || '').toLowerCase();
+      return (
+        title.includes(q) ||
+        folder.includes(q) ||
+        agent.includes(q) ||
+        preview.includes(q)
+      );
+    });
+  }, [panes, filter, query, tabsById, previews]);
+
+  const groupedWorkspaces = useMemo(() => {
+    const byWs = new Map<string, PaneInfo[]>();
+    for (const pane of filteredPanes) {
+      const list = byWs.get(pane.workspace_id) ?? [];
+      list.push(pane);
+      byWs.set(pane.workspace_id, list);
+    }
+
+    const sections: { id: string; label: string; number?: number; panes: PaneInfo[] }[] = [];
+    for (const ws of workspaces) {
+      const wsPanes = byWs.get(ws.workspace_id);
+      if (wsPanes && wsPanes.length > 0) {
+        sections.push({
+          id: ws.workspace_id,
+          label: ws.label || `Workspace ${ws.number}`,
+          number: ws.number,
+          panes: wsPanes,
+        });
+        byWs.delete(ws.workspace_id);
+      }
+    }
+    for (const [wsId, wsPanes] of byWs.entries()) {
+      sections.push({
+        id: wsId,
+        label: 'Workspace',
+        panes: wsPanes,
+      });
+    }
+    return sections;
+  }, [filteredPanes, workspaces]);
+
+  const connectionLabel =
+    socketState === 'reconnecting'
+      ? 'Reconnecting'
+      : socketState === 'connecting'
+        ? 'Connecting'
+        : herdrConnected
+          ? 'Connected'
+          : 'Herdr offline';
+
+  const connectionDotClass =
+    socketState === 'connected' && herdrConnected
+      ? 'bg-emerald-400'
+      : socketState === 'reconnecting' || socketState === 'connecting'
+        ? 'bg-amber-400 animate-pulse'
+        : 'bg-rose-400';
+
+  return (
+    <div className="relative flex h-full w-full flex-col bg-[#09090b] text-zinc-100">
+      {/* Header */}
+      <header className="pt-safe shrink-0 border-b border-white/[0.08] bg-[#09090b]/95 px-4 pb-3 backdrop-blur-md">
+        <div className="flex h-14 items-center justify-between gap-2 pt-0.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <img
+              src="/icon.svg"
+              alt="Herdr"
+              className="h-8 w-8 shrink-0 rounded-lg border border-white/10 shadow-sm"
+            />
+            <div className="min-w-0">
+              <h1 className="truncate text-[16px] font-semibold tracking-tight text-zinc-50">
+                Herdr
+              </h1>
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <span className={`inline-block h-1.5 w-1.5 rounded-full ${connectionDotClass}`} />
+                <span className="truncate">{connectionLabel}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {notificationsSupported && (
+              <button
+                type="button"
+                onClick={onToggleNotifications}
+                title={
+                  notificationsEnabled
+                    ? 'Notifications enabled (blocked/done alerts)'
+                    : 'Enable browser notifications'
+                }
+                aria-label="Toggle notifications"
+                className={`flex h-10 w-10 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                  notificationsEnabled
+                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-300'
+                    : 'border-white/[0.08] bg-[#111114] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                }`}
+              >
+                {notificationsEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenTunnel}
+              title="Remote Access & QR"
+              aria-label="Remote Tunnel"
+              className="relative flex h-10 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#111114] px-2.5 text-xs font-medium text-zinc-300 transition-all hover:border-white/15 hover:text-white active:scale-95"
+            >
+              <Globe className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="hidden sm:inline">Tunnel</span>
+              {tunnelActive && (
+                <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.8)]" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenNewModal}
+              aria-label="New Session"
+              className="flex h-10 items-center gap-1.5 rounded-xl bg-zinc-100 px-3 text-xs font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-95"
+            >
+              <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+              <span>New Session</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Search input (16px on mobile to prevent iOS Safari zoom) */}
+        <div className="relative mt-2">
+          <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search sessions, repos, messages…"
+            className="h-10 w-full rounded-xl border border-white/[0.08] bg-[#111115] pr-9 pl-9 text-[16px] text-zinc-100 placeholder:text-zinc-500 focus:border-white/20 focus:outline-none sm:text-[13px]"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              aria-label="Clear search"
+              className="absolute top-1/2 right-2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Filter pills */}
+        <div className="no-scrollbar mt-2.5 flex items-center gap-1.5 overflow-x-auto">
+          {FILTERS.map((item) => {
+            const active = filter === item.id;
+            const count = counts[item.id];
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setFilter(item.id)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-all active:scale-95 ${
+                  active
+                    ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                    : 'border border-white/[0.08] bg-[#111115] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                }`}
+              >
+                <span>{item.label}</span>
+                {count > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                      active
+                        ? 'bg-zinc-900/15 text-zinc-900'
+                        : item.id === 'blocked'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-white/[0.07] text-zinc-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Scrollable Feed */}
+      <div className="flex-1 overflow-y-auto px-3.5 py-3.5 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-4">
+        {/* Urgent Blocked Banner */}
+        {blockedPanes.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onSelectPane(blockedPanes[0].pane_id)}
+            className="mb-4 flex w-full items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-gradient-to-r from-amber-500/15 via-amber-500/10 to-rose-500/10 px-4 py-3 text-left transition-all hover:border-amber-400/45 active:scale-[0.99]"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300">
+                <AlertTriangle className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[13.5px] font-semibold text-amber-200">
+                  {blockedPanes.length === 1
+                    ? '1 agent needs your input'
+                    : `${blockedPanes.length} agents need input`}
+                </p>
+                <p className="truncate text-[12px] text-amber-300/80">
+                  Tap to respond to {getPaneTitle(blockedPanes[0], tabsById.get(blockedPanes[0].tab_id))}
+                </p>
+              </div>
+            </div>
+            <span className="shrink-0 rounded-full bg-amber-400/20 px-3 py-1 text-[11.5px] font-semibold text-amber-200">
+              Respond
+            </span>
+          </button>
+        )}
+
+        {/* Workspace Groups */}
+        {groupedWorkspaces.length > 0 ? (
+          <div className="space-y-5">
+            {groupedWorkspaces.map((section) => (
+              <section key={section.id}>
+                <div className="mb-2 flex items-center justify-between px-1">
+                  <h2 className="truncate text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    {section.label}
+                  </h2>
+                  <span className="text-[11px] text-zinc-600">{section.panes.length}</span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {section.panes.map((pane) => {
+                    const tab = tabsById.get(pane.tab_id);
+                    const agent = getAgentMeta(pane);
+                    const status = getStatusMeta(pane.agent_status);
+                    const display = getPaneDisplayInfo(pane, tab);
+                    const folder = basenamePath(pane.cwd);
+                    const preview = previews[pane.pane_id]?.trim();
+                    const isSelected = pane.pane_id === selectedPaneId;
+
+                    return (
+                      <button
+                        key={pane.pane_id}
+                        type="button"
+                        onClick={() => onSelectPane(pane.pane_id)}
+                        className={`group relative flex w-full flex-col gap-2 rounded-2xl border p-3.5 text-left transition-all active:scale-[0.99] ${
+                          isSelected
+                            ? 'border-white/20 bg-white/[0.06] shadow-[0_0_0_1px_rgba(255,255,255,0.05)]'
+                            : pane.agent_status === 'blocked'
+                              ? 'border-amber-500/25 bg-[#121110] hover:border-amber-400/40'
+                              : 'border-white/[0.07] bg-[#111115] hover:border-white/15 hover:bg-[#15151a]'
+                        }`}
+                      >
+                        {isSelected && (
+                          <span className="absolute top-3.5 bottom-3.5 left-0 w-0.5 rounded-r-full bg-emerald-400" />
+                        )}
+
+                        {/* Top Row: Clear Tab/Session Title + Status Badge */}
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="truncate text-[15.5px] font-semibold tracking-tight text-zinc-50">
+                              {display.title}
+                            </h3>
+                            {display.subtitle && (
+                              <p className="mt-0.5 truncate text-[12px] font-medium text-zinc-400">
+                                {display.subtitle}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="shrink-0 pt-0.5">
+                            {status.status === 'blocked' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-amber-300">
+                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                                Input
+                              </span>
+                            ) : status.status === 'working' ? (
+                              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300">
+                                <span className="relative flex h-1.5 w-1.5">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                </span>
+                                Working
+                              </span>
+                            ) : status.status === 'done' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300">
+                                <Check className="h-3 w-3 stroke-[2.5]" />
+                                Done
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 px-1 py-0.5 text-[10.5px] text-zinc-500">
+                                <span className={`h-1.5 w-1.5 rounded-full ${status.dotClass}`} />
+                                {status.shortLabel}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Metadata Pills: Agent + Folder + Tab Number */}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold tracking-wide ${agent.badgeClass}`}
+                          >
+                            {agent.label}
+                          </span>
+                          {folder && (
+                            <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/[0.06] bg-white/[0.035] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
+                              <Folder className="h-3 w-3 shrink-0 text-zinc-500" />
+                              <span className="truncate">{folder}</span>
+                            </span>
+                          )}
+                          {tab?.number !== undefined && (
+                            <span className="rounded-md bg-white/[0.03] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500">
+                              #{tab.number}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 2-line Conversation Preview */}
+                        {preview ? (
+                          <p className="line-clamp-2 text-[13px] leading-[1.45] text-zinc-400">
+                            {preview}
+                          </p>
+                        ) : (
+                          <p className="text-[12.5px] text-zinc-600 italic">
+                            Ready for input
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        ) : (
+          <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-[#111114]/60 px-5 py-10 text-center">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900 text-zinc-400">
+              {panes.length === 0 ? (
+                <Sparkles className="h-5 w-5" />
+              ) : (
+                <Search className="h-5 w-5" />
+              )}
+            </div>
+            <p className="text-sm font-medium text-zinc-200">
+              {panes.length === 0
+                ? herdrConnected
+                  ? 'No active sessions'
+                  : 'Waiting for Herdr'
+                : 'No matching sessions'}
+            </p>
+            <p className="mt-1 max-w-[240px] text-xs leading-relaxed text-zinc-500">
+              {panes.length === 0
+                ? herdrConnected
+                  ? 'Launch Claude, Codex, Copilot, or a shell in one tap.'
+                  : 'Start Herdr on your desktop or open the raw TUI terminal.'
+                : 'Try clearing your search or switching filter tabs.'}
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {panes.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilter('all');
+                    setQuery('');
+                  }}
+                  className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10"
+                >
+                  Reset filters
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenNewModal}
+                    className="rounded-xl bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+                  >
+                    + New Session
+                  </button>
+                  {onOpenRawTui && (
+                    <button
+                      type="button"
+                      onClick={onOpenRawTui}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#111114] px-3.5 py-2 text-xs font-medium text-zinc-300 hover:border-white/20 hover:text-white"
+                    >
+                      <Terminal className="h-3.5 w-3.5" />
+                      Open TUI
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Floating Mobile New Session FAB */}
+      <button
+        type="button"
+        onClick={onOpenNewModal}
+        aria-label="New Session"
+        className="fixed right-5 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 flex h-14 w-14 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 shadow-xl shadow-black/60 transition-transform hover:bg-white active:scale-90 md:hidden"
+      >
+        <Plus className="h-6 w-6 stroke-[2.5]" />
+      </button>
+    </div>
+  );
+}

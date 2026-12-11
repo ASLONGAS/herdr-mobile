@@ -1,0 +1,216 @@
+import os from 'node:os';
+import { createAppServer } from './server.js';
+import { renderTerminalQr } from './tunnel-manager.js';
+
+interface CliArgs {
+  port: number;
+  host: string;
+  socketPath?: string;
+  session?: string;
+  token?: string;
+  tunnel: boolean;
+  tunnelId?: string;
+  publicTunnel: boolean;
+  help: boolean;
+}
+
+function parseArgs(argv: string[]): CliArgs {
+  const args: CliArgs = {
+    port: Number.parseInt(process.env.PORT ?? '7681', 10) || 7681,
+    host: process.env.HOST ?? '127.0.0.1',
+    socketPath: process.env.HERDR_SOCKET_PATH,
+    session: process.env.HERDR_SESSION,
+    token: process.env.HERDR_WEB_TOKEN,
+    tunnel: false,
+    tunnelId: process.env.HERDR_TUNNEL_ID,
+    publicTunnel: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const raw = argv[i];
+    if (raw === '--help' || raw === '-h') {
+      args.help = true;
+      continue;
+    }
+    if (raw === '--tunnel') {
+      args.tunnel = true;
+      continue;
+    }
+    if (raw === '--public') {
+      args.publicTunnel = true;
+      continue;
+    }
+
+    const eqIdx = raw.indexOf('=');
+    const flag = eqIdx !== -1 ? raw.slice(0, eqIdx) : raw;
+    const inlineVal = eqIdx !== -1 ? raw.slice(eqIdx + 1) : undefined;
+    const nextVal = () => {
+      if (inlineVal !== undefined) return inlineVal;
+      const val = argv[i + 1];
+      if (val !== undefined && !val.startsWith('-')) {
+        i += 1;
+        return val;
+      }
+      return '';
+    };
+
+    switch (flag) {
+      case '--port':
+      case '-p': {
+        const parsed = Number.parseInt(nextVal(), 10);
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535) {
+          args.port = parsed;
+        }
+        break;
+      }
+      case '--host': {
+        const v = nextVal();
+        if (v) args.host = v;
+        break;
+      }
+      case '--socket': {
+        const v = nextVal();
+        if (v) args.socketPath = v;
+        break;
+      }
+      case '--session': {
+        const v = nextVal();
+        if (v) args.session = v;
+        break;
+      }
+      case '--token': {
+        const v = nextVal();
+        if (v) args.token = v;
+        break;
+      }
+      case '--tunnel-id': {
+        const v = nextVal();
+        if (v) args.tunnelId = v;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return args;
+}
+
+function getLanUrls(port: number): string[] {
+  const urls: string[] = [];
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+function printHelp(): void {
+  console.log(`herdr-web server
+
+Usage:
+  herdr-web [options]
+
+Options:
+  --port, -p <port>     HTTP/WS listen port (default: 7681, env: PORT)
+  --host <host>         Bind host (default: 127.0.0.1, env: HOST)
+  --socket <path>       Herdr socket/pipe path (env: HERDR_SOCKET_PATH)
+  --session <name>      Herdr session name (env: HERDR_SESSION)
+  --token <secret>      Optional bearer/cookie auth token (env: HERDR_WEB_TOKEN)
+  --tunnel              Start persistent Microsoft Dev Tunnel (same URL across restarts)
+  --tunnel-id <id>      Reuse a specific Dev Tunnel ID (env: HERDR_TUNNEL_ID)
+  --public              Pass --allow-anonymous to devtunnel (use with --tunnel)
+  --help, -h            Show this help message
+`);
+}
+
+async function main(): Promise<void> {
+  const cli = parseArgs(process.argv.slice(2));
+  if (cli.help) {
+    printHelp();
+    return;
+  }
+
+  const app = createAppServer({
+    host: cli.host,
+    port: cli.port,
+    socketPath: cli.socketPath,
+    session: cli.session,
+    token: cli.token,
+    tunnelId: cli.tunnelId,
+  });
+
+  const { host, port } = await app.start();
+  const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+  const localUrl = `http://${displayHost}:${port}`;
+  const lanUrls = getLanUrls(port);
+
+  console.log('');
+  console.log('herdr-web server listening');
+  console.log(`  Local:   ${localUrl}`);
+  if (lanUrls.length > 0) {
+    for (const lanUrl of lanUrls) {
+      console.log(`  LAN:     ${lanUrl}`);
+    }
+  }
+  console.log(`  Auth:    ${app.authManager.isAuthRequired() ? 'token required' : 'open (no token)'}`);
+  console.log(`  PTY:     ${app.ptyManager.isAvailable() ? 'available' : 'unavailable'}`);
+  console.log('');
+
+  if (cli.tunnel) {
+    console.log(
+      `Starting devtunnel (${cli.publicTunnel ? 'anonymous / --allow-anonymous' : 'Microsoft auth'})...`,
+    );
+    const status = await app.tunnelManager.start(cli.publicTunnel);
+    if (status.url) {
+      const targetUrl =
+        cli.token && cli.publicTunnel
+          ? `${status.url}?token=${encodeURIComponent(cli.token)}`
+          : status.url;
+      console.log(`  Tunnel:  ${status.url}`);
+      if (status.tunnelId) {
+        console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
+      }
+      console.log(`  Mode:    ${status.authMode}`);
+      console.log('');
+      try {
+        const asciiQr = await renderTerminalQr(targetUrl);
+        console.log(asciiQr);
+      } catch {
+        // Ignore QR render errors
+      }
+    } else {
+      console.error(`  Tunnel failed: ${status.error ?? 'Unknown error'}`);
+    }
+  }
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}, shutting down herdr-web...`);
+    try {
+      await app.close();
+    } finally {
+      process.exit(0);
+    }
+  };
+
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+}
+
+main().catch((err) => {
+  console.error('Failed to start herdr-web server:', err);
+  process.exit(1);
+});

@@ -1,0 +1,1183 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { HerdrPane } from './types.js';
+
+export interface ChatToolCall {
+  id: string;
+  name: string;
+  summary: string;
+  input?: string;
+  output?: string;
+  status: 'running' | 'done' | 'error';
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  tools?: ChatToolCall[];
+  model?: string;
+  timestamp?: string;
+}
+
+export interface ChatTranscript {
+  source: 'claude' | 'codex';
+  sessionId: string;
+  messages: ChatMessage[];
+  lastPreview: string;
+  updatedAt: number;
+}
+
+export interface TranscriptReaderOptions {
+  claudeProjectsDir?: string;
+  codexSessionsDir?: string;
+}
+
+const MAX_MESSAGES = 80;
+const MAX_TOOL_INPUT_CHARS = 800;
+const MAX_TOOL_OUTPUT_CHARS = 1500;
+const MAX_THINKING_CHARS = 1200;
+const MAX_PREVIEW_CHARS = 120;
+const MAX_CONTINUED_IN_HOPS = 5;
+
+const CLAUDE_SKIP_TYPES = new Set([
+  'file-history-snapshot',
+  'file-history-delta',
+  'attachment',
+  'system',
+  'cost-state',
+  'mode',
+  'permission-mode',
+  'atis-latch',
+  'last-prompt',
+  'tools-used',
+  'queue-operation',
+  'continued-in',
+]);
+
+interface CachedTranscriptEntry {
+  mtimeMs: number;
+  size: number;
+  transcript: ChatTranscript;
+  continuedInSessionId: string | null;
+  titles: Set<string>;
+}
+
+interface CachedFileTitles {
+  mtimeMs: number;
+  size: number;
+  titles: Set<string>;
+}
+
+const GENERIC_CLAUDE_TITLES = new Set([
+  'claude',
+  'claude code',
+  'terminal',
+  'shell',
+  'pwsh',
+  'powershell',
+  'cmd',
+  'bash',
+  'zsh',
+]);
+
+const claudePathCache = new Map<string, string>();
+const codexPathCache = new Map<string, string>();
+const transcriptCache = new Map<string, CachedTranscriptEntry>();
+const fileTitleCache = new Map<string, CachedFileTitles>();
+const titleLookupCache = new Map<string, { filePath: string | null; checkedAt: number }>();
+
+const TITLE_LOOKUP_TTL_MS = 3000;
+
+function normalizeClaudePaneTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/^[✳◐●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+/, '').trim();
+  if (!cleaned) return null;
+  if (GENERIC_CLAUDE_TITLES.has(cleaned.toLowerCase())) return null;
+  return cleaned;
+}
+
+const TITLE_FIELD_RE = /"(?:customTitle|aiTitle|agentName)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+
+function extractTitlesFromText(text: string): Set<string> {
+  const titles = new Set<string>();
+  TITLE_FIELD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TITLE_FIELD_RE.exec(text)) !== null) {
+    try {
+      const decoded = JSON.parse(`"${match[1]}"`) as string;
+      const trimmed = decoded.trim();
+      if (trimmed) titles.add(trimmed.toLowerCase());
+    } catch {
+      const trimmed = match[1].trim();
+      if (trimmed) titles.add(trimmed.toLowerCase());
+    }
+  }
+  return titles;
+}
+
+async function readClaudeFileTitles(filePath: string, stat: fs.Stats): Promise<Set<string>> {
+  const cached = fileTitleCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.titles;
+  }
+
+  const tailBytes = 256 * 1024;
+  const headBytes = 64 * 1024;
+  let combined = '';
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, 'r');
+    if (stat.size <= tailBytes + headBytes) {
+      const buf = Buffer.alloc(stat.size);
+      await handle.read(buf, 0, stat.size, 0);
+      combined = buf.toString('utf8');
+    } else {
+      const headBuf = Buffer.alloc(headBytes);
+      const tailBuf = Buffer.alloc(tailBytes);
+      await handle.read(headBuf, 0, headBytes, 0);
+      await handle.read(tailBuf, 0, tailBytes, stat.size - tailBytes);
+      combined = headBuf.toString('utf8') + '\n' + tailBuf.toString('utf8');
+    }
+  } catch {
+    return new Set();
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  const titles = extractTitlesFromText(combined);
+  fileTitleCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, titles });
+  return titles;
+}
+
+async function findClaudeSessionFileByTitle(
+  title: string,
+  cwd: string | undefined,
+  claudeProjectsDir: string,
+): Promise<string | null> {
+  const needle = title.trim().toLowerCase();
+  if (!needle) return null;
+
+  const lookupKey = `${claudeProjectsDir}\0${cwd ?? ''}\0${needle}`;
+  const cachedLookup = titleLookupCache.get(lookupKey);
+  if (cachedLookup && Date.now() - cachedLookup.checkedAt < TITLE_LOOKUP_TTL_MS) {
+    if (!cachedLookup.filePath || (await fileExists(cachedLookup.filePath))) {
+      return cachedLookup.filePath;
+    }
+  }
+
+  const dirsToScan: string[] = [];
+  const seenDirs = new Set<string>();
+  const addDir = (dirPath: string) => {
+    const key = process.platform === 'win32' ? dirPath.toLowerCase() : dirPath;
+    if (!seenDirs.has(key)) {
+      seenDirs.add(key);
+      dirsToScan.push(dirPath);
+    }
+  };
+
+  if (cwd) {
+    addDir(path.join(claudeProjectsDir, encodeClaudeProjectDir(cwd)));
+  }
+
+  try {
+    const entries = await fs.promises.readdir(claudeProjectsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        addDir(path.join(claudeProjectsDir, entry.name));
+      }
+    }
+  } catch {
+    // Directory missing or unreadable
+  }
+
+  const maxAgeMs = 30 * 86_400_000;
+  const now = Date.now();
+  let bestPath: string | null = null;
+  let bestMtime = -1;
+
+  for (const dirPath of dirsToScan) {
+    let files: fs.Dirent[];
+    try {
+      files = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const candidates: { fullPath: string; stat: fs.Stats }[] = [];
+    for (const f of files) {
+      if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+      const fullPath = path.join(dirPath, f.name);
+      try {
+        const st = await fs.promises.stat(fullPath);
+        if (st.size === 0 || now - st.mtimeMs > maxAgeMs) continue;
+        candidates.push({ fullPath, stat: st });
+      } catch {
+        // Ignore unreadable file
+      }
+    }
+
+    // Check most recently modified files first
+    candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+    for (const cand of candidates) {
+      if (cand.stat.mtimeMs <= bestMtime) break;
+      const titles = await readClaudeFileTitles(cand.fullPath, cand.stat);
+      if (titles.has(needle)) {
+        bestPath = cand.fullPath;
+        bestMtime = cand.stat.mtimeMs;
+        break;
+      }
+    }
+  }
+
+  titleLookupCache.set(lookupKey, { filePath: bestPath, checkedAt: Date.now() });
+  return bestPath;
+}
+
+export function clearTranscriptCaches(): void {
+  claudePathCache.clear();
+  codexPathCache.clear();
+  transcriptCache.clear();
+}
+
+export function encodeClaudeProjectDir(cwd: string): string {
+  return cwd.replace(/[:\\/]/g, '-');
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return text.slice(0, Math.max(0, maxChars - 1)) + '…';
+}
+
+function collapseOneLine(text: string, maxChars = 100): string {
+  const cleaned = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return truncateText(cleaned, maxChars);
+}
+
+function serializeTruncated(value: unknown, maxChars: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  let str: string;
+  if (typeof value === 'string') {
+    str = value;
+  } else {
+    try {
+      str = JSON.stringify(value, null, 2);
+    } catch {
+      str = String(value);
+    }
+  }
+  const trimmed = str.trim();
+  if (!trimmed) return undefined;
+  return truncateText(trimmed, maxChars);
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === 'string') {
+        parts.push(item);
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.text === 'string') {
+          parts.push(rec.text);
+        } else if (typeof rec.output === 'string') {
+          parts.push(rec.output);
+        } else if (typeof rec.content === 'string') {
+          parts.push(rec.content);
+        }
+      }
+    }
+    return parts.join('\n');
+  }
+  if (content && typeof content === 'object') {
+    const rec = content as Record<string, unknown>;
+    if (typeof rec.text === 'string') return rec.text;
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return String(content);
+    }
+  }
+  return '';
+}
+
+function parseMaybeJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Not valid JSON object
+      }
+    }
+  }
+  return null;
+}
+
+export function summarizeToolCall(name: string, rawInput: unknown): string {
+  const input = parseMaybeJsonObject(rawInput);
+  const lower = name.toLowerCase();
+
+  if (input) {
+    if (lower === 'bash' || lower === 'exec' || lower === 'exec_command' || lower === 'shell_command') {
+      const desc = typeof input.description === 'string' && input.description.trim()
+        ? input.description
+        : typeof input.command === 'string' && input.command.trim()
+          ? input.command
+          : typeof input.cmd === 'string' && input.cmd.trim()
+            ? input.cmd
+            : '';
+      if (desc) return collapseOneLine(desc);
+    }
+
+    if (
+      lower === 'read' ||
+      lower === 'edit' ||
+      lower === 'write' ||
+      lower === 'multiedit' ||
+      lower === 'notebookedit'
+    ) {
+      const filePath =
+        typeof input.file_path === 'string'
+          ? input.file_path
+          : typeof input.notebook_path === 'string'
+            ? input.notebook_path
+            : typeof input.path === 'string'
+              ? input.path
+              : '';
+      if (filePath.trim()) {
+        return collapseOneLine(path.basename(filePath.trim()));
+      }
+    }
+
+    if (lower === 'grep' || lower === 'glob') {
+      if (typeof input.pattern === 'string' && input.pattern.trim()) {
+        return collapseOneLine(input.pattern);
+      }
+    }
+
+    if (lower === 'webfetch' || lower === 'websearch') {
+      const target =
+        typeof input.url === 'string'
+          ? input.url
+          : typeof input.query === 'string'
+            ? input.query
+            : '';
+      if (target.trim()) return collapseOneLine(target);
+    }
+
+    if (lower === 'agent' || lower === 'task') {
+      const desc =
+        typeof input.description === 'string'
+          ? input.description
+          : typeof input.prompt === 'string'
+            ? input.prompt
+            : '';
+      if (desc.trim()) return collapseOneLine(desc);
+    }
+
+    // Fallback: first non-empty string value
+    for (const val of Object.values(input)) {
+      if (typeof val === 'string' && val.trim()) {
+        return collapseOneLine(val);
+      }
+    }
+  }
+
+  if (typeof rawInput === 'string' && rawInput.trim()) {
+    return collapseOneLine(rawInput);
+  }
+
+  return name;
+}
+
+function stripClaudeUserNoise(raw: string): string {
+  let text = raw;
+  // Remove <system-reminder>...</system-reminder> blocks
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '');
+  // Remove [SYSTEM NOTIFICATION - NOT USER INPUT]... blocks
+  text = text.replace(/\[SYSTEM NOTIFICATION - NOT USER INPUT\][\s\S]*?(?=\n{2,}|$)/gi, '');
+  return text.trim();
+}
+
+function isClaudeSkippedCommandText(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.startsWith('<local-command-') ||
+    trimmed.startsWith('<command-name>')
+  );
+}
+
+const CODEX_WRAPPER_PREFIXES = [
+  '# AGENTS.md instructions',
+  '<environment_context>',
+  '<INSTRUCTIONS>',
+  '<permissions instructions>',
+  '<skills_instructions>',
+  '<collaboration_mode>',
+  '<user_instructions>',
+  '<system-reminder>',
+];
+
+function isCodexSystemWrapper(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  for (const prefix of CODEX_WRAPPER_PREFIXES) {
+    if (trimmed.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripMarkdownForPreview(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, (m) => {
+      const inner = m.replace(/^```[^\n]*\n?/, '').replace(/```$/, '').trim();
+      return inner.split('\n')[0] ?? '';
+    })
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_~]+/g, '')
+    .replace(/^\s*[-*+>]\s+/gm, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function computeLastPreview(messages: ChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.text && msg.text.trim()) {
+      const cleaned = stripMarkdownForPreview(msg.text);
+      if (cleaned) {
+        return truncateText(cleaned, MAX_PREVIEW_CHARS);
+      }
+    }
+    if (msg.tools && msg.tools.length > 0) {
+      const lastTool = msg.tools[msg.tools.length - 1];
+      const summary = `${lastTool.name}: ${lastTool.summary}`.trim();
+      if (summary) {
+        return truncateText(summary, MAX_PREVIEW_CHARS);
+      }
+    }
+  }
+  return '';
+}
+
+function parseClaudeJsonlContent(
+  rawContent: string,
+  sessionId: string,
+  updatedAt: number,
+): { transcript: ChatTranscript; continuedInSessionId: string | null } {
+  const lines = rawContent.split(/\r?\n/);
+  const messages: ChatMessage[] = [];
+  const toolCallsById = new Map<string, ChatToolCall>();
+  const assistantByMessageId = new Map<string, ChatMessage>();
+  let continuedInSessionId: string | null = null;
+  let seq = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const type = typeof entry.type === 'string' ? entry.type : '';
+    if (type === 'continued-in') {
+      if (typeof entry.continuedInSessionId === 'string' && entry.continuedInSessionId.trim()) {
+        continuedInSessionId = entry.continuedInSessionId.trim();
+      }
+      continue;
+    }
+
+    if (entry.isSidechain === true) continue;
+    if (!type || CLAUDE_SKIP_TYPES.has(type) || type.startsWith('api-request')) {
+      continue;
+    }
+
+    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+    const messageObj =
+      entry.message && typeof entry.message === 'object'
+        ? (entry.message as Record<string, unknown>)
+        : null;
+    if (!messageObj) continue;
+
+    if (type === 'user') {
+      const content = messageObj.content;
+      if (typeof content === 'string') {
+        if (isClaudeSkippedCommandText(content)) continue;
+        const cleaned = stripClaudeUserNoise(content);
+        if (!cleaned) continue;
+        const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++seq}`;
+        messages.push({
+          id,
+          role: 'user',
+          text: cleaned,
+          ...(timestamp ? { timestamp } : {}),
+        });
+      } else if (Array.isArray(content)) {
+        const textParts: string[] = [];
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const rec = block as Record<string, unknown>;
+          if (rec.type === 'tool_result') {
+            const toolUseId = typeof rec.tool_use_id === 'string' ? rec.tool_use_id : '';
+            const target = toolUseId ? toolCallsById.get(toolUseId) : undefined;
+            if (target) {
+              const outStr = extractTextFromContent(rec.content).trim();
+              if (outStr) {
+                target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
+              }
+              target.status = rec.is_error === true ? 'error' : 'done';
+            }
+          } else if (rec.type === 'text' && typeof rec.text === 'string') {
+            if (isClaudeSkippedCommandText(rec.text)) continue;
+            const cleaned = stripClaudeUserNoise(rec.text);
+            if (cleaned) {
+              textParts.push(cleaned);
+            }
+          }
+        }
+        if (textParts.length > 0) {
+          const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++seq}`;
+          messages.push({
+            id,
+            role: 'user',
+            text: textParts.join('\n\n'),
+            ...(timestamp ? { timestamp } : {}),
+          });
+        }
+      }
+      continue;
+    }
+
+    if (type === 'assistant') {
+      const msgId = typeof messageObj.id === 'string' && messageObj.id ? messageObj.id : '';
+      const model = typeof messageObj.model === 'string' ? messageObj.model : undefined;
+      const content = messageObj.content;
+
+      let targetMsg: ChatMessage | undefined = msgId ? assistantByMessageId.get(msgId) : undefined;
+      if (!targetMsg) {
+        const id = msgId || (typeof entry.uuid === 'string' ? entry.uuid : `a-${++seq}`);
+        targetMsg = {
+          id,
+          role: 'assistant',
+          text: '',
+          ...(model ? { model } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        };
+        messages.push(targetMsg);
+        if (msgId) {
+          assistantByMessageId.set(msgId, targetMsg);
+        }
+      } else {
+        if (model && !targetMsg.model) targetMsg.model = model;
+        if (timestamp) targetMsg.timestamp = timestamp;
+      }
+
+      if (typeof content === 'string') {
+        const trimmed = content.trim();
+        if (trimmed) {
+          targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
+        }
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const rec = block as Record<string, unknown>;
+          if (rec.type === 'text' && typeof rec.text === 'string') {
+            const trimmed = rec.text.trim();
+            if (trimmed) {
+              targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
+            }
+          } else if (rec.type === 'thinking' && typeof rec.thinking === 'string') {
+            const trimmed = rec.thinking.trim();
+            if (trimmed) {
+              const combined = targetMsg.thinking ? `${targetMsg.thinking}\n${trimmed}` : trimmed;
+              targetMsg.thinking = truncateText(combined, MAX_THINKING_CHARS);
+            }
+          } else if (rec.type === 'tool_use') {
+            const toolId = typeof rec.id === 'string' && rec.id ? rec.id : `tool-${++seq}`;
+            const toolName = typeof rec.name === 'string' && rec.name ? rec.name : 'tool';
+            const toolCall: ChatToolCall = {
+              id: toolId,
+              name: toolName,
+              summary: summarizeToolCall(toolName, rec.input),
+              input: serializeTruncated(rec.input, MAX_TOOL_INPUT_CHARS),
+              status: 'running',
+            };
+            if (!targetMsg.tools) {
+              targetMsg.tools = [];
+            }
+            targetMsg.tools.push(toolCall);
+            toolCallsById.set(toolId, toolCall);
+          }
+        }
+      }
+    }
+  }
+
+  const filtered = messages.filter(
+    (m) =>
+      m.role === 'user' ||
+      m.text.trim().length > 0 ||
+      Boolean(m.thinking) ||
+      (m.tools && m.tools.length > 0),
+  );
+  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
+  const lastPreview = computeLastPreview(capped);
+
+  return {
+    transcript: {
+      source: 'claude',
+      sessionId,
+      messages: capped,
+      lastPreview,
+      updatedAt,
+    },
+    continuedInSessionId,
+  };
+}
+
+function parseCodexJsonlContent(
+  rawContent: string,
+  sessionId: string,
+  updatedAt: number,
+): ChatTranscript {
+  const lines = rawContent.split(/\r?\n/);
+  const messages: ChatMessage[] = [];
+  const toolCallsById = new Map<string, ChatToolCall>();
+  let currentAssistant: ChatMessage | null = null;
+  let currentModel: string | undefined;
+  let seq = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const entryType = typeof entry.type === 'string' ? entry.type : '';
+    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+
+    if (entryType === 'turn_context' && entry.payload && typeof entry.payload === 'object') {
+      const model = (entry.payload as Record<string, unknown>).model;
+      if (typeof model === 'string' && model) {
+        currentModel = model;
+      }
+      continue;
+    }
+
+    if (entryType !== 'response_item' || !entry.payload || typeof entry.payload !== 'object') {
+      continue;
+    }
+
+    const payload = entry.payload as Record<string, unknown>;
+    const payloadType = typeof payload.type === 'string' ? payload.type : '';
+
+    if (payloadType === 'message') {
+      const role = typeof payload.role === 'string' ? payload.role : '';
+      if (role === 'user') {
+        const parts: string[] = [];
+        const content = payload.content;
+        if (typeof content === 'string') {
+          if (!isCodexSystemWrapper(content)) {
+            parts.push(content.trim());
+          }
+        } else if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== 'object') continue;
+            const rec = block as Record<string, unknown>;
+            if (
+              (rec.type === 'input_text' || rec.type === 'text') &&
+              typeof rec.text === 'string' &&
+              !isCodexSystemWrapper(rec.text)
+            ) {
+              parts.push(rec.text.trim());
+            }
+          }
+        }
+        const text = parts.join('\n\n').trim();
+        if (text) {
+          const id = typeof payload.id === 'string' && payload.id ? payload.id : `u-${++seq}`;
+          messages.push({
+            id,
+            role: 'user',
+            text,
+            ...(timestamp ? { timestamp } : {}),
+          });
+          currentAssistant = null;
+        }
+      } else if (role === 'assistant') {
+        const parts: string[] = [];
+        const content = payload.content;
+        if (typeof content === 'string') {
+          if (content.trim()) parts.push(content.trim());
+        } else if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== 'object') continue;
+            const rec = block as Record<string, unknown>;
+            if (
+              (rec.type === 'output_text' || rec.type === 'text') &&
+              typeof rec.text === 'string' &&
+              rec.text.trim()
+            ) {
+              parts.push(rec.text.trim());
+            }
+          }
+        }
+        const text = parts.join('\n\n').trim();
+        if (text) {
+          if (currentAssistant && !currentAssistant.text) {
+            currentAssistant.text = text;
+            if (timestamp) currentAssistant.timestamp = timestamp;
+            if (currentModel && !currentAssistant.model) currentAssistant.model = currentModel;
+          } else {
+            const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
+            const msg: ChatMessage = {
+              id,
+              role: 'assistant',
+              text,
+              ...(currentModel ? { model: currentModel } : {}),
+              ...(timestamp ? { timestamp } : {}),
+            };
+            messages.push(msg);
+            currentAssistant = msg;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (payloadType === 'custom_tool_call' || payloadType === 'function_call') {
+      const callId =
+        typeof payload.call_id === 'string' && payload.call_id
+          ? payload.call_id
+          : typeof payload.id === 'string' && payload.id
+            ? payload.id
+            : `tool-${++seq}`;
+      const toolName = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
+      const rawInput = payload.input !== undefined ? payload.input : payload.arguments;
+
+      const toolCall: ChatToolCall = {
+        id: callId,
+        name: toolName,
+        summary: summarizeToolCall(toolName, rawInput),
+        input: serializeTruncated(rawInput, MAX_TOOL_INPUT_CHARS),
+        status: 'running',
+      };
+
+      if (!currentAssistant) {
+        const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
+        currentAssistant = {
+          id,
+          role: 'assistant',
+          text: '',
+          tools: [],
+          ...(currentModel ? { model: currentModel } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        };
+        messages.push(currentAssistant);
+      }
+      if (!currentAssistant.tools) {
+        currentAssistant.tools = [];
+      }
+      currentAssistant.tools.push(toolCall);
+      toolCallsById.set(callId, toolCall);
+      continue;
+    }
+
+    if (payloadType === 'custom_tool_call_output' || payloadType === 'function_call_output') {
+      const callId =
+        typeof payload.call_id === 'string' && payload.call_id
+          ? payload.call_id
+          : typeof payload.id === 'string' && payload.id
+            ? payload.id
+            : '';
+      const target = callId ? toolCallsById.get(callId) : undefined;
+      if (target) {
+        const outStr = extractTextFromContent(payload.output).trim();
+        if (outStr) {
+          target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
+        }
+        const isErr =
+          payload.is_error === true ||
+          payload.status === 'error' ||
+          payload.status === 'failed';
+        target.status = isErr ? 'error' : 'done';
+      }
+    }
+  }
+
+  const filtered = messages.filter(
+    (m) =>
+      m.role === 'user' ||
+      m.text.trim().length > 0 ||
+      Boolean(m.thinking) ||
+      (m.tools && m.tools.length > 0),
+  );
+  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
+  const lastPreview = computeLastPreview(capped);
+
+  return {
+    source: 'codex',
+    sessionId,
+    messages: capped,
+    lastPreview,
+    updatedAt,
+  };
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    const st = await fs.promises.stat(filePath);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function findClaudeSessionFile(
+  sessionId: string,
+  cwd: string | undefined,
+  claudeProjectsDir: string,
+  preferredDir?: string,
+): Promise<string | null> {
+  const filename = `${sessionId}.jsonl`;
+
+  if (preferredDir) {
+    const sameDirCandidate = path.join(preferredDir, filename);
+    if (await fileExists(sameDirCandidate)) {
+      claudePathCache.set(`${claudeProjectsDir}\0${sessionId}`, sameDirCandidate);
+      return sameDirCandidate;
+    }
+  }
+
+  const cacheKey = `${claudeProjectsDir}\0${sessionId}`;
+  const cached = claudePathCache.get(cacheKey);
+  if (cached && (await fileExists(cached))) {
+    return cached;
+  }
+
+  if (cwd) {
+    const encoded = encodeClaudeProjectDir(cwd);
+    const directCandidate = path.join(claudeProjectsDir, encoded, filename);
+    if (await fileExists(directCandidate)) {
+      claudePathCache.set(cacheKey, directCandidate);
+      return directCandidate;
+    }
+  }
+
+  // Fallback: scan immediate subdirectories of ~/.claude/projects/
+  try {
+    const entries = await fs.promises.readdir(claudeProjectsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const candidate = path.join(claudeProjectsDir, entry.name, filename);
+      if (await fileExists(candidate)) {
+        claudePathCache.set(cacheKey, candidate);
+        return candidate;
+      }
+    }
+  } catch {
+    // Directory unreadable or missing
+  }
+
+  return null;
+}
+
+async function readOrParseClaudeFile(
+  filePath: string,
+  sessionId: string,
+): Promise<CachedTranscriptEntry | null> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const cached = transcriptCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached;
+  }
+
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const { transcript, continuedInSessionId } = parseClaudeJsonlContent(
+    raw,
+    sessionId,
+    Math.round(stat.mtimeMs),
+  );
+  const titles = extractTitlesFromText(raw);
+  const entry: CachedTranscriptEntry = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    transcript,
+    continuedInSessionId,
+    titles,
+  };
+  transcriptCache.set(filePath, entry);
+  return entry;
+}
+
+export async function readClaudeTranscript(
+  sessionValue: string,
+  cwd?: string,
+  opts?: TranscriptReaderOptions & { kind?: string; expectedTitle?: string | null },
+): Promise<ChatTranscript | null> {
+  const claudeProjectsDir =
+    opts?.claudeProjectsDir ?? path.join(os.homedir(), '.claude', 'projects');
+
+  let currentSessionId = sessionValue;
+  let currentFilePath: string | null = null;
+
+  if (opts?.kind === 'path' && (await fileExists(sessionValue))) {
+    currentFilePath = sessionValue;
+    currentSessionId = path.basename(sessionValue, '.jsonl');
+  } else if (sessionValue) {
+    currentFilePath = await findClaudeSessionFile(sessionValue, cwd, claudeProjectsDir);
+  }
+
+  // If the pane has a specific custom/AI title (e.g. after /resume or when Herdr
+  // didn't capture agent_session), prefer the live JSONL whose title matches!
+  const expectedTitle = opts?.expectedTitle?.trim() || null;
+  if (expectedTitle) {
+    let matchesCurrent = false;
+    if (currentFilePath) {
+      try {
+        const st = await fs.promises.stat(currentFilePath);
+        const currentTitles = await readClaudeFileTitles(currentFilePath, st);
+        matchesCurrent = currentTitles.has(expectedTitle.toLowerCase());
+      } catch {
+        matchesCurrent = false;
+      }
+    }
+    if (!matchesCurrent) {
+      const byTitle = await findClaudeSessionFileByTitle(expectedTitle, cwd, claudeProjectsDir);
+      if (byTitle) {
+        currentFilePath = byTitle;
+        currentSessionId = path.basename(byTitle, '.jsonl');
+      }
+    }
+  }
+
+  if (!currentFilePath) return null;
+
+  const visited = new Set<string>([currentSessionId]);
+  const chainEntries: CachedTranscriptEntry[] = [];
+
+  for (let hop = 0; hop <= MAX_CONTINUED_IN_HOPS; hop++) {
+    const parsed = await readOrParseClaudeFile(currentFilePath, currentSessionId);
+    if (!parsed) break;
+    chainEntries.push(parsed);
+
+    const nextId = parsed.continuedInSessionId;
+    if (!nextId || visited.has(nextId) || hop === MAX_CONTINUED_IN_HOPS) {
+      break;
+    }
+
+    const nextFile = await findClaudeSessionFile(
+      nextId,
+      cwd,
+      claudeProjectsDir,
+      path.dirname(currentFilePath),
+    );
+    if (!nextFile) {
+      break;
+    }
+
+    visited.add(nextId);
+    currentSessionId = nextId;
+    currentFilePath = nextFile;
+  }
+
+  if (chainEntries.length === 0) return null;
+  if (chainEntries.length === 1) return chainEntries[0].transcript;
+
+  // Prefer the latest non-empty transcript, or merge recent messages across continued-in hops
+  const latest = chainEntries[chainEntries.length - 1].transcript;
+  if (latest.messages.length > 0) {
+    return latest;
+  }
+  const mergedMessages = chainEntries.flatMap((e) => e.transcript.messages).slice(-MAX_MESSAGES);
+  const lastPreview = computeLastPreview(mergedMessages);
+  const maxUpdatedAt = Math.max(...chainEntries.map((e) => e.transcript.updatedAt));
+  return {
+    source: 'claude',
+    sessionId: latest.sessionId,
+    messages: mergedMessages,
+    lastPreview,
+    updatedAt: maxUpdatedAt,
+  };
+}
+
+async function searchCodexFileRecursive(dir: string, sessionId: string): Promise<string | null> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  // Sort reverse so newest date folders (YYYY/MM/DD) are checked first
+  entries.sort((a, b) => b.name.localeCompare(a.name));
+
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isFile()) {
+      if (entry.name.endsWith('.jsonl') && entry.name.includes(sessionId)) {
+        return fullPath;
+      }
+    } else if (entry.isDirectory()) {
+      const found = await searchCodexFileRecursive(fullPath, sessionId);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+async function findCodexSessionFile(
+  sessionValue: string,
+  kind: string | undefined,
+  codexSessionsDir: string,
+): Promise<string | null> {
+  if (kind === 'path' && (await fileExists(sessionValue))) {
+    return sessionValue;
+  }
+
+  // Even if kind wasn't 'path', if sessionValue is a direct existing file path, accept it
+  if (sessionValue.endsWith('.jsonl') && (await fileExists(sessionValue))) {
+    return sessionValue;
+  }
+
+  const cacheKey = `${codexSessionsDir}\0${sessionValue}`;
+  const cached = codexPathCache.get(cacheKey);
+  if (cached && (await fileExists(cached))) {
+    return cached;
+  }
+
+  const found = await searchCodexFileRecursive(codexSessionsDir, sessionValue);
+  if (found) {
+    codexPathCache.set(cacheKey, found);
+  }
+  return found;
+}
+
+export async function readCodexTranscript(
+  sessionValue: string,
+  kind?: string,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const codexSessionsDir =
+    opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+
+  const filePath = await findCodexSessionFile(sessionValue, kind, codexSessionsDir);
+  if (!filePath) return null;
+
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const cached = transcriptCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.transcript;
+  }
+
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const sessionId =
+    kind === 'path' || sessionValue.endsWith('.jsonl')
+      ? path.basename(filePath, '.jsonl')
+      : sessionValue;
+  const transcript = parseCodexJsonlContent(raw, sessionId, Math.round(stat.mtimeMs));
+
+  transcriptCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    transcript,
+    continuedInSessionId: null,
+    titles: new Set(),
+  });
+
+  return transcript;
+}
+
+export async function readPaneTranscript(
+  pane: HerdrPane | undefined,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  if (!pane) return null;
+  const agentSession = pane.agent_session;
+  const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+
+  const agentName = (
+    (typeof agentSession?.agent === 'string' && agentSession.agent) ||
+    (typeof pane.agent === 'string' && pane.agent) ||
+    (typeof pane.display_agent === 'string' && pane.display_agent) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const paneTitle = normalizeClaudePaneTitle(
+    pane.terminal_title_stripped ?? pane.terminal_title,
+  );
+
+  if (agentName === 'claude' || agentName.includes('claude')) {
+    if (!value && !paneTitle) return null;
+    return readClaudeTranscript(value, pane.cwd, {
+      ...opts,
+      kind: agentSession?.kind,
+      expectedTitle: paneTitle,
+    });
+  }
+
+  if (!value) return null;
+
+  if (agentName === 'codex' || agentName.includes('codex')) {
+    return readCodexTranscript(value, agentSession?.kind, opts);
+  }
+
+  return null;
+}

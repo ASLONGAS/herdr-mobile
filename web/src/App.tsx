@@ -1,0 +1,873 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  Columns2,
+  Command,
+  Copy,
+  Globe,
+  Minus,
+  Monitor,
+  MoreHorizontal,
+  PanelLeft,
+  Plus,
+  Rows2,
+  Sparkles,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import { api, setUnauthorizedHandler } from './api';
+import type {
+  AgentStatus,
+  ChatTranscript,
+  DetectedImage,
+  TabInfo,
+  TunnelStatus,
+  ViewMode,
+} from './types';
+import { useHerdrSocket } from './hooks/useHerdrSocket';
+import { useDetectedImages } from './hooks/useDetectedImages';
+import { useVisualViewport } from './hooks/useVisualViewport';
+import { basenamePath, getAgentMeta, getPaneTitle, getStatusMeta } from './utils/format';
+import { SessionList } from './components/SessionList';
+import { CleanReaderView } from './components/CleanReaderView';
+import { PaneTerminalView } from './components/PaneTerminalView';
+import { RawTuiView, type RawTuiHandle } from './components/RawTuiView';
+import { MobileComposer } from './components/MobileComposer';
+import { TunnelModal } from './components/TunnelModal';
+import { NewSessionModal } from './components/NewSessionModal';
+import { AuthGate } from './components/AuthGate';
+import { QuickSwitcherModal } from './components/QuickSwitcherModal';
+import { ImageLightbox } from './components/ImageLightbox';
+
+const VIEW_MODES: { id: ViewMode; label: string }[] = [
+  { id: 'clean', label: 'Chat' },
+  { id: 'terminal', label: 'Term' },
+  { id: 'tui', label: 'TUI' },
+];
+
+function serializeChatForImageScan(chat: ChatTranscript | null | undefined): string {
+  if (!chat || chat.messages.length === 0) return '';
+  const parts: string[] = [];
+  for (const m of chat.messages) {
+    if (m.text) parts.push(m.text);
+    if (m.tools) {
+      for (const t of m.tools) {
+        if (t.summary) parts.push(t.summary);
+        if (t.input) parts.push(t.input);
+        if (t.output) parts.push(t.output);
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function formatTranscriptForCopy(chat: ChatTranscript | null | undefined, cleanText: string): string {
+  if (chat && chat.messages.length > 0) {
+    const label = chat.source === 'claude' ? 'Claude' : 'Codex';
+    return chat.messages
+      .map((m) => {
+        const speaker = m.role === 'user' ? 'You' : label;
+        const toolLines = (m.tools ?? []).map((t) => `[${t.name}] ${t.summary}`).join('\n');
+        return [
+          `### ${speaker}`,
+          toolLines,
+          m.text.trim(),
+        ]
+          .filter(Boolean)
+          .join('\n');
+      })
+      .join('\n\n');
+  }
+  return cleanText;
+}
+
+export function App() {
+  useVisualViewport();
+
+  const [authRequired, setAuthRequired] = useState(false);
+  const [healthChecked, setHealthChecked] = useState(false);
+  const [ptyAvailable, setPtyAvailable] = useState(true);
+
+  const [selectedPaneId, setSelectedPaneId] = useState<string | null>(null);
+  const [mobileScreen, setMobileScreen] = useState<'list' | 'session'>('list');
+  const [viewMode, setViewMode] = useState<ViewMode>('clean');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [fontSize, setFontSize] = useState<number>(() => {
+    const saved = window.localStorage.getItem('herdr-font-size');
+    const parsed = saved ? Number(saved) : 13;
+    return Number.isFinite(parsed) && parsed >= 10 && parsed <= 18 ? parsed : 13;
+  });
+
+  const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
+  const [newModalOpen, setNewModalOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notificationsSupported = typeof window !== 'undefined' && 'Notification' in window;
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
+    if (!notificationsSupported) return false;
+    return (
+      Notification.permission === 'granted' &&
+      window.localStorage.getItem('herdr-notifications') === '1'
+    );
+  });
+
+  const rawTuiRef = useRef<RawTuiHandle | null>(null);
+  const prevStatusesRef = useRef<Map<string, AgentStatus>>(new Map());
+  const toastTimerRef = useRef<number | null>(null);
+  const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
+  }, []);
+
+  // Auth & health check
+  const checkHealth = useCallback(async () => {
+    try {
+      const h = await api.health();
+      setPtyAvailable(Boolean(h.ptyAvailable));
+      setAuthRequired(Boolean(h.authRequired));
+    } catch {
+      // Unauthorized handler already flips authRequired on 401
+    } finally {
+      setHealthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthRequired(true);
+      setHealthChecked(true);
+    });
+    void checkHealth();
+    return () => setUnauthorizedHandler(null);
+  }, [checkHealth]);
+
+  // Persist font size
+  useEffect(() => {
+    window.localStorage.setItem('herdr-font-size', String(fontSize));
+  }, [fontSize]);
+
+  // Fetch initial tunnel status once authenticated
+  useEffect(() => {
+    if (!healthChecked || authRequired) return;
+    api
+      .getTunnel()
+      .then((status) => setTunnelStatus(status))
+      .catch(() => {});
+  }, [healthChecked, authRequired]);
+
+  const {
+    socketState,
+    herdrConnected,
+    snapshot,
+    previews,
+    paneOutputs,
+    tunnelUrl,
+    lastError,
+    subscribePane,
+    refreshSnapshot,
+    sendKeys,
+    sendText,
+    sendPrompt,
+  } = useHerdrSocket(healthChecked && !authRequired);
+
+  const tunnelActive = Boolean(tunnelUrl || tunnelStatus?.running);
+
+  const tabsById = useMemo(() => {
+    const map = new Map<string, TabInfo>();
+    for (const tab of snapshot?.tabs ?? []) map.set(tab.tab_id, tab);
+    return map;
+  }, [snapshot]);
+
+  // Auto-select focused pane on initial snapshot (desktop) or keep selection valid
+  useEffect(() => {
+    const panes = snapshot?.panes ?? [];
+    if (panes.length === 0) {
+      if (!pendingPaneRef.current || Date.now() > pendingPaneRef.current.expiresAt) {
+        setSelectedPaneId(null);
+      }
+      return;
+    }
+    if (selectedPaneId && panes.some((p) => p.pane_id === selectedPaneId)) {
+      if (pendingPaneRef.current?.paneId === selectedPaneId) {
+        pendingPaneRef.current = null;
+      }
+      return;
+    }
+    if (
+      selectedPaneId &&
+      pendingPaneRef.current?.paneId === selectedPaneId &&
+      Date.now() < pendingPaneRef.current.expiresAt
+    ) {
+      return;
+    }
+    const preferred =
+      panes.find((p) => p.pane_id === snapshot?.focused_pane_id) ??
+      panes.find((p) => p.focused) ??
+      panes[0];
+    setSelectedPaneId(preferred.pane_id);
+  }, [snapshot, selectedPaneId]);
+
+  const activePane = useMemo(() => {
+    if (!selectedPaneId || !snapshot) return null;
+    return snapshot.panes.find((p) => p.pane_id === selectedPaneId) ?? null;
+  }, [selectedPaneId, snapshot]);
+
+  const activeTab = activePane ? tabsById.get(activePane.tab_id) : undefined;
+  const activeOutput = activePane ? paneOutputs[activePane.pane_id] : undefined;
+  const activeChat = activeOutput?.chat ?? null;
+  const activeCleanText = activePane
+    ? (activeOutput?.clean ?? previews[activePane.pane_id] ?? '')
+    : '';
+
+  const imageScanText = useMemo(() => {
+    if (viewMode === 'tui') return '';
+    const chatText = serializeChatForImageScan(activeChat);
+    if (!chatText) return activeCleanText;
+    return activeCleanText ? `${chatText}\n${activeCleanText}` : chatText;
+  }, [viewMode, activeChat, activeCleanText]);
+
+  const detectedImages = useDetectedImages(
+    imageScanText,
+    viewMode === 'tui' ? undefined : activePane?.cwd,
+    viewMode === 'tui' ? undefined : activeOutput?.inlineImages
+  );
+
+  // Reset lightbox when switching panes; clamp if detected images shrink
+  useEffect(() => {
+    setLightboxIndex(null);
+  }, [selectedPaneId]);
+
+  useEffect(() => {
+    setLightboxIndex((cur) => {
+      if (cur === null) return null;
+      if (detectedImages.length === 0) return null;
+      return Math.min(cur, detectedImages.length - 1);
+    });
+  }, [detectedImages.length]);
+
+  const handleOpenImage = useCallback(
+    (img: DetectedImage) => {
+      const idx = detectedImages.findIndex((item) => item.id === img.id);
+      if (idx >= 0) {
+        setLightboxIndex(idx);
+      }
+    },
+    [detectedImages]
+  );
+
+  // Subscribe to active pane output when in Chat or Term view
+  useEffect(() => {
+    if (viewMode === 'tui' || !selectedPaneId) {
+      subscribePane(null);
+      return;
+    }
+    subscribePane(selectedPaneId, 500);
+  }, [selectedPaneId, viewMode, subscribePane]);
+
+  // Cmd/Ctrl+K quick switcher shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSwitcherOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  // Close dropdown menu on outside click / Escape
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
+
+  // Browser Notifications when an agent transitions to blocked or done while backgrounded
+  useEffect(() => {
+    const panes = snapshot?.panes ?? [];
+    const prevMap = prevStatusesRef.current;
+
+    if (notificationsEnabled && notificationsSupported && Notification.permission === 'granted') {
+      for (const pane of panes) {
+        const nextStatus = pane.agent_status ?? 'unknown';
+        const prevStatus = prevMap.get(pane.pane_id);
+        if (
+          prevStatus !== undefined &&
+          prevStatus !== nextStatus &&
+          (nextStatus === 'blocked' || nextStatus === 'done') &&
+          document.hidden
+        ) {
+          const title = getPaneTitle(pane, tabsById.get(pane.tab_id));
+          const agent = getAgentMeta(pane).label;
+          const body =
+            nextStatus === 'blocked'
+              ? `${agent} needs your input in ${title}`
+              : `${agent} finished in ${title}`;
+          try {
+            const notif = new Notification(`Herdr · ${nextStatus === 'blocked' ? 'Input needed' : 'Done'}`, {
+              body,
+              icon: '/icon.svg',
+              tag: `herdr-${pane.pane_id}`,
+            });
+            notif.onclick = () => {
+              window.focus();
+              setSelectedPaneId(pane.pane_id);
+              setMobileScreen('session');
+              notif.close();
+            };
+          } catch {
+            // Notification creation may fail in some standalone contexts
+          }
+        }
+      }
+    }
+
+    const nextMap = new Map<string, AgentStatus>();
+    for (const pane of panes) {
+      nextMap.set(pane.pane_id, pane.agent_status ?? 'unknown');
+    }
+    prevStatusesRef.current = nextMap;
+  }, [snapshot, notificationsEnabled, notificationsSupported, tabsById]);
+
+  const handleToggleNotifications = useCallback(async () => {
+    if (!notificationsSupported) return;
+    if (notificationsEnabled) {
+      setNotificationsEnabled(false);
+      window.localStorage.setItem('herdr-notifications', '0');
+      showToast('Notifications muted');
+      return;
+    }
+
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      perm = await Notification.requestPermission();
+    }
+    if (perm === 'granted') {
+      setNotificationsEnabled(true);
+      window.localStorage.setItem('herdr-notifications', '1');
+      showToast('Alerts enabled for blocked/done agents');
+    } else {
+      showToast('Notifications blocked by browser settings');
+    }
+  }, [notificationsEnabled, notificationsSupported, showToast]);
+
+  const handleSelectPane = useCallback((paneId: string) => {
+    setSelectedPaneId(paneId);
+    setMobileScreen('session');
+    setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
+  }, []);
+
+  const handleOpenRawTui = useCallback(() => {
+    setViewMode('tui');
+    setMobileScreen('session');
+  }, []);
+
+  const handleCopyTranscript = useCallback(async () => {
+    setMenuOpen(false);
+    const content = formatTranscriptForCopy(activeChat, activeCleanText).trim();
+    if (!content) {
+      showToast('Nothing to copy yet');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(content);
+      showToast('Copied transcript');
+    } catch {
+      showToast('Clipboard unavailable');
+    }
+  }, [activeChat, activeCleanText, showToast]);
+
+  const handleFocusDesktop = useCallback(async () => {
+    if (!activePane) return;
+    setMenuOpen(false);
+    try {
+      await api.focusPane(activePane.pane_id);
+      showToast('Focused on desktop');
+    } catch {
+      showToast('Failed to focus pane');
+    }
+  }, [activePane, showToast]);
+
+  const handleSplitQuick = useCallback(
+    async (direction: 'right' | 'down') => {
+      if (!activePane) return;
+      setMenuOpen(false);
+      try {
+        const res = await api.splitPane(activePane.pane_id, { direction, focus: true });
+        refreshSnapshot();
+        if (res.paneId) {
+          setSelectedPaneId(res.paneId);
+        }
+        showToast(`Split ${direction}`);
+      } catch {
+        showToast('Failed to split pane');
+      }
+    },
+    [activePane, refreshSnapshot, showToast]
+  );
+
+  const handleClosePane = useCallback(async () => {
+    if (!activePane) return;
+    setMenuOpen(false);
+    try {
+      await api.closePane(activePane.pane_id);
+      refreshSnapshot();
+      setMobileScreen('list');
+      showToast('Pane closed');
+    } catch {
+      showToast('Failed to close pane');
+    }
+  }, [activePane, refreshSnapshot, showToast]);
+
+  const handleSendPrompt = useCallback(
+    async (text: string) => {
+      if (!activePane) return;
+      await sendPrompt(activePane.pane_id, text, true);
+    },
+    [activePane, sendPrompt]
+  );
+
+  const handleSendKeys = useCallback(
+    async (keys: string[]) => {
+      if (!activePane) return;
+      await sendKeys(activePane.pane_id, keys);
+    },
+    [activePane, sendKeys]
+  );
+
+  const handleSendText = useCallback(
+    async (text: string) => {
+      if (!activePane) return;
+      await sendText(activePane.pane_id, text);
+    },
+    [activePane, sendText]
+  );
+
+  const handleSendRawInput = useCallback((data: string) => {
+    rawTuiRef.current?.sendInput(data);
+  }, []);
+
+  if (!healthChecked) {
+    return (
+      <div className="app-shell flex items-center justify-center bg-[#09090b]">
+        <div className="flex flex-col items-center gap-3">
+          <img
+            src="/icon.svg"
+            alt="Herdr"
+            className="h-12 w-12 animate-pulse rounded-2xl border border-white/10"
+          />
+          <span className="text-xs text-zinc-500">Connecting to Herdr…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authRequired) {
+    return (
+      <AuthGate
+        onAuthenticated={() => {
+          setAuthRequired(false);
+          void checkHealth();
+        }}
+      />
+    );
+  }
+
+  const activeTitle = activePane ? getPaneTitle(activePane, activeTab) : 'Herdr TUI';
+  const activeStatus = activePane ? getStatusMeta(activePane.agent_status) : null;
+  const activeFolder = activePane ? basenamePath(activePane.cwd) : '';
+
+  return (
+    <div className="app-shell flex bg-[#09090b] text-zinc-100">
+      {/* Left Sidebar (Desktop) / Full-Screen Home Feed (Mobile when mobileScreen === 'list') */}
+      <aside
+        className={`${
+          mobileScreen === 'list' ? 'flex w-full' : 'hidden'
+        } h-full shrink-0 border-r border-white/[0.08] md:flex ${
+          sidebarOpen ? 'md:w-[320px] lg:w-[348px]' : 'md:hidden'
+        }`}
+      >
+        <SessionList
+          snapshot={snapshot}
+          previews={previews}
+          selectedPaneId={selectedPaneId}
+          socketState={socketState}
+          herdrConnected={herdrConnected}
+          tunnelActive={tunnelActive}
+          notificationsEnabled={notificationsEnabled}
+          notificationsSupported={notificationsSupported}
+          onSelectPane={handleSelectPane}
+          onOpenTunnel={() => setTunnelModalOpen(true)}
+          onOpenNewModal={() => setNewModalOpen(true)}
+          onToggleNotifications={() => void handleToggleNotifications()}
+          onOpenRawTui={handleOpenRawTui}
+        />
+      </aside>
+
+      {/* Main Session Workspace */}
+      <main
+        className={`${
+          mobileScreen === 'session' ? 'flex' : 'hidden md:flex'
+        } min-w-0 flex-1 flex-col overflow-hidden bg-[#09090b]`}
+      >
+        {/* Compact h-14 Session Header */}
+        <header className="pt-safe relative z-30 shrink-0 border-b border-white/[0.07] bg-[#09090b]/95 px-2 backdrop-blur-md sm:px-3.5">
+          <div className="flex h-14 items-center justify-between gap-2">
+            {/* Left: Back (mobile) / Sidebar toggle (desktop) + Truncated Title, Status Dot & Folder Subtitle */}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => setMobileScreen('list')}
+                aria-label="Back to sessions"
+                className="flex h-10 w-9 shrink-0 items-center justify-center rounded-xl text-zinc-300 transition-colors hover:bg-white/[0.07] active:scale-95 md:hidden"
+              >
+                <ChevronLeft className="h-5 w-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                aria-label="Toggle sidebar"
+                title="Toggle sidebar"
+                className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-[#111114] text-zinc-400 transition-colors hover:border-white/15 hover:text-zinc-200 md:flex"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  {activeStatus && viewMode !== 'tui' && (
+                    <span
+                      title={activeStatus.label}
+                      className={`h-2 w-2 shrink-0 rounded-full ${activeStatus.dotClass} ${
+                        activeStatus.pulse ? 'animate-pulse' : ''
+                      }`}
+                    />
+                  )}
+                  <h2 className="truncate text-[14.5px] font-semibold tracking-tight text-zinc-100">
+                    {viewMode === 'tui' ? 'Herdr TUI' : activeTitle}
+                  </h2>
+                </div>
+                {viewMode !== 'tui' && (activeFolder || activeStatus) && (
+                  <p className="truncate text-[11px] text-zinc-500">
+                    {activeFolder
+                      ? activeStatus && activeStatus.status !== 'unknown'
+                        ? `${activeFolder} · ${activeStatus.label}`
+                        : activeFolder
+                      : activeStatus?.label}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Right: Compact Chat | Term | TUI Pill Switcher + Desktop Cmd+K + More Menu */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111115] p-0.5">
+                {VIEW_MODES.map((m) => {
+                  const active = viewMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setViewMode(m.id)}
+                      className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-all sm:px-3 ${
+                        active
+                          ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Quick Switcher Button */}
+              <button
+                type="button"
+                onClick={() => setSwitcherOpen(true)}
+                title="Quick Switcher (Ctrl/Cmd+K)"
+                className="hidden h-9 items-center gap-1 rounded-xl border border-white/[0.08] bg-[#111115] px-2.5 text-xs text-zinc-400 transition-colors hover:border-white/15 hover:text-zinc-200 lg:inline-flex"
+              >
+                <Command className="h-3.5 w-3.5" />
+                <span>K</span>
+              </button>
+
+              {/* More Menu */}
+              <div ref={menuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((v) => !v)}
+                  aria-label="Session actions"
+                  aria-expanded={menuOpen}
+                  className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                    menuOpen
+                      ? 'border-white/25 bg-white/12 text-white'
+                      : 'border-white/[0.08] bg-[#111115] text-zinc-300 hover:border-white/15 hover:text-white'
+                  }`}
+                >
+                  <MoreHorizontal className="h-4.5 w-4.5" />
+                </button>
+
+                {menuOpen && (
+                  <div className="absolute right-0 z-50 mt-2 w-60 overflow-hidden rounded-2xl border border-white/15 bg-[#16161b] p-1.5 shadow-[0_16px_48px_rgba(0,0,0,0.75)]">
+                    {/* Font Size Row */}
+                    <div className="flex items-center justify-between rounded-xl px-2.5 py-2 text-xs text-zinc-300">
+                      <span>Font size</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setFontSize((s) => Math.max(10, s - 1))}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-[#0d0d10] hover:bg-white/10"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="w-7 text-center font-mono text-xs">{fontSize}</span>
+                        <button
+                          type="button"
+                          onClick={() => setFontSize((s) => Math.min(18, s + 1))}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-[#0d0d10] hover:bg-white/10"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="my-1 h-px bg-white/[0.07]" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setNewModalOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-zinc-400" />
+                      <span>New Session</span>
+                    </button>
+
+                    {activePane && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyTranscript()}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                        >
+                          <Copy className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>Copy Transcript</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleFocusDesktop()}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                        >
+                          <Monitor className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>Focus on Desktop</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSplitQuick('right')}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                        >
+                          <Columns2 className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>Split Right</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSplitQuick('down')}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                        >
+                          <Rows2 className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>Split Down</span>
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setTunnelModalOpen(true);
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Globe className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>Tunnel & QR</span>
+                      </span>
+                      {tunnelActive && <span className="h-2 w-2 rounded-full bg-emerald-400" />}
+                    </button>
+
+                    {activePane && (
+                      <>
+                        <div className="my-1 h-px bg-white/[0.07]" />
+                        <button
+                          type="button"
+                          onClick={() => void handleClosePane()}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Close Pane</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* Subtle error banner if backend reports an error */}
+        {lastError && (
+          <div className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-3.5 py-1.5 text-xs text-rose-200">
+            {lastError}
+          </div>
+        )}
+
+        {/* Active View Content */}
+        <div className="relative min-h-0 flex-1 overflow-hidden">
+          {viewMode === 'tui' ? (
+            <RawTuiView ref={rawTuiRef} fontSize={fontSize} ptyAvailable={ptyAvailable} />
+          ) : activePane ? (
+            viewMode === 'clean' ? (
+              <CleanReaderView
+                clean={activeCleanText}
+                chat={activeChat}
+                pane={activePane}
+                fontSize={fontSize}
+                updatedAt={activeOutput?.ts}
+                detectedImages={detectedImages}
+                onOpenImage={handleOpenImage}
+              />
+            ) : (
+              <PaneTerminalView
+                paneId={activePane.pane_id}
+                ansi={activeOutput?.ansi ?? ''}
+                revision={activeOutput?.revision ?? 0}
+                fontSize={fontSize}
+                detectedImages={detectedImages}
+                onOpenImage={handleOpenImage}
+                onSendKeys={(keys) => void handleSendKeys(keys)}
+                onSendText={(text) => void handleSendText(text)}
+              />
+            )
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111114] text-zinc-400">
+                <Sparkles className="h-6 w-6" />
+              </div>
+              <h3 className="text-base font-semibold text-zinc-100">No session selected</h3>
+              <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-500">
+                Pick an active coding agent from the sidebar, launch a new session, or open the full Herdr TUI.
+              </p>
+              <div className="mt-5 flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setNewModalOpen(true)}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-zinc-100 px-4 text-xs font-semibold text-zinc-950 hover:bg-white"
+                >
+                  <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+                  <span>New Session</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenRawTui}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-[#111114] px-4 text-xs font-medium text-zinc-300 hover:border-white/20 hover:text-white"
+                >
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>Raw TUI</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Subtle floating toast */}
+          {toast && (
+            <div className="pointer-events-none absolute top-3 right-0 left-0 z-30 flex justify-center px-4">
+              <div className="surface-glass rounded-full border border-white/15 px-3.5 py-1.5 text-xs font-medium text-zinc-100 shadow-lg">
+                {toast}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Composer & Quick Controls */}
+        {(activePane || viewMode === 'tui') && (
+          <MobileComposer
+            pane={activePane}
+            viewMode={viewMode}
+            onSendPrompt={handleSendPrompt}
+            onSendKeys={handleSendKeys}
+            onSendRawInput={handleSendRawInput}
+          />
+        )}
+      </main>
+
+      {/* Modals */}
+      <TunnelModal
+        open={tunnelModalOpen}
+        onClose={() => setTunnelModalOpen(false)}
+        onStatusChange={setTunnelStatus}
+      />
+
+      <NewSessionModal
+        open={newModalOpen}
+        activePane={activePane}
+        workspaces={snapshot?.workspaces ?? []}
+        onClose={() => setNewModalOpen(false)}
+        onCreated={(paneId) => {
+          if (paneId) {
+            pendingPaneRef.current = { paneId, expiresAt: Date.now() + 8000 };
+            setSelectedPaneId(paneId);
+            setMobileScreen('session');
+            setViewMode('clean');
+          }
+          refreshSnapshot();
+        }}
+      />
+
+      <QuickSwitcherModal
+        open={switcherOpen}
+        snapshot={snapshot}
+        previews={previews}
+        selectedPaneId={selectedPaneId}
+        onSelect={handleSelectPane}
+        onClose={() => setSwitcherOpen(false)}
+      />
+
+      <ImageLightbox
+        images={detectedImages}
+        activeIndex={lightboxIndex}
+        onClose={() => setLightboxIndex(null)}
+        onSelectIndex={setLightboxIndex}
+      />
+    </div>
+  );
+}
+
+export default App;

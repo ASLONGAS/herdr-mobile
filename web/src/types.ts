@@ -1,0 +1,237 @@
+export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+
+export type ViewMode = 'clean' | 'terminal' | 'tui';
+
+export type SessionFilter = 'all' | 'active' | 'blocked' | 'done';
+
+export interface WorkspaceInfo {
+  workspace_id: string;
+  number: number;
+  label: string;
+  focused: boolean;
+  pane_count: number;
+  tab_count: number;
+  active_tab_id?: string;
+  agent_status?: AgentStatus;
+}
+
+export interface TabInfo {
+  tab_id: string;
+  workspace_id: string;
+  number: number;
+  label: string;
+  focused: boolean;
+  pane_count: number;
+  agent_status?: AgentStatus;
+}
+
+export interface PaneInfo {
+  pane_id: string;
+  terminal_id?: string;
+  workspace_id: string;
+  tab_id: string;
+  focused: boolean;
+  cwd?: string;
+  agent?: string;
+  display_agent?: string;
+  terminal_title?: string;
+  terminal_title_stripped?: string;
+  agent_status?: AgentStatus;
+  revision?: number;
+}
+
+export interface AgentInfo {
+  pane_id?: string;
+  kind?: string;
+  name?: string;
+  status?: AgentStatus;
+  [key: string]: unknown;
+}
+
+export interface HerdrSnapshot {
+  version: string;
+  protocol: number | string;
+  focused_workspace_id?: string;
+  focused_tab_id?: string;
+  focused_pane_id?: string;
+  workspaces: WorkspaceInfo[];
+  tabs: TabInfo[];
+  panes: PaneInfo[];
+  agents: AgentInfo[];
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  herdrConnected: boolean;
+  version?: string;
+  protocol?: number | string;
+  ptyAvailable: boolean;
+  authRequired: boolean;
+}
+
+export interface SnapshotResponse {
+  snapshot: HerdrSnapshot | null;
+  previews: Record<string, string>;
+}
+
+export interface TunnelStatus {
+  running: boolean;
+  url: string | null;
+  qrDataUrl: string | null;
+  authMode: 'private' | 'anonymous' | string;
+  localUrl: string;
+  error?: string;
+}
+
+export interface InlineImage {
+  id: string;
+  dataUrl: string;
+  name?: string;
+}
+
+export interface CheckedImage {
+  raw: string;
+  resolved: string;
+  url: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface CheckImagesResponse {
+  existing: CheckedImage[];
+}
+
+export interface UploadImageResponse {
+  ok: true;
+  path: string;
+  name: string;
+  size: number;
+  url: string;
+}
+
+export interface DetectedImage {
+  id: string;
+  src: string;
+  name: string;
+  subtitle?: string;
+  kind: 'local' | 'remote' | 'inline';
+  raw?: string;
+  rawMatches?: string[];
+  resolvedPath?: string;
+  size?: number;
+  mtimeMs?: number;
+}
+
+export interface ChatToolCall {
+  id: string;
+  name: string;
+  summary: string;
+  input?: string;
+  output?: string;
+  status: 'running' | 'done' | 'error';
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  thinking?: string;
+  tools?: ChatToolCall[];
+  model?: string;
+  timestamp?: string;
+}
+
+export interface ChatTranscript {
+  source: 'claude' | 'codex';
+  sessionId: string;
+  messages: ChatMessage[];
+  lastPreview: string;
+  updatedAt: number;
+}
+
+export interface FolderEntry {
+  path: string;
+  name: string;
+  active: boolean;
+}
+
+export interface FoldersResponse {
+  folders: FolderEntry[];
+}
+
+export type CreateSessionAgentKind = 'claude' | 'codex' | 'copilot' | 'shell';
+
+export interface CreateSessionRequest {
+  mode: 'tab' | 'workspace' | 'split';
+  workspaceId?: string;
+  targetPaneId?: string;
+  direction?: 'right' | 'down';
+  cwd?: string;
+  label?: string;
+  agentKind?: CreateSessionAgentKind;
+  args?: string[];
+}
+
+export interface CreateSessionResponse {
+  ok: true;
+  workspaceId?: string;
+  tabId?: string;
+  paneId?: string;
+  agentStarted?: boolean;
+}
+
+export interface PaneOutput {
+  paneId: string;
+  ansi: string;
+  clean: string;
+  revision: number;
+  ts: number;
+  inlineImages?: InlineImage[];
+  chat?: ChatTranscript | null;
+}
+
+export type HerdrServerMessage =
+  | {
+      type: 'snapshot';
+      snapshot: HerdrSnapshot | null;
+      previews: Record<string, string>;
+      connected: boolean;
+    }
+  | {
+      type: 'pane_output';
+      paneId: string;
+      ansi: string;
+      clean: string;
+      revision: number;
+      ts: number;
+      inlineImages?: InlineImage[];
+      chat?: ChatTranscript | null;
+    }
+  | {
+      type: 'status';
+      herdrConnected: boolean;
+      tunnelUrl: string | null;
+      error?: string;
+    }
+  | {
+      type: 'error';
+      message: string;
+    };
+
+export type HerdrClientMessage =
+  | { type: 'subscribe_pane'; paneId: string | null; lines?: number }
+  | { type: 'refresh_snapshot' }
+  | { type: 'pane_keys'; paneId: string; keys: string[] }
+  | { type: 'pane_text'; paneId: string; text: string }
+  | { type: 'pane_prompt'; paneId: string; text: string; useAgentPrompt?: boolean };
+
+export type PtyServerMessage =
+  | { type: 'output'; data: string }
+  | { type: 'ready'; pid: number; command: string }
+  | { type: 'exit'; exitCode: number }
+  | { type: 'error'; message: string };
+
+export type PtyClientMessage =
+  | { type: 'input'; data: string }
+  | { type: 'resize'; cols: number; rows: number };

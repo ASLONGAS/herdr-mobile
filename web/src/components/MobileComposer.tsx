@@ -1,0 +1,536 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Check,
+  CornerDownLeft,
+  Keyboard,
+  Loader2,
+  Plus,
+  X,
+  Zap,
+} from 'lucide-react';
+import { api } from '../api';
+import type { PaneInfo, ViewMode } from '../types';
+import { KEY_TO_ANSI } from '../utils/format';
+
+interface UploadedAttachment {
+  id: string;
+  name: string;
+  path: string;
+  url: string;
+  previewUrl: string;
+  size: number;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to read image file'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function getUploadFileName(file: File): string {
+  const trimmed = file.name?.trim();
+  if (trimmed) return trimmed;
+  const subtype = file.type.split('/')[1]?.split('+')[0] || 'png';
+  const ext = subtype === 'jpeg' ? 'jpg' : subtype;
+  return `screenshot-${Date.now()}.${ext}`;
+}
+
+interface MobileComposerProps {
+  pane: PaneInfo | null;
+  viewMode: ViewMode;
+  onSendPrompt: (text: string) => Promise<void>;
+  onSendKeys: (keys: string[]) => Promise<void>;
+  onSendRawInput: (data: string) => void;
+}
+
+const APPROVAL_KEYS: { label: string; key: string; primary?: boolean; danger?: boolean }[] = [
+  { label: 'Approve', key: 'Enter', primary: true },
+  { label: 'y', key: 'y' },
+  { label: 'n', key: 'n' },
+  { label: '1', key: '1' },
+  { label: '2', key: '2' },
+  { label: '3', key: '3' },
+  { label: 'Esc', key: 'Escape' },
+  { label: 'Ctrl+C', key: 'Ctrl+C', danger: true },
+];
+
+const QUICK_KEYS: { label: string; key: string; tuiOnly?: boolean }[] = [
+  { label: 'Esc', key: 'Escape' },
+  { label: 'Tab', key: 'Tab' },
+  { label: '⇧Tab', key: 'Shift+Tab' },
+  { label: 'Ctrl+C', key: 'Ctrl+C' },
+  { label: 'Ctrl+D', key: 'Ctrl+D' },
+  { label: 'Ctrl+Z', key: 'Ctrl+Z' },
+  { label: '↑', key: 'Up' },
+  { label: '↓', key: 'Down' },
+  { label: '←', key: 'Left' },
+  { label: '→', key: 'Right' },
+  { label: 'Enter', key: 'Enter' },
+  { label: 'PgUp', key: 'PageUp', tuiOnly: true },
+  { label: 'PgDn', key: 'PageDown', tuiOnly: true },
+];
+
+export function MobileComposer({
+  pane,
+  viewMode,
+  onSendPrompt,
+  onSendKeys,
+  onSendRawInput,
+}: MobileComposerProps) {
+  const [text, setText] = useState('');
+  const [tuiCommand, setTuiCommand] = useState('');
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [showQuickKeys, setShowQuickKeys] = useState(viewMode === 'tui');
+  const [manualActionsOpen, setManualActionsOpen] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sentFeedback, setSentFeedback] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  const isUploading = uploadingCount > 0;
+  const isBlocked = pane?.agent_status === 'blocked';
+  const showApprovalBar = viewMode !== 'tui' && (isBlocked || manualActionsOpen);
+
+  useEffect(() => {
+    if (viewMode === 'tui') {
+      setShowQuickKeys(true);
+    } else if (viewMode === 'clean') {
+      setShowQuickKeys(false);
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashFeedback = useCallback((label: string) => {
+    setSentFeedback(label);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setSentFeedback(null);
+    }, 1200);
+  }, []);
+
+  // Auto-grow textarea up to 128px
+  const resizeTextarea = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(128, Math.max(36, el.scrollHeight))}px`;
+  }, []);
+
+  useEffect(() => {
+    resizeTextarea();
+  }, [text, resizeTextarea]);
+
+  const handleKeyTap = useCallback(
+    async (keyName: string, displayLabel: string) => {
+      if (viewMode === 'tui') {
+        const seq = KEY_TO_ANSI[keyName] ?? keyName;
+        onSendRawInput(seq);
+        flashFeedback(displayLabel);
+        return;
+      }
+      if (!pane) return;
+      try {
+        await onSendKeys([keyName]);
+        flashFeedback(displayLabel);
+      } catch {
+        // Error surfaced by parent/socket
+      }
+    },
+    [viewMode, pane, onSendKeys, onSendRawInput, flashFeedback]
+  );
+
+  const uploadFiles = useCallback(async (files: File[]) => {
+    const imageFiles = files.filter(
+      (f) => f.type.startsWith('image/') || /\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(f.name)
+    );
+    if (imageFiles.length === 0) return;
+
+    setUploadError(null);
+    setUploadingCount((c) => c + imageFiles.length);
+
+    for (const file of imageFiles) {
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const name = getUploadFileName(file);
+        const uploaded = await api.uploadImage(name, dataUrl);
+        setAttachments((prev) => [
+          ...prev,
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: uploaded.name || name,
+            path: uploaded.path,
+            url: uploaded.url,
+            previewUrl: dataUrl,
+            size: uploaded.size,
+          },
+        ]);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to upload image';
+        setUploadError(message);
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  }, []);
+
+  const handleFileChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = e.target.files ? Array.from(e.target.files) : [];
+      e.target.value = '';
+      if (files.length > 0) {
+        void uploadFiles(files);
+      }
+    },
+    [uploadFiles]
+  );
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        void uploadFiles(imageFiles);
+      }
+    },
+    [uploadFiles]
+  );
+
+  const removeAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleSubmit = useCallback(async () => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || !pane || sending || isUploading) return;
+
+    let finalPrompt = trimmed;
+    if (attachments.length > 0) {
+      if (trimmed) {
+        const refs = attachments.map((a) => `Attached image: ${a.path}`).join('\n');
+        finalPrompt = `${trimmed}\n\n${refs}`;
+      } else if (attachments.length === 1) {
+        finalPrompt = `Please inspect this image: ${attachments[0].path}`;
+      } else {
+        const refs = attachments.map((a) => a.path).join('\n');
+        finalPrompt = `Please inspect these images:\n${refs}`;
+      }
+    }
+
+    setSending(true);
+    try {
+      await onSendPrompt(finalPrompt);
+      setText('');
+      setAttachments([]);
+      setUploadError(null);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = '36px';
+      }
+      flashFeedback('Sent');
+    } finally {
+      setSending(false);
+    }
+  }, [text, attachments, pane, sending, isUploading, onSendPrompt, flashFeedback]);
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key === 'Enter') {
+        const isMetaEnter = e.metaKey || e.ctrlKey;
+        const isCoarsePointer =
+          typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+
+        if (isMetaEnter || (!isCoarsePointer && !e.shiftKey)) {
+          e.preventDefault();
+          void handleSubmit();
+        }
+      }
+    },
+    [handleSubmit]
+  );
+
+  const canSend = Boolean(pane && (text.trim() || attachments.length > 0) && !sending && !isUploading);
+
+  return (
+    <div className="shrink-0 border-t border-white/[0.07] bg-[#09090b]/95 px-3 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] backdrop-blur-xl">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+        {/* Auto-appearing Approval / Blocked Bar */}
+        {showApprovalBar && (
+          <div className="flex flex-col gap-1.5 rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-2.5 py-2">
+            {isBlocked && (
+              <div className="flex items-center justify-between px-0.5 text-[11.5px] font-medium text-amber-300">
+                <span className="flex items-center gap-1.5">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                  Waiting for your confirmation
+                </span>
+                {sentFeedback && (
+                  <span className="inline-flex items-center gap-1 text-emerald-300">
+                    <Check className="h-3 w-3" />
+                    {sentFeedback}
+                  </span>
+                )}
+              </div>
+            )}
+            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+              {APPROVAL_KEYS.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => void handleKeyTap(item.key, item.label)}
+                  className={`flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-all active:scale-95 ${
+                    item.primary
+                      ? 'bg-emerald-500 text-zinc-950 shadow-sm shadow-emerald-500/25 hover:bg-emerald-400'
+                      : item.danger
+                        ? 'border border-rose-500/30 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                        : 'border border-white/12 bg-[#16161b] text-zinc-100 hover:border-white/25 hover:bg-[#1e1e25]'
+                  }`}
+                >
+                  {item.primary && <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />}
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Horizontally Scrollable Quick Keys Bar */}
+        {showQuickKeys && (
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
+            {QUICK_KEYS.filter((item) => viewMode === 'tui' || !item.tuiOnly).map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => void handleKeyTap(item.key, item.label)}
+                className="flex h-9 min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-white/[0.09] bg-[#141418] px-2.5 font-mono text-xs font-medium whitespace-nowrap text-zinc-200 transition-all hover:border-white/20 hover:bg-[#1c1c22] active:scale-95"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Native Single-Row Prompt Composer (Chat & Term modes) */}
+        {viewMode !== 'tui' ? (
+          <div className="flex flex-col gap-1.5">
+            {uploadError && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
+                <span className="truncate">{uploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadError(null)}
+                  aria-label="Dismiss upload error"
+                  className="shrink-0 rounded-md p-0.5 text-rose-300 hover:bg-rose-500/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {(attachments.length > 0 || isUploading) && (
+              <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-0.5 py-0.5">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="inline-flex max-w-[220px] shrink-0 items-center gap-2 rounded-xl border border-white/12 bg-[#141418] py-1 pr-1.5 pl-1.5 shadow-sm"
+                  >
+                    <img
+                      src={att.previewUrl}
+                      alt={att.name}
+                      className="h-8 w-8 shrink-0 rounded-lg border border-white/10 bg-black object-cover"
+                    />
+                    <span className="truncate font-mono text-[11px] font-medium text-zinc-200">
+                      {att.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(att.id)}
+                      aria-label={`Remove ${att.name}`}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {isUploading && (
+                  <div className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] font-medium text-emerald-300">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Uploading…</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Clean Single-Row Pill Dock */}
+            <div className="relative flex min-w-0 items-end gap-1 rounded-[26px] border border-white/[0.11] bg-[#141419] py-1.5 pr-1.5 pl-1.5 shadow-sm transition-colors focus-within:border-white/25">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                onChange={handleFileChange}
+                className="hidden"
+              />
+
+              {/* + Photo Attach inside pill */}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={!pane || isUploading}
+                aria-label="Attach photo or screenshot"
+                title="Attach photo or screenshot"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/[0.05] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white active:scale-95 disabled:opacity-40"
+              >
+                {isUploading ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                ) : (
+                  <Plus className="h-4.5 w-4.5" />
+                )}
+              </button>
+
+              {/* Auto-grow input (16px on mobile so iOS Safari NEVER auto-zooms) */}
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                placeholder={
+                  attachments.length > 0
+                    ? 'Add a message…'
+                    : pane
+                      ? 'Message…'
+                      : 'Select a session…'
+                }
+                disabled={!pane}
+                className="max-h-[128px] min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-snug text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 sm:text-[14px]"
+              />
+
+              {sentFeedback && !isBlocked && (
+                <span className="pointer-events-none mb-2 shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  {sentFeedback}
+                </span>
+              )}
+
+              {/* Compact slide-out drawers triggers */}
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setManualActionsOpen((v) => !v)}
+                  aria-label="Quick approvals"
+                  title="Quick approvals"
+                  className={`flex h-9 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                    showApprovalBar
+                      ? 'bg-amber-500/15 text-amber-300'
+                      : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
+                  }`}
+                >
+                  <Zap className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickKeys((v) => !v)}
+                  aria-label="Toggle terminal keys"
+                  title="Terminal keys"
+                  className={`flex h-9 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                    showQuickKeys
+                      ? 'bg-emerald-500/15 text-emerald-300'
+                      : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
+                  }`}
+                >
+                  <Keyboard className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSubmit()}
+                  disabled={!canSend}
+                  aria-label="Send message"
+                  className="ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-all hover:bg-white active:scale-90 disabled:bg-zinc-800 disabled:text-zinc-600"
+                >
+                  <ArrowUp className="h-4.5 w-4.5 stroke-[2.5]" />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const cmd = tuiCommand;
+              onSendRawInput(`${cmd}\r`);
+              setTuiCommand('');
+              flashFeedback(cmd.trim() ? 'Sent' : 'Enter');
+            }}
+            className="flex min-w-0 items-center gap-1.5 rounded-[26px] border border-white/[0.11] bg-[#141419] py-1.5 pr-1.5 pl-3 shadow-sm transition-colors focus-within:border-white/25"
+          >
+            <input
+              type="text"
+              value={tuiCommand}
+              onChange={(e) => setTuiCommand(e.target.value)}
+              placeholder="Run command in terminal…"
+              autoCapitalize="none"
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck={false}
+              className="min-h-[36px] min-w-0 flex-1 bg-transparent font-mono text-[16px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none sm:text-[13.5px]"
+            />
+            {sentFeedback && (
+              <span className="pointer-events-none shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                {sentFeedback}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowQuickKeys((v) => !v)}
+              aria-label="Toggle terminal keys"
+              title="Terminal keys"
+              className={`flex h-9 w-8 shrink-0 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                showQuickKeys
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
+              }`}
+            >
+              <Keyboard className="h-4 w-4" />
+            </button>
+            <button
+              type="submit"
+              aria-label="Send command"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-all hover:bg-white active:scale-90"
+            >
+              <ArrowUp className="h-4.5 w-4.5 stroke-[2.5]" />
+            </button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
