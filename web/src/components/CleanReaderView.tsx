@@ -672,7 +672,7 @@ export function CleanReaderView({
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#09090b]">
       {/* Slim floating images chip (only shown when images exist) */}
       {detectedImages.length > 0 && (
-        <div className="pointer-events-none absolute top-[calc(env(safe-area-inset-top,0px)+3.35rem)] right-3 z-20 flex justify-end sm:top-[3.6rem]">
+        <div className="pointer-events-none absolute top-[calc(var(--safe-top-effective,0px)+3.35rem)] right-3 z-20 flex justify-end sm:top-[3.6rem]">
           <button
             type="button"
             onClick={() => onOpenImage(detectedImages[detectedImages.length - 1])}
@@ -693,7 +693,7 @@ export function CleanReaderView({
         className="flex-1 overflow-y-auto overflow-x-hidden"
       >
         {hasChat && chat ? (
-          <div className="mx-auto max-w-3xl space-y-5 px-4 pt-[calc(env(safe-area-inset-top,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16">
+          <div className="mx-auto max-w-3xl space-y-5 px-4 pt-[calc(var(--safe-top-effective,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16">
             {chat.messages.map((msg) => {
               const attachedImages = messageImageMap.get(msg.id);
               const tsMs = parseTimestampMs(msg.timestamp);
@@ -854,7 +854,7 @@ export function CleanReaderView({
         ) : (
           /* Clean Mobile Transcript Fallback (Shell / Copilot / Fresh Pane) */
           <div
-            className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 pt-[calc(env(safe-area-inset-top,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16"
+            className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 pt-[calc(var(--safe-top-effective,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16"
             style={{ fontSize: `${Math.max(13, Math.min(18, fontSize + 1))}px` }}
           >
             {blocks.map((block, idx) => {

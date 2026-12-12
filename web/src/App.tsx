@@ -970,7 +970,7 @@ export function App() {
           <div
             className={`z-20 shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-3.5 py-1.5 text-xs text-rose-200 ${
               viewMode === 'clean' && activePane
-                ? 'mt-[calc(env(safe-area-inset-top,0px)+2.75rem)] sm:mt-12'
+                ? 'mt-[calc(var(--safe-top-effective,0px)+2.75rem)] sm:mt-12'
                 : ''
             }`}
           >
@@ -1048,7 +1048,7 @@ export function App() {
             <div
               className={`pointer-events-none absolute right-0 left-0 z-30 flex justify-center px-4 ${
                 viewMode === 'clean' && activePane
-                  ? 'top-[calc(env(safe-area-inset-top,0px)+3.5rem)] sm:top-15'
+                  ? 'top-[calc(var(--safe-top-effective,0px)+3.5rem)] sm:top-15'
                   : 'top-3'
               }`}
             >
