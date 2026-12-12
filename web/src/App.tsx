@@ -727,11 +727,17 @@ export function App() {
       <main
         className={`${
           mobileScreen === 'session' ? 'flex' : 'hidden md:flex'
-        } min-w-0 flex-1 flex-col overflow-hidden bg-[#09090b]`}
+        } relative min-w-0 flex-1 flex-col overflow-hidden bg-[#09090b]`}
       >
-        {/* Compact h-14 Session Header */}
-        <header className="pt-safe relative z-30 shrink-0 border-b border-white/[0.07] bg-[#09090b]/95 px-2 backdrop-blur-md sm:px-3.5">
-          <div className="flex h-14 items-center justify-between gap-2">
+        {/* Compact 44px Native iOS Frosted Header (overlays Chat so prose scrolls seamlessly beneath status bar) */}
+        <header
+          className={`ios-glass-header pt-safe z-30 border-b border-white/[0.06] px-2 sm:px-3.5 ${
+            viewMode === 'clean' && activePane
+              ? 'absolute inset-x-0 top-0'
+              : 'relative shrink-0'
+          }`}
+        >
+          <div className="flex h-11 items-center justify-between gap-2 sm:h-12">
             {/* Left: Back (mobile) / Sidebar toggle (desktop) + Truncated Title, Status Dot & Folder Subtitle */}
             <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
               <button
@@ -961,7 +967,13 @@ export function App() {
 
         {/* Subtle error banner if backend reports an error */}
         {lastError && (
-          <div className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-3.5 py-1.5 text-xs text-rose-200">
+          <div
+            className={`z-20 shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-3.5 py-1.5 text-xs text-rose-200 ${
+              viewMode === 'clean' && activePane
+                ? 'mt-[calc(env(safe-area-inset-top,0px)+2.75rem)] sm:mt-12'
+                : ''
+            }`}
+          >
             {lastError}
           </div>
         )}
@@ -1033,7 +1045,13 @@ export function App() {
 
           {/* Subtle floating toast */}
           {toast && (
-            <div className="pointer-events-none absolute top-3 right-0 left-0 z-30 flex justify-center px-4">
+            <div
+              className={`pointer-events-none absolute right-0 left-0 z-30 flex justify-center px-4 ${
+                viewMode === 'clean' && activePane
+                  ? 'top-[calc(env(safe-area-inset-top,0px)+3.5rem)] sm:top-15'
+                  : 'top-3'
+              }`}
+            >
               <div className="surface-glass rounded-full border border-white/15 px-3.5 py-1.5 text-xs font-medium text-zinc-100 shadow-lg">
                 {toast}
               </div>

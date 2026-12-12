@@ -10,8 +10,15 @@ export function useVisualViewport() {
     if (!vv) return;
 
     const update = () => {
-      const height = Math.round(vv.height);
-      document.documentElement.style.setProperty('--app-height', `${height}px`);
+      const keyboardDelta = window.innerHeight - vv.height;
+      // Only lock to pixel visualViewport height when the software keyboard is open;
+      // otherwise let 100dvh fill the full edge-to-edge screen (including iOS safe areas).
+      if (keyboardDelta >= 100) {
+        const height = Math.round(vv.height);
+        document.documentElement.style.setProperty('--app-height', `${height}px`);
+      } else {
+        document.documentElement.style.setProperty('--app-height', '100dvh');
+      }
       if (vv.offsetTop > 0) {
         window.scrollTo(0, 0);
       }

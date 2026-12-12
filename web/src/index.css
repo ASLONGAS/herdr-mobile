@@ -75,6 +75,13 @@
   -webkit-backdrop-filter: blur(18px);
 }
 
+/* Native iOS-style translucent frosted navigation bar that blends into status bar */
+.ios-glass-header {
+  background-color: rgba(9, 9, 11, 0.72);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
 /* Subtle dark scrollbars */
 * {
   scrollbar-width: thin;
