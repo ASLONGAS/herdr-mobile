@@ -1,4 +1,4 @@
-# herdr-web
+# herdr-mobile
 
 Mobile-first PWA & web terminal for **[Herdr](https://herdr.dev/)** — brings a **Claude Mobile / Codex Mobile** experience to your local coding agents from iPhone, iPad, or any browser over a persistent Microsoft DevTunnel.
 
@@ -39,8 +39,8 @@ Scan the printed QR code on your iPhone → Safari Share → **Add to Home Scree
 ### From Source (Development)
 
 ```bash
-git clone https://github.com/ASLONGAS/herdr-web.git
-cd herdr-web
+git clone https://github.com/ASLONGAS/herdr-mobile.git
+cd herdr-mobile
 npm install
 npm run build
 npm run start:tunnel
