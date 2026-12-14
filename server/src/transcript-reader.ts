@@ -552,6 +552,18 @@ function computeLastPreview(messages: ChatMessage[]): string {
   return '';
 }
 
+function resolveLastMessageTimestamp(messages: ChatMessage[], fallbackMs: number): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const raw = messages[i].timestamp;
+    if (!raw) continue;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed);
+    }
+  }
+  return fallbackMs;
+}
+
 export function parseClaudeJsonlContent(
   rawContent: string,
   sessionId: string,
@@ -718,6 +730,7 @@ export function parseClaudeJsonlContent(
   );
   const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
   const lastPreview = computeLastPreview(capped);
+  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
 
   return {
     transcript: {
@@ -725,7 +738,7 @@ export function parseClaudeJsonlContent(
       sessionId,
       messages: capped,
       lastPreview,
-      updatedAt,
+      updatedAt: lastActivityAt,
     },
     continuedInSessionId,
   };
@@ -953,13 +966,14 @@ function parseCodexJsonlContent(
   );
   const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
   const lastPreview = computeLastPreview(capped);
+  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
 
   return {
     source: 'codex',
     sessionId,
     messages: capped,
     lastPreview,
-    updatedAt,
+    updatedAt: lastActivityAt,
   };
 }
 
@@ -1176,13 +1190,14 @@ export function parseCopilotEventsJsonl(
   );
   const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
   const lastPreview = computeLastPreview(capped);
+  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
 
   return {
     source: 'copilot',
     sessionId,
     messages: capped,
     lastPreview,
-    updatedAt,
+    updatedAt: lastActivityAt,
   };
 }
 

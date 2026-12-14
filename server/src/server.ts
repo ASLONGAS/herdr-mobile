@@ -1022,7 +1022,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       if (hash !== state.lastHash) {
         changed = true;
-        if (state.revision > 0) {
+        // Only treat raw terminal diff as activity for panes without a structured chat
+        // transcript (e.g. plain Shell); agent panes get exact message timestamps from chat.updatedAt.
+        if (state.revision > 0 && (!chat || chat.messages.length === 0)) {
           touchPaneActivity(state.machineId, state.paneId, now);
         }
         const inlineImages = extractInlineTerminalImages(ansi);

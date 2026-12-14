@@ -1097,7 +1097,7 @@ export function SessionList({
                 className={`ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-all active:scale-95 ${
                   groupByWorkspace
                     ? 'border-violet-400/35 bg-violet-500/15 text-violet-200'
-                    : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                    : 'border-emerald-400/30 bg-emerald-500/12 text-emerald-200 hover:border-emerald-400/45'
                 }`}
               >
                 {groupByWorkspace ? (

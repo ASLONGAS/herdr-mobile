@@ -57,7 +57,7 @@ const VIEW_MODES: { id: ViewMode; label: string }[] = [
   { id: 'tui', label: 'TUI' },
 ];
 
-const RECENT_PANES_STORAGE_KEY = 'herdr_recent_panes';
+const RECENT_PANES_STORAGE_KEY = 'herdr_recent_activity_v2';
 const MAX_RECENT_PANES = 200;
 
 function loadLocalPaneActivity(): Record<string, number> {
@@ -542,7 +542,6 @@ export function App() {
       }
 
       if (targetPane) {
-        recordPaneInteraction(targetMachine || activeMachineId, targetPane);
         pendingPaneRef.current = { paneId: targetPane, expiresAt: Date.now() + 15000 };
         setSelectedPaneId(targetPane);
         setMobileScreen('session');
@@ -556,7 +555,7 @@ export function App() {
         setMobileScreen('list');
       }
     },
-    [activeMachineId, selectMachine, refreshSnapshot, recordPaneInteraction]
+    [activeMachineId, selectMachine, refreshSnapshot]
   );
 
   const navigateToPaneRef = useRef(navigateToPane);
@@ -716,15 +715,11 @@ export function App() {
     [activeMachineId, selectMachine]
   );
 
-  const handleSelectPane = useCallback(
-    (paneId: string) => {
-      recordPaneInteraction(activeMachineIdRef.current, paneId);
-      setSelectedPaneId(paneId);
-      setMobileScreen('session');
-      setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
-    },
-    [recordPaneInteraction]
-  );
+  const handleSelectPane = useCallback((paneId: string) => {
+    setSelectedPaneId(paneId);
+    setMobileScreen('session');
+    setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
+  }, []);
 
   const handleOpenRawTui = useCallback(() => {
     setViewMode('tui');
