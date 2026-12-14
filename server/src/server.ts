@@ -237,7 +237,7 @@ const PREVIEW_CHROME_RE =
   /^(?:[▸►>]+\s*)?(?:bypass permissions|accept edits|plan mode|shift\+tab to cycle|\[OMC#|ctx:\[|branch:|esc to interrupt|[❯›>]\s*$|\|\s*$)/i;
 
 const PREVIEW_BANNER_NOISE_RE =
-  /update available!|see full release notes|openai codex \(v|\bcopilot v|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|^\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S/i;
+  /update available|update successful|new version will be used|see full release notes|openai codex \(v|\bcopilot v|\bgemini cli\s+v?\d|\bauthenticated with\b|attempting to automatically update|installed with npm|type your message|workspace\s*\(\/directory\)|\bno sandbox\b|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/help for more information|create gemini\.md|ask coding questions|be specific for the best results|\b\d+\s+skills?\b|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S|^(?:\([^)]+\)\s*)?ps\s+[^>]*>\s*(?:&\s+\S|(?:claude|codex|copilot|gemini|opencode|cursor|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi|kilo|hermes|qodercli|letta)\b)|^windows powershell\b|^powershell\s+7\b|^loading personal and system profiles\b/i;
 
 function extractPreviewLine(text: string): string {
   const cleaned = stripAnsi(text).replace(/\r/g, '');
@@ -254,7 +254,7 @@ function extractPreviewLine(text: string): string {
     if (PREVIEW_DIVIDER_RE.test(line)) {
       continue;
     }
-    // Skip Claude/Codex/Copilot/OMC footer chrome and CLI startup banner noise
+    // Skip Claude/Codex/Copilot/Gemini/OMC footer chrome and CLI startup banner noise
     if (PREVIEW_CHROME_RE.test(line) || PREVIEW_BANNER_NOISE_RE.test(line)) {
       continue;
     }
@@ -277,7 +277,19 @@ function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
   )
     .trim()
     .toLowerCase();
-  return agentName.includes('codex') || agentName.includes('copilot');
+  if (
+    agentName.includes('codex') ||
+    agentName.includes('copilot') ||
+    agentName.includes('gemini')
+  ) {
+    return true;
+  }
+  const title = (
+    (typeof pane.terminal_title_stripped === 'string' && pane.terminal_title_stripped) ||
+    (typeof pane.terminal_title === 'string' && pane.terminal_title) ||
+    ''
+  ).trim();
+  return /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i.test(title);
 }
 
 function isAgentPromptFallbackError(err: unknown): boolean {

@@ -89,7 +89,7 @@ export function SessionActionSheet({
   if (!open || !pane) return null;
 
   const display = getPaneDisplayInfo(pane, tab);
-  const agent = getAgentMeta(pane);
+  const agent = getAgentMeta(pane, tab);
   const folder = basenamePath(pane.cwd);
   const subtitleParts = [workspaceLabel, folder].filter(Boolean);
   const isBusy = busyAction !== null;

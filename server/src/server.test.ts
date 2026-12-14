@@ -18,8 +18,10 @@ import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
   hasTranscriptAdapterFor,
+  isFreshGeminiScreen,
   listTranscriptAdapterIds,
   parseClaudeJsonlContent,
+  parseGeminiSessionJson,
   readClaudeTranscript,
   readCodexTranscript,
   readPaneTranscript,
@@ -3202,7 +3204,7 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
       assert.equal(byId.get('claude')?.hasTranscriptAdapter, true);
       assert.equal(byId.get('codex')?.hasTranscriptAdapter, true);
       assert.equal(byId.get('copilot')?.hasTranscriptAdapter, true);
-      assert.equal(byId.get('gemini')?.hasTranscriptAdapter, false);
+      assert.equal(byId.get('gemini')?.hasTranscriptAdapter, true);
       assert.equal(byId.get('nova-coder')?.hasTranscriptAdapter, false);
 
       assert.equal(byId.get('claude')?.runningCount, 2);
@@ -3347,5 +3349,135 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
       agent: 'nova-coder',
     });
     assert.equal(afterUnregister, null);
+  });
+
+  it('parses Gemini CLI session JSON and reads via built-in gemini TranscriptAdapter with fresh-screen guard', async () => {
+    clearTranscriptCaches();
+    assert.equal(hasTranscriptAdapterFor('gemini'), true);
+    assert.ok(listTranscriptAdapterIds().includes('gemini'));
+
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-gemini-test-'));
+    try {
+      const geminiDir = path.join(tmpRoot, '.gemini');
+      const repoCwd = path.join(tmpRoot, 'repos', 'demo');
+      const chatsDir = path.join(geminiDir, 'tmp', 'demo-slug', 'chats');
+      await fs.promises.mkdir(chatsDir, { recursive: true });
+      await fs.promises.mkdir(repoCwd, { recursive: true });
+
+      await fs.promises.writeFile(
+        path.join(geminiDir, 'projects.json'),
+        JSON.stringify({ projects: { [repoCwd]: 'demo-slug' } }),
+        'utf8',
+      );
+
+      const sessionJson = JSON.stringify({
+        sessionId: 'gem-sess-1',
+        lastUpdated: '2026-12-14T10:00:05Z',
+        messages: [
+          {
+            id: 'gu-1',
+            timestamp: '2026-12-14T10:00:00Z',
+            type: 'user',
+            content: [{ text: 'Explain the server layout' }],
+          },
+          {
+            id: 'ga-1',
+            timestamp: '2026-12-14T10:00:04Z',
+            type: 'gemini',
+            model: 'gemini-3.1-pro-preview',
+            thoughts: [
+              { subject: 'Inspect files', description: 'Check server entry points first.' },
+            ],
+            toolCalls: [
+              {
+                id: 'gtc-1',
+                name: 'read_file',
+                args: { path: 'src/server.ts' },
+                result: [{ functionResponse: { response: { output: 'export function createAppServer()' } } }],
+                status: 'success',
+              },
+            ],
+            content: 'The server lives in **src/server.ts**.',
+          },
+        ],
+      });
+
+      const directParsed = parseGeminiSessionJson(sessionJson, 'fallback-id', 1700000000000);
+      assert.ok(directParsed);
+      assert.equal(directParsed.source, 'gemini');
+      assert.equal(directParsed.sessionId, 'gem-sess-1');
+      assert.equal(directParsed.messages.length, 2);
+      assert.equal(directParsed.messages[0].role, 'user');
+      assert.equal(directParsed.messages[0].text, 'Explain the server layout');
+      assert.equal(directParsed.messages[1].role, 'assistant');
+      assert.equal(directParsed.messages[1].model, 'gemini-3.1-pro-preview');
+      assert.equal(
+        directParsed.messages[1].thinking,
+        'Inspect files: Check server entry points first.',
+      );
+      assert.equal(directParsed.messages[1].tools?.length, 1);
+      assert.equal(directParsed.messages[1].tools?.[0].name, 'read_file');
+      assert.equal(directParsed.messages[1].tools?.[0].status, 'done');
+      assert.match(directParsed.messages[1].tools?.[0].output ?? '', /createAppServer/);
+      assert.equal(directParsed.lastPreview, 'The server lives in src/server.ts.');
+      assert.equal(directParsed.updatedAt, Date.parse('2026-12-14T10:00:04Z'));
+
+      await fs.promises.writeFile(
+        path.join(chatsDir, 'session-2026-12-14-gem-sess-1.json'),
+        sessionJson,
+        'utf8',
+      );
+
+      const freshGeminiScreen = [
+        `(base) PS ${repoCwd}> & gemini`,
+        '▝▜▄ Gemini CLI v0.35.2',
+        'Authenticated with Google',
+        'Tips for getting started:',
+        '1. Ask coding questions, edit code, or run commands.',
+        '2. Be specific for the best results.',
+        '3. Create GEMINI.md files to customize your interactions with Gemini.',
+        '4. /help for more information.',
+        'Gemini CLI update available!',
+        '> Type your message or @path/to/file',
+        'workspace (/directory)   no sandbox   gemini-3.1-pro-preview',
+      ].join('\n');
+
+      assert.equal(isFreshGeminiScreen(freshGeminiScreen), true);
+
+      // Recognize Gemini pane via terminal_title_stripped even when pane.agent is missing
+      const geminiPaneWithoutAgent = {
+        pane_id: 'w7:p9',
+        cwd: repoCwd,
+        terminal_title_stripped: '◇  Ready (demo)',
+      };
+
+      // Fresh startup screen MUST skip stale previous chat!
+      const freshResult = await readPaneTranscript(geminiPaneWithoutAgent, {
+        geminiDir,
+        visibleText: freshGeminiScreen,
+      });
+      assert.equal(freshResult, null);
+
+      // Active conversation screen loads structured Gemini transcript!
+      const activeGeminiScreen = [
+        '> Explain the server layout',
+        '✦ The server lives in src/server.ts.',
+        '> Type your message or @path/to/file',
+      ].join('\n');
+      assert.equal(isFreshGeminiScreen(activeGeminiScreen), false);
+
+      const activeResult = await readPaneTranscript(geminiPaneWithoutAgent, {
+        geminiDir,
+        visibleText: activeGeminiScreen,
+      });
+      assert.ok(activeResult);
+      assert.equal(activeResult.source, 'gemini');
+      assert.equal(activeResult.sessionId, 'gem-sess-1');
+      assert.equal(activeResult.messages.length, 2);
+      assert.equal(activeResult.lastPreview, 'The server lives in src/server.ts.');
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -315,7 +315,7 @@ export function SessionList({
       const ws = workspacesById.get(pane.workspace_id);
       const title = getPaneTitle(pane, tab).toLowerCase();
       const folder = basenamePath(pane.cwd).toLowerCase();
-      const agent = (pane.display_agent || pane.agent || '').toLowerCase();
+      const agent = (pane.display_agent || pane.agent || getAgentMeta(pane, tab).label).toLowerCase();
       const preview = (previews[pane.pane_id] || '').toLowerCase();
       const wsLabel = (ws?.label || '').toLowerCase();
       return (
@@ -519,7 +519,7 @@ export function SessionList({
     const tab = tabsById.get(pane.tab_id);
     const ws = workspacesById.get(pane.workspace_id);
     const wsLabel = ws ? ws.label || `Workspace ${ws.number}` : '';
-    const agent = getAgentMeta(pane);
+    const agent = getAgentMeta(pane, tab);
     const status = getStatusMeta(pane.agent_status);
     const display = getPaneDisplayInfo(pane, tab);
     const folder = basenamePath(pane.cwd);

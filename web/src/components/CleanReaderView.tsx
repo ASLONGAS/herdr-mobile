@@ -57,6 +57,15 @@ const COPILOT_TAB_BAR_RE =
   /^Current\s{2,}Sessions(?:\s{2,}Issues|\s{2,}Pull requests|\s{2,}Gists|\b)/i;
 const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
+const TUI_PLACEHOLDER_PROMPT_RE =
+  /^[❯›>$]\s*(?:Type your message|Ask anything|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
+const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
+const TIPS_HEADER_RE = /^Tips for getting started:?$/i;
+const AI_TUI_CHROME_RE =
+  /\bGemini CLI\s+v?\d|OpenAI Codex\s*\(v|\bCopilot\s+v\d|\bClaude Code\s+v\d|\bAuthenticated with\s+|\bupdate available\b|\bupdate successful\b|new version will be used|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions,\s*edit code,?\s*or run commands|Be specific for the best results|\bWelcome back\b|^Getting started\b|\?\s+for shortcuts\b|\bShift\+Tab\b|\bCtrl\+[A-Za-z0-9]|\bworkspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bbypass permissions\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$/i;
+const WIDE_STATUS_FOOTER_RE =
+  /\bno sandbox\b|\bworkspace\s*\(\/directory\)|\bbranch\b.*\bsandbox\b|\bsandbox\b.*\bbranch\b/i;
+const GEMINI_READY_TITLE_RE = /^[◇✦]\s*Ready\b/i;
 const DIFF_HEADER_RE = /^(?:diff --git |@@\s+[-+0-9,\s]+\s+@@|\+\+\+\s|---\s)/;
 const TOOL_LINE_RE = /^([●⏺✓✔✗✘▪▸▹◆◇•*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])\s+(.+)$/;
 const JSONL_ADAPTER_BRANDS = new Set(['claude', 'codex', 'copilot']);
@@ -82,12 +91,12 @@ const STARTER_PROMPTS = [
 
 function buildAgentLaunchPattern(brand: string): string {
   const escaped = brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return `(?:claude|codex|copilot|gemini|opencode|cursor|cursor-agent|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi${
+  return `(?:claude|codex|copilot|gemini|opencode|cursor|cursor-agent|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi|kilo|hermes|qodercli|letta${
     escaped ? `|${escaped}` : ''
   })`;
 }
 
-function isShellBootstrapLine(line: string, brand: string): boolean {
+function isShellBootstrapLine(line: string, brand = ''): boolean {
   if (
     /^Windows PowerShell\b/i.test(line) ||
     /^PowerShell\s+7\b/i.test(line) ||
@@ -100,23 +109,32 @@ function isShellBootstrapLine(line: string, brand: string): boolean {
   }
   const agentPat = buildAgentLaunchPattern(brand);
   if (
-    new RegExp(`^(?:\\([^)]+\\)\\s*)?PS\\s+[^>]+>\\s*(?:${agentPat}(?:\\s+.*)?)?$`, 'i').test(line)
+    new RegExp(
+      `^(?:\\([^)]+\\)\\s*)?PS\\s+[^>]*>\\s*(?:(?:&\\s*)?(?:['"]?[^'"]*[/\\\\])?${agentPat}['"]?(?:\\s+.*)?)?$`,
+      'i'
+    ).test(line)
   ) {
     return true;
   }
   if (
-    new RegExp(`^\\(base\\)\\s+PS(?:\\s+[^>]*>)?\\s*(?:${agentPat}(?:\\s+.*)?)?$`, 'i').test(line)
+    new RegExp(
+      `^\\(base\\)\\s+PS(?:\\s+[^>]*>)?\\s*(?:(?:&\\s*)?(?:['"]?[^'"]*[/\\\\])?${agentPat}['"]?(?:\\s+.*)?)?$`,
+      'i'
+    ).test(line)
   ) {
     return true;
   }
   return new RegExp(
-    `^[❯›>$]\\s*${agentPat}(?:\\s+(?:--?\\S+|resume|continue))*\\s*$`,
+    `^[❯›>$]\\s*(?:&\\s*)?${agentPat}(?:\\s+(?:--?\\S+|resume|continue))*\\s*$`,
     'i'
   ).test(line);
 }
 
-function isStartingUp(raw: string, brand: string): boolean {
+function isStartingUp(raw: string, brand: string, terminalTitle?: string): boolean {
   if (!brand || brand === 'shell') return false;
+  if (terminalTitle && GEMINI_READY_TITLE_RE.test(terminalTitle.trim())) {
+    return false;
+  }
   if (!raw.trim()) return true;
 
   const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
@@ -159,7 +177,7 @@ function isDiffLine(line: string, inDiff: boolean): boolean {
   return false;
 }
 
-function parseCleanTranscript(raw: string): Block[] {
+function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block[] {
   const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
   const rawLines = sanitized.split('\n');
 
@@ -173,6 +191,7 @@ function parseCleanTranscript(raw: string): Block[] {
 
   let i = 0;
   let blankStreak = 0;
+  let inTipsBlock = false;
 
   while (i < lines.length) {
     const rawLine = lines[i];
@@ -180,6 +199,9 @@ function parseCleanTranscript(raw: string): Block[] {
 
     if (!trimmed) {
       blankStreak++;
+      if (blankStreak > 1) {
+        inTipsBlock = false;
+      }
       if (blankStreak <= 1) {
         const last = blocks[blocks.length - 1];
         if (last && last.type === 'text') {
@@ -198,6 +220,7 @@ function parseCleanTranscript(raw: string): Block[] {
 
     const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([^\s`~]*)/);
     if (fenceMatch && !(fenceMatch[1][0] === '`' && trimmed.slice(fenceMatch[1].length).includes('`'))) {
+      inTipsBlock = false;
       const fenceChar = fenceMatch[1][0];
       const fenceLen = fenceMatch[1].length;
       const lang = fenceMatch[2] || undefined;
@@ -227,6 +250,7 @@ function parseCleanTranscript(raw: string): Block[] {
           lines[i + 1].startsWith('-') ||
           DIFF_HEADER_RE.test(lines[i + 1])))
     ) {
+      inTipsBlock = false;
       const diffLines: string[] = [rawLine];
       i++;
       while (i < lines.length && lines[i].trim() && isDiffLine(lines[i], true)) {
@@ -243,6 +267,36 @@ function parseCleanTranscript(raw: string): Block[] {
     if (!cleanTrimmed || PURE_BORDER_RE.test(cleanTrimmed) || COPILOT_TAB_BAR_RE.test(cleanTrimmed)) {
       i++;
       continue;
+    }
+
+    if (BARE_PROMPT_RE.test(cleanTrimmed) || TUI_PLACEHOLDER_PROMPT_RE.test(cleanTrimmed)) {
+      inTipsBlock = false;
+      i++;
+      continue;
+    }
+
+    if (isAiAgent) {
+      if (isShellBootstrapLine(cleanTrimmed, brand)) {
+        inTipsBlock = false;
+        i++;
+        continue;
+      }
+      if (TIPS_HEADER_RE.test(cleanTrimmed)) {
+        inTipsBlock = true;
+        i++;
+        continue;
+      }
+      if (inTipsBlock) {
+        if (/^[1-5]\.\s+/.test(cleanTrimmed)) {
+          i++;
+          continue;
+        }
+        inTipsBlock = false;
+      }
+      if (AI_TUI_CHROME_RE.test(cleanTrimmed) || WIDE_STATUS_FOOTER_RE.test(cleanTrimmed)) {
+        i++;
+        continue;
+      }
     }
 
     const promptMatch = cleanTrimmed.match(PROMPT_RE);
@@ -595,8 +649,28 @@ export function CleanReaderView({
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [copiedBlockIndex, setCopiedBlockIndex] = useState<number | null>(null);
 
+  const agentMeta = getAgentMeta(pane, tabLabel ? { label: tabLabel } : undefined);
+  const inferredTabBrand: AgentBrand | null = useMemo(
+    () => inferAgentBrandFromText(tabLabel),
+    [tabLabel]
+  );
+
+  const effectiveBrand: AgentBrand =
+    chat?.source && chat.source !== 'shell'
+      ? getAgentTheme(chat.source).brand
+      : agentMeta.isAiAgent
+        ? agentMeta.brand
+        : expectedBrand && expectedBrand !== 'shell'
+          ? getAgentTheme(expectedBrand).brand
+          : inferredTabBrand ?? 'shell';
+
+  const activeTheme = getAgentTheme(effectiveBrand);
+  const isAiAgent = activeTheme.isAiAgent;
   const hasChat = Boolean(chat && chat.messages.length > 0);
-  const blocks = useMemo(() => (hasChat ? [] : parseCleanTranscript(clean)), [hasChat, clean]);
+  const blocks = useMemo(
+    () => (hasChat ? [] : parseCleanTranscript(clean, isAiAgent, effectiveBrand)),
+    [hasChat, clean, isAiAgent, effectiveBrand]
+  );
 
   // Map images to chat messages when in chat mode
   const { messageImageMap, chatTrailingImages } = useMemo(() => {
@@ -757,43 +831,22 @@ export function CleanReaderView({
     }
   }, []);
 
-  const agentMeta = getAgentMeta(pane);
-  const inferredTabBrand: AgentBrand | null = useMemo(
-    () => inferAgentBrandFromText(tabLabel),
-    [tabLabel]
-  );
-
-  const effectiveBrand: AgentBrand =
-    chat?.source && chat.source !== 'shell'
-      ? getAgentTheme(chat.source).brand
-      : agentMeta.isAiAgent
-        ? agentMeta.brand
-        : expectedBrand && expectedBrand !== 'shell'
-          ? getAgentTheme(expectedBrand).brand
-          : inferredTabBrand ?? 'shell';
-
-  const activeTheme = getAgentTheme(effectiveBrand);
-  const isAiAgent = activeTheme.isAiAgent;
-  const hasJsonlAdapter = JSONL_ADAPTER_BRANDS.has(effectiveBrand);
+  const hasDedicatedAdapter = JSONL_ADAPTER_BRANDS.has(effectiveBrand);
+  const hasConversationBlocks = blocks.length > 0;
   const assistantLabel = activeTheme.label;
   const isWorking = pane.agent_status === 'working';
   const isBlocked = pane.agent_status === 'blocked';
   const cleanIsBooting = useMemo(
-    () => isStartingUp(clean, effectiveBrand),
-    [clean, effectiveBrand]
+    () => isStartingUp(clean, effectiveBrand, pane.terminal_title_stripped),
+    [clean, effectiveBrand, pane.terminal_title_stripped]
   );
   const showWelcomeCanvas =
     !hasChat &&
     isAiAgent &&
     !isBlocked &&
     detectedImages.length === 0 &&
-    (hasJsonlAdapter || blocks.length === 0 || cleanIsBooting);
-  const startingUp = useMemo(() => {
-    if (!showWelcomeCanvas || isWorking) return false;
-    // Still booting if Herdr hasn't detected the agent yet OR terminal only shows shell bootstrap
-    if (!agentMeta.isAiAgent) return true;
-    return cleanIsBooting;
-  }, [showWelcomeCanvas, isWorking, agentMeta.isAiAgent, cleanIsBooting]);
+    (hasDedicatedAdapter || !hasConversationBlocks);
+  const startingUp = showWelcomeCanvas && !isWorking && cleanIsBooting;
   const welcomeTitle = activeTheme.displayName;
   const folderName = basenamePath(pane.cwd);
   const workingDotClass = activeTheme.dotClass;

@@ -1119,6 +1119,8 @@ async function runSuite4(browser) {
   try {
     const cwdDemo = ensureDir(path.join(tmpDir, 'repos', 'demo-app'));
     const cwdGemini = ensureDir(path.join(tmpDir, 'repos', 'gemini-lab'));
+    const cwdGeminiFresh = ensureDir(path.join(tmpDir, 'repos', 'demo'));
+    const isolatedGeminiDir = ensureDir(path.join(tmpDir, 'gemini-home'));
 
     const snapshot = {
       version: '0.9.1',
@@ -1127,10 +1129,11 @@ async function runSuite4(browser) {
       focused_tab_id: 't-gemini',
       focused_pane_id: 'p-gemini',
       workspaces: [
-        { workspace_id: 'ws-1', number: 1, label: 'Lab', focused: true, pane_count: 1, tab_count: 1 },
+        { workspace_id: 'ws-1', number: 1, label: 'Lab', focused: true, pane_count: 2, tab_count: 2 },
       ],
       tabs: [
         { tab_id: 't-gemini', workspace_id: 'ws-1', number: 1, label: 'gemini-lab', focused: true, pane_count: 1 },
+        { tab_id: 't-gemini-fresh', workspace_id: 'ws-1', number: 2, label: 'gemini', focused: false, pane_count: 1 },
       ],
       panes: [
         {
@@ -1142,11 +1145,37 @@ async function runSuite4(browser) {
           agent: 'gemini',
           agent_status: 'idle',
         },
+        {
+          pane_id: 'p-gemini-fresh',
+          workspace_id: 'ws-1',
+          tab_id: 't-gemini-fresh',
+          focused: false,
+          cwd: cwdGeminiFresh,
+          agent: undefined,
+          terminal_title_stripped: '◇  Ready (demo)',
+          agent_status: 'unknown',
+        },
       ],
       agents: [{ pane_id: 'p-gemini', kind: 'gemini', status: 'idle' }],
     };
 
     const geminiMd = '**Hello** from Gemini!\n\n```python\nprint(1)\n```';
+    const geminiFreshTui = [
+      `(base) PS ${cwdGeminiFresh}> & gemini`,
+      '▝▜▄ Gemini CLI v0.35.2',
+      'Authenticated with Google',
+      'Tips for getting started:',
+      '1. Ask coding questions, edit code, or run commands.',
+      '2. Be specific for the best results.',
+      '3. Create GEMINI.md files to customize your interactions with Gemini.',
+      '4. /help for more information.',
+      'Gemini CLI update available! 0.35.2 -> 0.36.0',
+      'Attempting to automatically update... Installed with npm',
+      '╭──────────────────────────────────────────────────────╮',
+      '│ > Type your message or @path/to/file                 │',
+      '╰──────────────────────────────────────────────────────╯',
+      'workspace (/directory)       no sandbox       gemini-3.1-pro-preview',
+    ].join('\n');
     const pwshBoot = [
       'PowerShell 7.5.0',
       'Loading personal and system profiles took 389ms.',
@@ -1157,6 +1186,7 @@ async function runSuite4(browser) {
       snapshot,
       {
         'p-gemini': { ansi: geminiMd, clean: geminiMd },
+        'p-gemini-fresh': { ansi: geminiFreshTui, clean: geminiFreshTui },
       },
       {
         onCreateTab: (opts, self) => {
@@ -1165,7 +1195,7 @@ async function runSuite4(browser) {
           self.snapshot.tabs.push({
             tab_id: tabId,
             workspace_id: opts.workspace_id || 'ws-1',
-            number: 2,
+            number: 3,
             label: opts.label || 'claude',
             focused: true,
             pane_count: 1,
@@ -1186,12 +1216,65 @@ async function runSuite4(browser) {
       },
     );
 
-    const srv = await startIsolatedServer(tmpDir, { herdrClient: client, agentStartDelayMs: 5 });
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: client,
+      agentStartDelayMs: 5,
+      transcriptReaderOptions: { geminiDir: isolatedGeminiDir },
+    });
     app = srv.app;
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
     await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Verify Gemini CLI v0.35.2 startup pane Home card: blue Gemini badge (NOT Shell) & clean "Ready for input" preview (NOT "no sandbox")
+    const geminiFreshCard = page.locator('aside [role="button"]', {
+      has: page.locator('h3', { hasText: /^gemini$/ }),
+    });
+    await geminiFreshCard.waitFor({ state: 'visible' });
+    await geminiFreshCard.locator('span', { hasText: /^Gemini$/ }).waitFor({ state: 'visible' });
+    assert.equal(
+      await geminiFreshCard.locator('span', { hasText: /^Shell$/ }).count(),
+      0,
+      'Gemini startup pane must NOT show a Shell badge',
+    );
+    const geminiFreshCardText = await geminiFreshCard.textContent();
+    assert.ok(
+      geminiFreshCardText?.includes('Ready for input'),
+      `Expected clean "Ready for input" preview on Gemini Home card, got: ${geminiFreshCardText}`,
+    );
+    for (const forbidden of ['no sandbox', 'Type your message', '& gemini', 'Tips for getting started']) {
+      assert.ok(
+        !geminiFreshCardText?.includes(forbidden),
+        `Gemini startup chrome "${forbidden}" leaked into Home card preview: ${geminiFreshCardText}`,
+      );
+    }
+
+    // Open Gemini CLI v0.35.2 startup pane -> Gemini CLI Welcome Canvas with Ready badge (NOT Starting…), enabled starters, ZERO chrome leak
+    const main = page.locator('main');
+    await geminiFreshCard.click();
+    await main.locator('h3', { hasText: 'Gemini CLI' }).waitFor({ state: 'visible' });
+    await main.getByText('Ready', { exact: true }).waitFor({ state: 'visible' });
+    const geminiStarterBtn = main.getByRole('button', { name: /Explain this codebase/ });
+    await waitFor(async () => !(await geminiStarterBtn.isDisabled()), {
+      label: 'Gemini Welcome Canvas starter prompts enabled immediately when Ready',
+    });
+    const geminiCanvasText = await main.textContent();
+    for (const forbidden of [
+      'Starting Gemini',
+      'Tips for getting started',
+      'Type your message',
+      '& gemini',
+      'no sandbox',
+    ]) {
+      assert.ok(
+        !geminiCanvasText?.includes(forbidden),
+        `Forbidden Gemini startup text "${forbidden}" leaked into Welcome Canvas: ${geminiCanvasText}`,
+      );
+    }
+
+    // Return to Home list before launching Claude Code
+    await page.locator('button[aria-label="Back to sessions"]').click();
 
     // Launch Claude Code from New Session modal
     await page.locator('aside header button[aria-label="New Session"]').click();
@@ -1200,7 +1283,6 @@ async function runSuite4(browser) {
     await modal.locator('button[type="submit"]').click();
 
     // Verify 0ms Branded Welcome Canvas: Claude Code + Starting Claude…, ZERO PowerShell leak, disabled starters
-    const main = page.locator('main');
     await main.locator('h3', { hasText: 'Claude Code' }).waitFor({ state: 'visible' });
     await main.getByText('Starting Claude…').waitFor({ state: 'visible' });
 

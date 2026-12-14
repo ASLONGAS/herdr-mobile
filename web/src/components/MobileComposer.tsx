@@ -10,7 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import type { PaneInfo, ViewMode } from '../types';
+import type { PaneInfo, TabInfo, ViewMode } from '../types';
 import { getAgentMeta, KEY_TO_ANSI } from '../utils/format';
 
 export interface MobileComposerHandle {
@@ -51,6 +51,7 @@ function getUploadFileName(file: File): string {
 
 interface MobileComposerProps {
   pane: PaneInfo | null;
+  tab?: TabInfo | null;
   viewMode: ViewMode;
   onSendPrompt: (text: string) => Promise<void>;
   onSendKeys: (keys: string[]) => Promise<void>;
@@ -94,7 +95,7 @@ const LIVE_KEY_TO_ANSI: Record<'Backspace' | 'Enter' | 'Tab' | 'Escape', string>
 
 export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerProps>(
   function MobileComposer(
-    { pane, viewMode, onSendPrompt, onSendKeys, onSendText, onSendRawInput },
+    { pane, tab, viewMode, onSendPrompt, onSendKeys, onSendText, onSendRawInput },
     ref
   ) {
     const [text, setText] = useState('');
@@ -120,7 +121,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
 
     const isUploading = uploadingCount > 0;
     const isBlocked = pane?.agent_status === 'blocked';
-    const isShellPane = Boolean(pane && getAgentMeta(pane).brand === 'shell');
+    const isShellPane = Boolean(pane && getAgentMeta(pane, tab).brand === 'shell');
     const isTerminalContext = isShellPane || viewMode === 'terminal';
     const canUseLiveMode = viewMode === 'tui' || Boolean(pane && isTerminalContext && onSendText);
     const isLiveActive = canUseLiveMode && liveMode;

@@ -484,8 +484,9 @@ export function App() {
           (nextStatus === 'done' && push.prefs.notifyDone);
 
         if (prevStatus !== undefined && prevStatus !== nextStatus && wantsStatus && document.hidden) {
-          const title = getPaneTitle(pane, tabsById.get(pane.tab_id));
-          const agent = getAgentMeta(pane).label;
+          const paneTab = tabsById.get(pane.tab_id);
+          const title = getPaneTitle(pane, paneTab);
+          const agent = getAgentMeta(pane, paneTab).label;
           const body =
             nextStatus === 'blocked'
               ? `${agent} needs your input in ${title}`
@@ -1336,6 +1337,7 @@ export function App() {
           <MobileComposer
             ref={composerRef}
             pane={activePane}
+            tab={activeTab}
             viewMode={viewMode}
             onSendPrompt={handleSendPrompt}
             onSendKeys={handleSendKeys}

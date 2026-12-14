@@ -331,7 +331,16 @@ const FALLBACK_AGENT_PALETTES: readonly AgentPalette[] = [
   },
 ];
 
-const KNOWN_AGENT_KEYS = Object.keys(AGENT_THEMES).filter((k) => k !== 'shell');
+const EXTRA_KNOWN_AGENT_IDS = ['kilo', 'hermes', 'qodercli', 'letta'] as const;
+
+const KNOWN_AGENT_KEYS = [
+  ...Object.keys(AGENT_THEMES).filter((k) => k !== 'shell'),
+  ...EXTRA_KNOWN_AGENT_IDS,
+];
+
+const KNOWN_AI_AGENT_IDS = new Set<string>(KNOWN_AGENT_KEYS);
+
+const GEMINI_TITLE_RE = /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i;
 
 const KNOWN_AGENT_MATCHERS: readonly { brand: string; re: RegExp }[] = [
   ...Object.entries(AGENT_ALIASES).map(([alias, brand]) => ({
@@ -377,9 +386,16 @@ function formatAgentName(id: string): string {
     .join(' ');
 }
 
+export function isKnownAiAgentId(id?: string | null): boolean {
+  if (!id) return false;
+  const normalized = normalizeAgentId(id);
+  return Boolean(normalized && KNOWN_AI_AGENT_IDS.has(normalized));
+}
+
 export function inferAgentBrandFromText(text?: string | null): AgentBrand | null {
   const trimmed = (text || '').trim();
   if (!trimmed) return null;
+  if (GEMINI_TITLE_RE.test(trimmed)) return 'gemini';
   for (const matcher of KNOWN_AGENT_MATCHERS) {
     if (matcher.re.test(trimmed)) return matcher.brand;
   }
@@ -408,7 +424,8 @@ export function getAgentTheme(agentId: string): AgentMeta {
 }
 
 export function getAgentMeta(
-  pane: Pick<PaneInfo, 'agent' | 'display_agent' | 'terminal_title_stripped' | 'agent_session'>
+  pane: Pick<PaneInfo, 'agent' | 'display_agent' | 'terminal_title_stripped' | 'agent_session'>,
+  tab?: Pick<TabInfo, 'label'> | null
 ): AgentMeta {
   const raw = (pane.display_agent || pane.agent || pane.agent_session?.agent || '').trim();
   if (raw) {
@@ -421,9 +438,14 @@ export function getAgentMeta(
     }
   }
 
-  const inferred = inferAgentBrandFromText(pane.terminal_title_stripped);
-  if (inferred) {
-    return getAgentTheme(inferred);
+  const inferredFromTitle = inferAgentBrandFromText(pane.terminal_title_stripped);
+  if (inferredFromTitle) {
+    return getAgentTheme(inferredFromTitle);
+  }
+
+  const inferredFromTab = inferAgentBrandFromText(tab?.label);
+  if (inferredFromTab) {
+    return getAgentTheme(inferredFromTab);
   }
 
   return AGENT_THEMES.shell;
