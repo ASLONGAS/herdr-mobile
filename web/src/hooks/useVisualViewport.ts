@@ -28,13 +28,16 @@ function measureEnvSafeAreaTop(): number {
 }
 
 /**
- * Syncs CSS `--app-height` with `window.visualViewport.height` when the mobile
- * software keyboard is open, and computes `--safe-top-effective` so iOS
- * standalone PWAs never get their header clipped under the status bar / Dynamic Island
- * even when WebKit reports `env(safe-area-inset-top) === 0px`.
+ * Syncs CSS `--app-height` and `--vv-top` with `window.visualViewport` when the
+ * mobile software keyboard is open (using rAF deduplication and never fighting
+ * iOS WebKit with `window.scrollTo(0, 0)` on IME keystrokes), and computes
+ * `--safe-top-effective` on mount / orientation changes so iOS standalone PWAs
+ * never get their header clipped under the status bar / Dynamic Island.
  */
 export function useVisualViewport() {
   useEffect(() => {
+    const rootStyle = document.documentElement.style;
+
     const updateSafeTop = () => {
       const isIos = detectIsIosDevice();
       const isStandalone = detectIsStandalonePwa();
@@ -43,7 +46,9 @@ export function useVisualViewport() {
       if (isIos && isStandalone) {
         const isPortrait = window.innerHeight >= window.innerWidth;
         const maxScreenDim = Math.max(window.screen?.width ?? 0, window.screen?.height ?? 0);
-        const isIpad = /iPad/.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        const isIpad =
+          /iPad/.test(navigator.userAgent || '') ||
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
         let effectiveTop = probedTop > 0 ? Math.round(probedTop) + 6 : 0;
         if (isPortrait) {
@@ -57,49 +62,88 @@ export function useVisualViewport() {
             effectiveTop = Math.max(effectiveTop, 26);
           }
         }
-        document.documentElement.style.setProperty('--safe-top-effective', `${effectiveTop}px`);
+        rootStyle.setProperty('--safe-top-effective', `${effectiveTop}px`);
       } else if (probedTop > 0) {
-        document.documentElement.style.setProperty(
-          '--safe-top-effective',
-          `${Math.round(probedTop)}px`
-        );
+        rootStyle.setProperty('--safe-top-effective', `${Math.round(probedTop)}px`);
       } else {
-        document.documentElement.style.setProperty(
-          '--safe-top-effective',
-          'env(safe-area-inset-top, 0px)'
-        );
+        rootStyle.setProperty('--safe-top-effective', 'env(safe-area-inset-top, 0px)');
       }
     };
 
     const vv = window.visualViewport;
-    const updateViewport = () => {
-      if (vv) {
-        const keyboardDelta = window.innerHeight - vv.height;
-        // Only lock to pixel visualViewport height when the software keyboard is open;
-        // otherwise let 100dvh fill the full edge-to-edge screen (including iOS safe areas).
-        if (keyboardDelta >= 100) {
-          const height = Math.round(vv.height);
-          document.documentElement.style.setProperty('--app-height', `${height}px`);
-        } else {
-          document.documentElement.style.setProperty('--app-height', '100dvh');
+    let rafId = 0;
+    let lastKeyboardOpen = false;
+    let lastAppliedHeight = -1;
+    let lastAppliedTop = -1;
+    let lastOrientationPortrait = window.innerHeight >= window.innerWidth;
+
+    const applyViewport = () => {
+      rafId = 0;
+      if (!vv) return;
+
+      const keyboardDelta = window.innerHeight - vv.height;
+      const isKeyboardOpen = keyboardDelta >= 100;
+
+      if (isKeyboardOpen) {
+        const nextHeight = Math.round(vv.height);
+        const nextTop = Math.max(0, Math.round(vv.offsetTop));
+
+        // Ignore 1px IME candidate-bar subpixel jitter so the composer stays rock-steady
+        if (!lastKeyboardOpen || Math.abs(nextHeight - lastAppliedHeight) >= 2) {
+          rootStyle.setProperty('--app-height', `${nextHeight}px`);
+          lastAppliedHeight = nextHeight;
         }
-        if (vv.offsetTop > 0) {
+        if (!lastKeyboardOpen || Math.abs(nextTop - lastAppliedTop) >= 2) {
+          rootStyle.setProperty('--vv-top', `${nextTop}px`);
+          lastAppliedTop = nextTop;
+        }
+      } else {
+        if (lastKeyboardOpen || lastAppliedHeight !== -1) {
+          rootStyle.setProperty('--app-height', '100dvh');
+          lastAppliedHeight = -1;
+        }
+        if (lastKeyboardOpen || lastAppliedTop !== 0) {
+          rootStyle.setProperty('--vv-top', '0px');
+          lastAppliedTop = 0;
+        }
+        // Only reset document scroll ONCE when the keyboard closes (never while typing)
+        if (lastKeyboardOpen && (vv.offsetTop > 0 || window.scrollY > 0)) {
           window.scrollTo(0, 0);
         }
       }
-      updateSafeTop();
+
+      lastKeyboardOpen = isKeyboardOpen;
     };
 
-    updateViewport();
-    vv?.addEventListener('resize', updateViewport);
-    vv?.addEventListener('scroll', updateViewport);
-    window.addEventListener('resize', updateSafeTop);
+    const scheduleViewportUpdate = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(applyViewport);
+    };
+
+    const handleOrientationOrWindowResize = () => {
+      const nextPortrait = window.innerHeight >= window.innerWidth;
+      if (nextPortrait !== lastOrientationPortrait) {
+        lastOrientationPortrait = nextPortrait;
+        updateSafeTop();
+      }
+      scheduleViewportUpdate();
+    };
+
+    updateSafeTop();
+    applyViewport();
+
+    vv?.addEventListener('resize', scheduleViewportUpdate);
+    vv?.addEventListener('scroll', scheduleViewportUpdate);
+    window.addEventListener('resize', handleOrientationOrWindowResize);
     window.addEventListener('orientationchange', updateSafeTop);
 
     return () => {
-      vv?.removeEventListener('resize', updateViewport);
-      vv?.removeEventListener('scroll', updateViewport);
-      window.removeEventListener('resize', updateSafeTop);
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
+      vv?.removeEventListener('resize', scheduleViewportUpdate);
+      vv?.removeEventListener('scroll', scheduleViewportUpdate);
+      window.removeEventListener('resize', handleOrientationOrWindowResize);
       window.removeEventListener('orientationchange', updateSafeTop);
     };
   }, []);

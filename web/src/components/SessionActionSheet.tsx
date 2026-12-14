@@ -175,13 +175,13 @@ export function SessionActionSheet({
       role="dialog"
       aria-modal="true"
       aria-label="Session actions"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
+      className="modal-viewport z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={() => {
         if (!isBusy) onClose();
       }}
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#111115] shadow-2xl sm:rounded-2xl"
+        className="flex max-h-[94%] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#111115] shadow-2xl sm:max-h-[88dvh] sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Mobile grab handle */}
@@ -276,6 +276,10 @@ export function SessionActionSheet({
                   value={draftLabel}
                   disabled={isBusy}
                   onChange={(e) => setDraftLabel(e.target.value)}
+                  onFocus={(e) => {
+                    const el = e.currentTarget;
+                    window.setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'center' }), 140);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
                       e.preventDefault();

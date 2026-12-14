@@ -210,13 +210,19 @@ export function NewSessionModal({
     }
   };
 
+  const scrollFieldIntoView = (el: HTMLElement) => {
+    window.setTimeout(() => {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 140);
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="modal-viewport z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#111115] shadow-2xl sm:rounded-2xl"
+        className="flex max-h-[94%] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#111115] shadow-2xl sm:max-h-[88dvh] sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Mobile grab handle */}
@@ -335,6 +341,10 @@ export function NewSessionModal({
               type="text"
               value={cwd}
               onChange={(e) => setCwd(e.target.value)}
+              onFocus={(e) => scrollFieldIntoView(e.currentTarget)}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               placeholder={
                 machineId !== 'local'
                   ? 'Custom folder path (e.g. /home/ubuntu/repo)'
@@ -428,6 +438,7 @@ export function NewSessionModal({
                 type="text"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
+                onFocus={(e) => scrollFieldIntoView(e.currentTarget)}
                 placeholder="Session name (optional)"
                 className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#0c0c10] px-3.5 text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none sm:h-10 sm:text-[13px]"
               />
@@ -451,6 +462,10 @@ export function NewSessionModal({
                       type="text"
                       value={agentArgs}
                       onChange={(e) => setAgentArgs(e.target.value)}
+                      onFocus={(e) => scrollFieldIntoView(e.currentTarget)}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       placeholder="e.g. --resume or --model sonnet"
                       className="mt-2 h-11 w-full rounded-xl border border-white/[0.08] bg-[#0c0c10] px-3.5 font-mono text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none sm:h-10 sm:text-[13px]"
                     />

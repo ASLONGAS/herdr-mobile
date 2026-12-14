@@ -221,12 +221,27 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       });
     }, [viewMode]);
 
-    // Auto-grow textarea up to 128px
+    // Auto-grow textarea up to 128px without redundant reflows while typing single-line text
+    const lastTextareaHeightRef = useRef<number>(36);
     const resizeTextarea = useCallback(() => {
       const el = textareaRef.current;
       if (!el) return;
-      el.style.height = 'auto';
-      el.style.height = `${Math.min(128, Math.max(36, el.scrollHeight))}px`;
+      if (!el.value) {
+        if (lastTextareaHeightRef.current !== 36) {
+          el.style.height = '36px';
+          lastTextareaHeightRef.current = 36;
+        }
+        return;
+      }
+      const prevHeight = el.style.height;
+      el.style.height = '36px';
+      const nextHeight = Math.min(128, Math.max(36, el.scrollHeight));
+      if (nextHeight !== lastTextareaHeightRef.current || prevHeight !== `${nextHeight}px`) {
+        el.style.height = `${nextHeight}px`;
+        lastTextareaHeightRef.current = nextHeight;
+      } else {
+        el.style.height = prevHeight;
+      }
     }, []);
 
     useEffect(() => {
