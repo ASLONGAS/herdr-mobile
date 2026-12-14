@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
@@ -18,7 +20,12 @@ import {
   readClaudeTranscript,
   readCodexTranscript,
 } from './transcript-reader.js';
-import { extractDevtunnelUrls } from './tunnel-manager.js';
+import {
+  TunnelManager,
+  extractDevtunnelUrls,
+  extractHostConnectionsFromJson,
+  type TunnelReconnectingEvent,
+} from './tunnel-manager.js';
 import type {
   AgentStartOptions,
   HerdrSnapshot,
@@ -634,6 +641,190 @@ describe('devtunnel URL extraction helper', () => {
     const { browserUrl, anyUrl } = extractDevtunnelUrls(sample);
     assert.equal(browserUrl, 'https://abc123-7681.euw.devtunnels.ms');
     assert.equal(anyUrl, 'https://abc123-7681.euw.devtunnels.ms');
+  });
+
+  it('extractHostConnectionsFromJson parses valid counts and returns null for missing/malformed data', () => {
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: 1 } }), 1);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: 0 } }), 0);
+    assert.equal(extractHostConnectionsFromJson({ hostConnections: 3 }), 3);
+
+    assert.equal(extractHostConnectionsFromJson(null), null);
+    assert.equal(extractHostConnectionsFromJson({}), null);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: {} }), null);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: -1 } }), null);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: 1.5 } }), null);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: '1' } }), null);
+    assert.equal(extractHostConnectionsFromJson({ tunnel: { hostConnections: Number.NaN } }), null);
+    assert.equal(
+      extractHostConnectionsFromJson({ tunnel: { hostConnections: Number.POSITIVE_INFINITY } }),
+      null,
+    );
+  });
+
+  function createFakeChildProcess(urlToEmit: string): ChildProcess & {
+    simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+    killCalls: Array<NodeJS.Signals | number | undefined>;
+  } {
+    const proc = new EventEmitter() as ChildProcess & {
+      simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+      killCalls: Array<NodeJS.Signals | number | undefined>;
+    };
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    Object.assign(proc, {
+      stdout,
+      stderr,
+      stdin: null,
+      pid: 99999,
+      exitCode: null,
+      killed: false,
+      killCalls: [] as Array<NodeJS.Signals | number | undefined>,
+      kill(signal?: NodeJS.Signals | number) {
+        proc.killCalls.push(signal);
+        if (proc.exitCode === null) {
+          (proc as { killed: boolean }).killed = true;
+          (proc as { exitCode: number | null }).exitCode = 0;
+          queueMicrotask(() => {
+            proc.emit('exit', 0, typeof signal === 'string' ? signal : 'SIGTERM');
+          });
+        }
+        return true;
+      },
+      simulateExit(code: number | null, signal: NodeJS.Signals | null = null) {
+        if (proc.exitCode === null) {
+          (proc as { exitCode: number | null }).exitCode = code;
+          proc.emit('exit', code, signal);
+        }
+      },
+    });
+
+    queueMicrotask(() => {
+      stdout.write(`Connect via browser: ${urlToEmit}\n`);
+    });
+
+    return proc;
+  }
+
+  async function waitUntil(fn: () => boolean, timeoutMs = 3000): Promise<void> {
+    const start = Date.now();
+    while (!fn()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Condition not met within ${timeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+
+  it('recovers zombie tunnel via watchdog when hostConnections is confirmed 0 and cleans up timers on stop()', async () => {
+    const spawned: Array<{
+      args: readonly string[];
+      proc: ReturnType<typeof createFakeChildProcess>;
+    }> = [];
+    const mockSpawn = ((_cmd: string, args: readonly string[] = []) => {
+      const proc = createFakeChildProcess('https://zombie123-7681.euw.devtunnels.ms');
+      spawned.push({ args, proc });
+      return proc;
+    }) as unknown as typeof spawn;
+
+    const probeResults: Array<number | null> = [1, 0, 0, 1];
+    let probeCalls = 0;
+    const reconnectingEvents: TunnelReconnectingEvent[] = [];
+
+    const manager = new TunnelManager({
+      port: 7681,
+      tunnelId: 'zombie123.euw',
+      persistent: true,
+      watchdogIntervalMs: 30,
+      zeroConfirmDelayMs: 25,
+      reconnectBaseDelayMs: 25,
+      spawnFn: mockSpawn,
+      checkHostConnections: async (tunnelId) => {
+        assert.equal(tunnelId, 'zombie123.euw');
+        const idx = probeCalls;
+        probeCalls += 1;
+        return idx < probeResults.length ? probeResults[idx] : 1;
+      },
+    });
+    manager.on('reconnecting', (ev: TunnelReconnectingEvent) => {
+      reconnectingEvents.push(ev);
+    });
+
+    try {
+      const initial = await manager.start(false, 2000);
+      assert.equal(initial.running, true);
+      assert.equal(initial.url, 'https://zombie123-7681.euw.devtunnels.ms');
+      assert.equal(spawned.length, 1);
+      assert.deepEqual(spawned[0].args, ['host', 'zombie123.euw']);
+
+      // Watchdog sees 1 -> healthy, then 0 -> waits zeroConfirmDelayMs -> 0 -> kills zombie and respawns
+      await waitUntil(() => spawned.length === 2 && manager.getStatus().url !== null);
+
+      assert.equal(spawned.length, 2);
+      assert.deepEqual(spawned[1].args, ['host', 'zombie123.euw']);
+      assert.ok(spawned[0].proc.killCalls.length >= 1, 'Expected zombie child process to be killed');
+      assert.equal(reconnectingEvents.length, 1);
+      assert.equal(reconnectingEvents[0].reason, 'host_connections_zero');
+      assert.equal(reconnectingEvents[0].tunnelId, 'zombie123.euw');
+      assert.equal(manager.getStatus().running, true);
+      assert.equal(manager.getStatus().url, 'https://zombie123-7681.euw.devtunnels.ms');
+
+      // stop() must terminate cleanly with zero dangling timers or respawn
+      await manager.stop();
+      assert.equal(manager.getStatus().running, false);
+      const probesAfterStop = probeCalls;
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(spawned.length, 2);
+      assert.equal(probeCalls, probesAfterStop);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  it('auto-reconnects on unexpected child exit when desiredRunning is true and does not reconnect after stop()', async () => {
+    const spawned: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const mockSpawn = (() => {
+      const proc = createFakeChildProcess('https://reconn-7681.euw.devtunnels.ms');
+      spawned.push(proc);
+      return proc;
+    }) as unknown as typeof spawn;
+
+    const reconnectingEvents: TunnelReconnectingEvent[] = [];
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: false,
+      watchdogIntervalMs: 0,
+      reconnectBaseDelayMs: 25,
+      spawnFn: mockSpawn,
+    });
+    manager.on('reconnecting', (ev: TunnelReconnectingEvent) => {
+      reconnectingEvents.push(ev);
+    });
+
+    try {
+      const initial = await manager.start(false, 2000);
+      assert.equal(initial.running, true);
+      assert.equal(spawned.length, 1);
+
+      // Unexpected crash triggers automatic reconnect
+      spawned[0].simulateExit(1);
+      assert.equal(reconnectingEvents.length, 1);
+      assert.equal(reconnectingEvents[0].reason, 'process_exit');
+      assert.equal(reconnectingEvents[0].code, 1);
+
+      await waitUntil(() => spawned.length === 2 && manager.getStatus().url !== null);
+      assert.equal(spawned.length, 2);
+      assert.equal(manager.getStatus().running, true);
+      assert.equal(manager.getStatus().url, 'https://reconn-7681.euw.devtunnels.ms');
+
+      // Unexpected exit followed immediately by stop() must NOT reconnect
+      spawned[1].simulateExit(1);
+      await manager.stop();
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(spawned.length, 2);
+      assert.equal(manager.getStatus().running, false);
+    } finally {
+      await manager.stop();
+    }
   });
 });
 

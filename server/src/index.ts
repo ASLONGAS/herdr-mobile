@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { createAppServer } from './server.js';
-import { renderTerminalQr } from './tunnel-manager.js';
+import { renderTerminalQr, type TunnelReconnectingEvent } from './tunnel-manager.js';
 
 interface CliArgs {
   port: number;
@@ -144,6 +144,16 @@ async function main(): Promise<void> {
     session: cli.session,
     token: cli.token,
     tunnelId: cli.tunnelId,
+  });
+
+  app.tunnelManager.on('reconnecting', (info: TunnelReconnectingEvent) => {
+    const ts = new Date().toISOString();
+    const idPart = info.tunnelId ? ` (${info.tunnelId})` : '';
+    const detailPart =
+      info.delayMs !== undefined
+        ? ` — attempt ${info.attempt ?? 1} in ${(info.delayMs / 1000).toFixed(1)}s`
+        : '';
+    console.warn(`[${ts}] [tunnel] Reconnecting${idPart}: ${info.reason}${detailPart}`);
   });
 
   const { host, port } = await app.start();

@@ -80,6 +80,20 @@ function hasPortInTunnelJson(obj: Record<string, unknown> | null, port: number):
   );
 }
 
+export function extractHostConnectionsFromJson(obj: Record<string, unknown> | null): number | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const tunnel =
+    obj.tunnel && typeof obj.tunnel === 'object'
+      ? (obj.tunnel as Record<string, unknown>)
+      : obj;
+  const raw =
+    tunnel.hostConnections !== undefined ? tunnel.hostConnections : obj.hostConnections;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
+    return null;
+  }
+  return raw;
+}
+
 // eslint-disable-next-line no-control-regex
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const DEVTUNNEL_URL_REGEX = /https:\/\/[a-zA-Z0-9._-]+\.devtunnels\.ms[^\s]*/g;
@@ -124,12 +138,27 @@ export async function renderTerminalQr(url: string): Promise<string> {
   return QRCode.toString(url, { type: 'terminal', small: true });
 }
 
+export interface TunnelReconnectingEvent {
+  reason: 'host_connections_zero' | 'process_exit' | 'process_error';
+  tunnelId: string | null;
+  attempt?: number;
+  delayMs?: number;
+  code?: number | null;
+  signal?: NodeJS.Signals | null;
+  error?: string;
+}
+
 export interface TunnelManagerOptions {
   port: number;
   localUrl?: string;
   tunnelId?: string;
   persistent?: boolean;
   configPath?: string;
+  watchdogIntervalMs?: number;
+  zeroConfirmDelayMs?: number;
+  reconnectBaseDelayMs?: number;
+  checkHostConnections?: (tunnelId: string) => Promise<number | null>;
+  spawnFn?: typeof spawn;
 }
 
 export class TunnelManager extends EventEmitter {
@@ -138,6 +167,11 @@ export class TunnelManager extends EventEmitter {
   private configuredTunnelId?: string;
   private persistent: boolean;
   private configPath: string;
+  private watchdogIntervalMs: number;
+  private zeroConfirmDelayMs: number;
+  private reconnectBaseDelayMs: number;
+  private checkHostConnectionsFn: (tunnelId: string) => Promise<number | null>;
+  private spawnFn: typeof spawn;
   private activeTunnelId: string | null = null;
   private child: ChildProcess | null = null;
   private running = false;
@@ -148,6 +182,16 @@ export class TunnelManager extends EventEmitter {
   private error: string | null = null;
   private recentOutput: string[] = [];
 
+  private desiredRunning = false;
+  private desiredAnonymous = false;
+  private restarting = false;
+  private probing = false;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private confirmTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private lastWatchdogTickAt = 0;
+  private reconnectAttempt = 0;
+
   constructor(options: TunnelManagerOptions) {
     super();
     this.port = options.port;
@@ -155,6 +199,14 @@ export class TunnelManager extends EventEmitter {
     this.configuredTunnelId = options.tunnelId?.trim() || process.env.HERDR_TUNNEL_ID?.trim() || undefined;
     this.persistent = options.persistent ?? true;
     this.configPath = options.configPath ?? getDefaultConfigPath();
+    this.watchdogIntervalMs = options.watchdogIntervalMs ?? 120_000;
+    this.zeroConfirmDelayMs = options.zeroConfirmDelayMs ?? 10_000;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 5_000;
+    this.checkHostConnectionsFn =
+      options.checkHostConnections ??
+      (async (tunnelId: string) =>
+        extractHostConnectionsFromJson(await runDevtunnelJson(['show', tunnelId, '--json'])));
+    this.spawnFn = options.spawnFn ?? spawn;
   }
 
   setPort(port: number, localUrl?: string): void {
@@ -179,8 +231,186 @@ export class TunnelManager extends EventEmitter {
     this.emit('status', this.getStatus());
   }
 
+  private clearWatchdogTimers(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.confirmTimer) {
+      clearTimeout(this.confirmTimer);
+      this.confirmTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearWatchdogTimers();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private startWatchdog(): void {
+    this.clearWatchdogTimers();
+    if (this.watchdogIntervalMs <= 0 || !this.desiredRunning || !this.activeTunnelId) {
+      return;
+    }
+    this.lastWatchdogTickAt = Date.now();
+    this.watchdogTimer = setInterval(() => {
+      const now = Date.now();
+      this.lastWatchdogTickAt = now;
+      if (!this.desiredRunning || this.restarting || !this.activeTunnelId) {
+        return;
+      }
+      if (this.probing || this.confirmTimer) {
+        return;
+      }
+      void this.probeAndRecover();
+    }, this.watchdogIntervalMs);
+    this.watchdogTimer.unref?.();
+  }
+
+  private async probeAndRecover(): Promise<void> {
+    const tunnelId = this.activeTunnelId;
+    if (!this.desiredRunning || this.restarting || !tunnelId || this.probing || this.confirmTimer) {
+      return;
+    }
+
+    this.probing = true;
+    let count: number | null = null;
+    try {
+      count = await this.checkHostConnectionsFn(tunnelId);
+    } catch {
+      count = null;
+    } finally {
+      this.probing = false;
+    }
+
+    if (!this.desiredRunning || this.restarting || this.activeTunnelId !== tunnelId) {
+      return;
+    }
+
+    if (count === null) {
+      // Network or CLI temporarily unavailable; keep potentially live tunnel and retry on next tick
+      return;
+    }
+
+    if (count >= 1) {
+      this.reconnectAttempt = 0;
+      return;
+    }
+
+    // count === 0: confirm after zeroConfirmDelayMs before killing/restarting
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = null;
+      void this.confirmZeroAndRestart(tunnelId);
+    }, this.zeroConfirmDelayMs);
+    this.confirmTimer.unref?.();
+  }
+
+  private async confirmZeroAndRestart(tunnelId: string): Promise<void> {
+    if (!this.desiredRunning || this.restarting || this.activeTunnelId !== tunnelId) {
+      return;
+    }
+
+    this.probing = true;
+    let confirmed: number | null = null;
+    try {
+      confirmed = await this.checkHostConnectionsFn(tunnelId);
+    } catch {
+      confirmed = null;
+    } finally {
+      this.probing = false;
+    }
+
+    if (!this.desiredRunning || this.restarting || this.activeTunnelId !== tunnelId) {
+      return;
+    }
+
+    if (confirmed === null) {
+      return;
+    }
+
+    if (confirmed >= 1) {
+      this.reconnectAttempt = 0;
+      return;
+    }
+
+    this.error = 'Dev tunnel lost host connection; reconnecting...';
+    const event: TunnelReconnectingEvent = {
+      reason: 'host_connections_zero',
+      tunnelId,
+    };
+    this.emit('reconnecting', event);
+    this.emitStatus();
+    await this.restartTunnel();
+  }
+
+  private scheduleReconnect(
+    reason: 'process_exit' | 'process_error',
+    details: { code?: number | null; signal?: NodeJS.Signals | null; error?: string } = {},
+  ): void {
+    if (!this.desiredRunning || this.restarting || this.reconnectTimer) {
+      return;
+    }
+    this.clearWatchdogTimers();
+    const attempt = this.reconnectAttempt;
+    const delayMs = Math.min(60_000, this.reconnectBaseDelayMs * 2 ** attempt);
+    this.reconnectAttempt += 1;
+
+    const event: TunnelReconnectingEvent = {
+      reason,
+      tunnelId: this.activeTunnelId,
+      attempt: attempt + 1,
+      delayMs,
+      ...details,
+    };
+    this.emit('reconnecting', event);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.desiredRunning || this.restarting) {
+        return;
+      }
+      void this.launchHostProcess(this.desiredAnonymous, 25_000, true);
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  private async restartTunnel(): Promise<void> {
+    if (this.restarting || !this.desiredRunning) {
+      return;
+    }
+    this.restarting = true;
+    this.clearTimers();
+
+    try {
+      const oldChild = this.child;
+      this.child = null;
+      this.running = false;
+      this.url = null;
+      this.hasBrowserUrl = false;
+      this.qrDataUrl = null;
+
+      await this.killChildProcess(oldChild);
+
+      if (!this.desiredRunning) {
+        return;
+      }
+
+      this.restarting = false;
+      await this.launchHostProcess(this.desiredAnonymous, 25_000, true);
+    } finally {
+      this.restarting = false;
+    }
+  }
+
   private async ensurePersistentTunnel(anonymous: boolean): Promise<string | null> {
     if (!this.persistent) return null;
+
+    if (this.spawnFn !== spawn && this.configuredTunnelId) {
+      return this.configuredTunnelId;
+    }
 
     const saved = loadPersistedConfig(this.configPath);
     const savedKey: keyof PersistedTunnelConfig = anonymous ? 'anonymousTunnelId' : 'privateTunnelId';
@@ -250,6 +480,20 @@ export class TunnelManager extends EventEmitter {
       await this.stop();
     }
 
+    this.clearTimers();
+    this.desiredRunning = true;
+    this.desiredAnonymous = anonymous;
+    this.reconnectAttempt = 0;
+
+    return this.launchHostProcess(anonymous, waitTimeoutMs, false);
+  }
+
+  private async launchHostProcess(
+    anonymous: boolean,
+    waitTimeoutMs: number,
+    reuseTunnelId: boolean,
+  ): Promise<TunnelStatus> {
+    const requestedMode: 'private' | 'anonymous' = anonymous ? 'anonymous' : 'private';
     this.authMode = requestedMode;
     this.running = true;
     this.url = null;
@@ -259,15 +503,17 @@ export class TunnelManager extends EventEmitter {
     this.recentOutput = [];
     this.emitStatus();
 
-    let persistentId: string | null = null;
-    try {
-      persistentId = await this.ensurePersistentTunnel(anonymous);
-    } catch {
-      persistentId = null;
+    let persistentId: string | null = reuseTunnelId ? this.activeTunnelId : null;
+    if (!persistentId) {
+      try {
+        persistentId = await this.ensurePersistentTunnel(anonymous);
+      } catch {
+        persistentId = null;
+      }
     }
 
     // Check if stop() was called while awaiting ensurePersistentTunnel
-    if (!this.running) {
+    if (!this.running || !this.desiredRunning) {
       return this.getStatus();
     }
 
@@ -278,18 +524,31 @@ export class TunnelManager extends EventEmitter {
 
     let child: ChildProcess;
     try {
-      child = spawn('devtunnel', args, {
+      child = this.spawnFn('devtunnel', args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
     } catch (err) {
+      const isEnoent = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
       this.running = false;
-      this.error = err instanceof Error ? err.message : String(err);
+      this.error = isEnoent
+        ? 'devtunnel CLI not found in PATH. Install Microsoft Dev Tunnels CLI.'
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      if (isEnoent) {
+        this.desiredRunning = false;
+        this.clearTimers();
+      }
       this.emitStatus();
+      if (!isEnoent && this.desiredRunning && !this.restarting) {
+        this.scheduleReconnect('process_error', { error: this.error });
+      }
       return this.getStatus();
     }
 
     this.child = child;
+    this.startWatchdog();
 
     return new Promise<TunnelStatus>((resolve) => {
       let settled = false;
@@ -309,10 +568,12 @@ export class TunnelManager extends EventEmitter {
         }
         settle();
       }, waitTimeoutMs);
+      timeout.unref?.();
 
       const handleUrlFound = async (nextUrl: string, isBrowser: boolean) => {
         if (this.child !== child) return;
         if (this.hasBrowserUrl && !isBrowser) return;
+        this.reconnectAttempt = 0;
         if (this.url === nextUrl && this.qrDataUrl) {
           if (isBrowser) this.hasBrowserUrl = true;
           settle();
@@ -366,16 +627,24 @@ export class TunnelManager extends EventEmitter {
       child.stderr?.on('data', onChunk);
 
       child.on('error', (err: Error) => {
+        const isEnoent = (err as NodeJS.ErrnoException).code === 'ENOENT';
         if (this.child === child) {
           this.child = null;
           this.running = false;
           this.url = null;
+          this.hasBrowserUrl = false;
           this.qrDataUrl = null;
-          this.error =
-            (err as NodeJS.ErrnoException).code === 'ENOENT'
-              ? 'devtunnel CLI not found in PATH. Install Microsoft Dev Tunnels CLI.'
-              : err.message;
+          this.error = isEnoent
+            ? 'devtunnel CLI not found in PATH. Install Microsoft Dev Tunnels CLI.'
+            : err.message;
+          if (isEnoent) {
+            this.desiredRunning = false;
+            this.clearTimers();
+          }
           this.emitStatus();
+          if (!isEnoent && this.desiredRunning && !this.restarting) {
+            this.scheduleReconnect('process_error', { error: err.message });
+          }
         }
         settle();
       });
@@ -393,15 +662,62 @@ export class TunnelManager extends EventEmitter {
             this.error = `devtunnel terminated by signal ${signal}`;
           }
           this.url = null;
+          this.hasBrowserUrl = false;
           this.qrDataUrl = null;
           this.emitStatus();
+          if (this.desiredRunning && !this.restarting) {
+            this.scheduleReconnect('process_exit', { code, signal });
+          }
         }
         settle();
       });
     });
   }
 
+  private async killChildProcess(child: ChildProcess | null): Promise<void> {
+    if (!child || child.exitCode !== null || child.killed) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let done = false;
+      let killTimer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (killTimer) clearTimeout(killTimer);
+        resolve();
+      };
+
+      child.once('exit', finish);
+      killTimer = setTimeout(() => {
+        try {
+          if (process.platform === 'win32' && child.pid) {
+            spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          } else {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // Ignore
+        }
+        finish();
+      }, 2500);
+      killTimer.unref?.();
+
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        finish();
+      }
+    });
+  }
+
   async stop(): Promise<TunnelStatus> {
+    this.desiredRunning = false;
+    this.clearTimers();
+
     const child = this.child;
     this.child = null;
     this.running = false;
@@ -409,42 +725,9 @@ export class TunnelManager extends EventEmitter {
     this.hasBrowserUrl = false;
     this.qrDataUrl = null;
     this.error = null;
+    this.reconnectAttempt = 0;
 
-    if (child && child.exitCode === null && !child.killed) {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(killTimer);
-          resolve();
-        };
-
-        child.once('exit', finish);
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          finish();
-          return;
-        }
-
-        const killTimer = setTimeout(() => {
-          try {
-            if (process.platform === 'win32' && child.pid) {
-              spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-                stdio: 'ignore',
-                windowsHide: true,
-              });
-            } else {
-              child.kill('SIGKILL');
-            }
-          } catch {
-            // Ignore
-          }
-          finish();
-        }, 2500);
-      });
-    }
+    await this.killChildProcess(child);
 
     this.emitStatus();
     return this.getStatus();
