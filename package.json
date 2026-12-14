@@ -1,15 +1,60 @@
 {
-  "name": "herdr-web",
+  "name": "herdr-mobile",
   "version": "0.1.0",
-  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "ASLONGAS",
   "description": "Modern mobile-first web terminal & PWA for Herdr with live agent controls, raw ttyd mode, and devtunnel remote access",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ASLONGAS/herdr-web.git"
+  },
+  "homepage": "https://github.com/ASLONGAS/herdr-web#readme",
+  "bugs": {
+    "url": "https://github.com/ASLONGAS/herdr-web/issues"
+  },
+  "keywords": [
+    "herdr",
+    "claude-code",
+    "codex",
+    "copilot",
+    "mobile",
+    "pwa",
+    "terminal",
+    "devtunnel",
+    "ttyd"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "herdr-mobile": "./bin/herdr-mobile.mjs",
+    "herdr-web": "./bin/herdr-mobile.mjs"
+  },
+  "files": [
+    "bin/",
+    "server/dist/",
+    "web/dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "workspaces": [
     "server",
     "web"
   ],
+  "dependencies": {
+    "@lydell/node-pty": "^1.2.0-beta.3",
+    "qrcode": "^1.5.4",
+    "web-push": "^4.0.0",
+    "ws": "^8.18.0"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "npm --workspace web run build && npm --workspace server run build",
+    "prepack": "npm run build",
     "start": "node server/dist/index.js",
     "start:tunnel": "node server/dist/index.js --tunnel",
     "tunnel": "node scripts/tunnel.mjs",

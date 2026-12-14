@@ -26,14 +26,25 @@ Mobile-first PWA & web terminal for **[Herdr](https://herdr.dev/)** — brings a
 **Prerequisites:** [Node.js 20+](https://nodejs.org/), [Herdr](https://herdr.dev/) running locally, and [Microsoft Dev Tunnels CLI](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started) (`devtunnel user login`).
 
 ```bash
+# Run instantly with npx
+npx herdr-mobile --tunnel
+
+# Or install globally
+npm install -g herdr-mobile
+herdr-mobile --tunnel
+```
+
+Scan the printed QR code on your iPhone → Safari Share → **Add to Home Screen**.
+
+### From Source (Development)
+
+```bash
 git clone https://github.com/ASLONGAS/herdr-web.git
 cd herdr-web
 npm install
 npm run build
 npm run start:tunnel
 ```
-
-Scan the printed QR code on your iPhone → Safari Share → **Add to Home Screen**.
 
 ## Commands
 
@@ -48,5 +59,5 @@ Scan the printed QR code on your iPhone → Safari Share → **Add to Home Scree
 ## CLI Options
 
 ```bash
-node server/dist/index.js --port 7681 --tunnel [--tunnel-id <id>] [--public] [--token <secret>] [--session <name>]
+herdr-mobile --port 7681 --tunnel [--tunnel-id <id>] [--public] [--token <secret>] [--session <name>]
 ```

@@ -1,4 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createAppServer } from './server.js';
 import { renderTerminalQr, type TunnelReconnectingEvent } from './tunnel-manager.js';
 
@@ -11,7 +14,22 @@ interface CliArgs {
   tunnel: boolean;
   tunnelId?: string;
   publicTunnel: boolean;
+  version: boolean;
   help: boolean;
+}
+
+function getPackageVersion(): string {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.resolve(dir, '../../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fallback to default version
+  }
+  return '0.1.0';
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -24,6 +42,7 @@ function parseArgs(argv: string[]): CliArgs {
     tunnel: false,
     tunnelId: process.env.HERDR_TUNNEL_ID,
     publicTunnel: false,
+    version: false,
     help: false,
   };
 
@@ -31,6 +50,10 @@ function parseArgs(argv: string[]): CliArgs {
     const raw = argv[i];
     if (raw === '--help' || raw === '-h') {
       args.help = true;
+      continue;
+    }
+    if (raw === '--version' || raw === '-v') {
+      args.version = true;
       continue;
     }
     if (raw === '--tunnel') {
@@ -112,10 +135,10 @@ function getLanUrls(port: number): string[] {
 }
 
 function printHelp(): void {
-  console.log(`herdr-web server
+  console.log(`herdr-mobile server
 
 Usage:
-  herdr-web [options]
+  herdr-mobile [options]
 
 Options:
   --port, -p <port>     HTTP/WS listen port (default: 7681, env: PORT)
@@ -126,6 +149,7 @@ Options:
   --tunnel              Start persistent Microsoft Dev Tunnel (same URL across restarts)
   --tunnel-id <id>      Reuse a specific Dev Tunnel ID (env: HERDR_TUNNEL_ID)
   --public              Pass --allow-anonymous to devtunnel (use with --tunnel)
+  --version, -v         Show version number
   --help, -h            Show this help message
 `);
 }
@@ -134,6 +158,10 @@ async function main(): Promise<void> {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
     printHelp();
+    return;
+  }
+  if (cli.version) {
+    console.log(`herdr-mobile ${getPackageVersion()}`);
     return;
   }
 
@@ -162,7 +190,7 @@ async function main(): Promise<void> {
   const lanUrls = getLanUrls(port);
 
   console.log('');
-  console.log('herdr-web server listening');
+  console.log('herdr-mobile server listening');
   console.log(`  Local:   ${localUrl}`);
   if (lanUrls.length > 0) {
     for (const lanUrl of lanUrls) {
@@ -204,7 +232,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`\nReceived ${signal}, shutting down herdr-web...`);
+    console.log(`\nReceived ${signal}, shutting down herdr-mobile...`);
     try {
       await app.close();
     } finally {
@@ -221,6 +249,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error('Failed to start herdr-web server:', err);
+  console.error('Failed to start herdr-mobile server:', err);
   process.exit(1);
 });
