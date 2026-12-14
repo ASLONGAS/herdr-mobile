@@ -14,11 +14,16 @@ interface PersistedArchiveConfig {
 export class ArchiveManager {
   private readonly configPath: string;
   private readonly archivedByMachine = new Map<string, string[]>();
+  private readonly lastStatusByPane = new Map<string, string>();
 
   constructor(options: ArchiveManagerOptions = {}) {
     this.configPath =
       options.configPath ?? path.join(os.homedir(), '.herdr-web', 'archived.json');
     this.loadFromDisk();
+  }
+
+  private paneKey(machineId: string, paneId: string): string {
+    return `${machineId}\0${paneId}`;
   }
 
   private loadFromDisk(): void {
@@ -82,11 +87,16 @@ export class ArchiveManager {
     machineId: string,
     paneId: string,
     archived: boolean,
+    currentStatus?: string,
   ): { changed: boolean; archivedPaneIds: string[] } {
     const mid = typeof machineId === 'string' ? machineId.trim() : '';
     const pid = typeof paneId === 'string' ? paneId.trim() : '';
     if (!mid || !pid) {
       return { changed: false, archivedPaneIds: this.getArchived(mid) };
+    }
+
+    if (typeof currentStatus === 'string') {
+      this.lastStatusByPane.set(this.paneKey(mid, pid), currentStatus.trim().toLowerCase());
     }
 
     const current = this.archivedByMachine.get(mid) ?? [];
@@ -120,20 +130,12 @@ export class ArchiveManager {
     snapshot: HerdrSnapshot | null,
   ): { changed: boolean; autoRestoredPaneIds: string[]; archivedPaneIds: string[] } {
     const mid = typeof machineId === 'string' ? machineId.trim() : '';
-    if (!snapshot || !mid) {
+    // Guard against transient empty snapshots (e.g. during Herdr reconnects) so we never wipe archives
+    if (!snapshot || !mid || !Array.isArray(snapshot.panes) || snapshot.panes.length === 0) {
       return {
         changed: false,
         autoRestoredPaneIds: [],
         archivedPaneIds: this.getArchived(mid),
-      };
-    }
-
-    const current = this.archivedByMachine.get(mid);
-    if (!current || current.length === 0) {
-      return {
-        changed: false,
-        autoRestoredPaneIds: [],
-        archivedPaneIds: [],
       };
     }
 
@@ -145,7 +147,8 @@ export class ArchiveManager {
     }
 
     const livePaneStatus = new Map<string, string>();
-    for (const pane of snapshot.panes ?? []) {
+    const prevPaneStatus = new Map<string, string | undefined>();
+    for (const pane of snapshot.panes) {
       const paneId = pane.pane_id ?? pane.id;
       if (!paneId) continue;
       const agent = agentByPaneId.get(paneId);
@@ -155,7 +158,27 @@ export class ArchiveManager {
         agent?.status ??
         ''
       ).toLowerCase();
+      const key = this.paneKey(mid, paneId);
+      prevPaneStatus.set(paneId, this.lastStatusByPane.get(key));
+      this.lastStatusByPane.set(key, status);
       livePaneStatus.set(paneId, status);
+    }
+
+    // Prune status cache entries for closed panes on this machine
+    const keyPrefix = `${mid}\0`;
+    for (const key of this.lastStatusByPane.keys()) {
+      if (key.startsWith(keyPrefix) && !livePaneStatus.has(key.slice(keyPrefix.length))) {
+        this.lastStatusByPane.delete(key);
+      }
+    }
+
+    const current = this.archivedByMachine.get(mid);
+    if (!current || current.length === 0) {
+      return {
+        changed: false,
+        autoRestoredPaneIds: [],
+        archivedPaneIds: [],
+      };
     }
 
     const nextArchived: string[] = [];
@@ -165,11 +188,17 @@ export class ArchiveManager {
     for (const paneId of current) {
       if (!livePaneStatus.has(paneId)) {
         changed = true;
-      } else if (livePaneStatus.get(paneId) === 'blocked') {
-        autoRestoredPaneIds.push(paneId);
-        changed = true;
       } else {
-        nextArchived.push(paneId);
+        const nextStatus = livePaneStatus.get(paneId) ?? '';
+        const prevStatus = prevPaneStatus.get(paneId);
+        // Auto-restore only when an archived pane genuinely transitions INTO 'blocked'
+        // (so deliberately archiving an already-blocked pane keeps it archived until a new block occurs).
+        if (nextStatus === 'blocked' && prevStatus !== 'blocked') {
+          autoRestoredPaneIds.push(paneId);
+          changed = true;
+        } else {
+          nextArchived.push(paneId);
+        }
       }
     }
 

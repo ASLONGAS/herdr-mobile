@@ -2772,14 +2772,34 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       assert.deepEqual(blockedSnapBody.autoRestoredPaneIds, ['pane-agent']);
       assert.deepEqual(blockedSnapBody.archivedPaneIds, []);
 
-      // Also verify auto-restore via broadcastSnapshot (WS snapshot payload includes autoRestoredPaneIds)
-      mock.snapshot.panes[0].agent_status = 'idle';
-      mock.snapshot.agents[0].status = 'idle';
+      // 2b. Archiving an ALREADY-blocked pane keeps it archived (no bounce-back until a new transition)
       await fetch(`${baseUrl}/api/panes/pane-agent/archive`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ archived: true }),
       });
+      const stillBlockedSnapBody = (await (await fetch(`${baseUrl}/api/snapshot`)).json()) as {
+        archivedPaneIds: string[];
+        autoRestoredPaneIds: string[];
+      };
+      assert.deepEqual(stillBlockedSnapBody.archivedPaneIds, ['pane-agent']);
+      assert.deepEqual(stillBlockedSnapBody.autoRestoredPaneIds, []);
+
+      // 2c. A transient empty snapshot (e.g. during daemon reconnect) must NOT wipe archived panes
+      const savedPanes = mock.snapshot.panes;
+      mock.snapshot.panes = [];
+      const emptySnapBody = (await (await fetch(`${baseUrl}/api/snapshot`)).json()) as {
+        archivedPaneIds: string[];
+        autoRestoredPaneIds: string[];
+      };
+      assert.deepEqual(emptySnapBody.archivedPaneIds, ['pane-agent']);
+      assert.deepEqual(emptySnapBody.autoRestoredPaneIds, []);
+      mock.snapshot.panes = savedPanes;
+
+      // Also verify auto-restore via broadcastSnapshot when pane leaves blocked (idle) and enters blocked again
+      mock.snapshot.panes[0].agent_status = 'idle';
+      mock.snapshot.agents[0].status = 'idle';
+      await fetch(`${baseUrl}/api/snapshot`);
       const wsAutoRestorePromise = waitForWsMessage(
         ws,
         (m) =>

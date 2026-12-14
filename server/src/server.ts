@@ -2202,7 +2202,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const archived = body.archived === undefined ? true : body.archived;
           const machine = await resolveMachineEntry(extractRequestedMachineId(url, body));
           const mid = machine.id;
-          const { archivedPaneIds } = archiveManager.setArchived(mid, paneId, archived);
+          const cachedSnap = getMachineState(mid).cachedSnapshot;
+          const cachedPane = cachedSnap?.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+          const cachedAgent = cachedSnap?.agents.find((a) => a.pane_id === paneId);
+          const currentStatus =
+            cachedPane?.agent_status ?? cachedAgent?.agent_status ?? cachedAgent?.status;
+          const { archivedPaneIds } = archiveManager.setArchived(
+            mid,
+            paneId,
+            archived,
+            currentStatus,
+          );
           broadcastToMachine(mid, {
             type: 'archived_changed',
             machineId: mid,
