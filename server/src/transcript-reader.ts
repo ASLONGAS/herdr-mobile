@@ -428,7 +428,9 @@ export function summarizeToolCall(name: string, rawInput: unknown): string {
               ? input.path
               : '';
       if (filePath.trim()) {
-        return collapseOneLine(path.basename(filePath.trim()));
+        const cleaned = filePath.trim().replace(/[\\/]+$/, '');
+        const base = cleaned.split(/[\\/]/).pop() || cleaned;
+        return collapseOneLine(base);
       }
     }
 
