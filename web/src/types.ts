@@ -45,6 +45,8 @@ export interface AgentInfo {
   kind?: string;
   name?: string;
   status?: AgentStatus;
+  state_change_seq?: number;
+  completion_seq?: number;
   [key: string]: unknown;
 }
 
@@ -87,6 +89,7 @@ export interface MachinesResponse {
 export interface SnapshotResponse {
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
+  paneActivity?: Record<string, number>;
   machineId?: string;
   archivedPaneIds?: string[];
   autoRestoredPaneIds?: string[];
@@ -240,6 +243,7 @@ export type HerdrServerMessage =
       machineId?: string;
       snapshot: HerdrSnapshot | null;
       previews: Record<string, string>;
+      paneActivity?: Record<string, number>;
       connected: boolean;
       archivedPaneIds?: string[];
       autoRestoredPaneIds?: string[];
@@ -279,6 +283,7 @@ export type HerdrClientMessage =
   | { type: 'select_machine'; machineId: string }
   | { type: 'subscribe_pane'; machineId?: string; paneId: string | null; lines?: number }
   | { type: 'refresh_snapshot'; machineId?: string }
+  | { type: 'client_presence'; visible: boolean; pushEndpoint?: string | null }
   | { type: 'pane_keys'; machineId?: string; paneId: string; keys: string[] }
   | { type: 'pane_text'; machineId?: string; paneId: string; text: string }
   | {

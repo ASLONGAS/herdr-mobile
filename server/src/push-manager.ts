@@ -371,12 +371,17 @@ export class PushManager {
     }
   }
 
-  async notifyAgentTransition(event: AgentTransitionEvent): Promise<number> {
+  async notifyAgentTransition(
+    event: AgentTransitionEvent,
+    options?: { skipEndpoints?: ReadonlySet<string> },
+  ): Promise<number> {
+    const skipEndpoints = options?.skipEndpoints;
     const targets: StoredPushSubscription[] = [];
     for (const sub of this.subscriptions.values()) {
       if (!sub.prefs.enabled) continue;
       if (event.status === 'blocked' && !sub.prefs.notifyBlocked) continue;
       if (event.status === 'done' && !sub.prefs.notifyDone) continue;
+      if (skipEndpoints?.has(sub.endpoint)) continue;
       targets.push(sub);
     }
 

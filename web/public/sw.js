@@ -1,4 +1,4 @@
-const CACHE_NAME = 'herdr-pwa-v2';
+const CACHE_NAME = 'herdr-pwa-v3';
 const NAV_CACHE = 'herdr-nav-v1';
 const PENDING_NAV_KEY = '/__herdr_pending_nav';
 
@@ -182,18 +182,48 @@ self.addEventListener('notificationclick', (event) => {
         sameOriginClients.find((client) => client.focused) || sameOriginClients[0];
 
       if (existingClient) {
+        const wasVisible = existingClient.visibilityState === 'visible';
         try {
           await existingClient.focus();
         } catch {
-          // Focus may be rejected by some browsers; still post navigation message
+          // Focus may be rejected by some browsers; still navigate/postMessage
         }
-        for (const client of sameOriginClients) {
+
+        const broadcastToClients = () => {
+          for (const client of sameOriginClients) {
+            try {
+              client.postMessage(navPayload);
+            } catch {
+              // Ignore postMessage failures
+            }
+          }
           try {
-            client.postMessage(navPayload);
+            if (typeof BroadcastChannel !== 'undefined') {
+              const bc = new BroadcastChannel('herdr-nav');
+              bc.postMessage(navPayload);
+              bc.close();
+            }
           } catch {
-            // Ignore postMessage failures
+            // BroadcastChannel optional
+          }
+        };
+
+        broadcastToClients();
+
+        // On iOS standalone PWAs waking from background/lock-screen, suspended WebProcesses
+        // frequently drop postMessage. Calling client.navigate(targetUrl) forces WebKit to
+        // land directly on /?machine=...&pane=... while NAV_CACHE serves as fallback.
+        if (!wasVisible && (paneId || machineId) && 'navigate' in existingClient) {
+          try {
+            await existingClient.navigate(targetUrl);
+          } catch {
+            // Some browsers disallow navigate on certain clients; retry postMessage below
           }
         }
+
+        // Delayed retry catches clients whose JS event loop resumed ~150-300ms after focus()
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        broadcastToClients();
         return;
       }
 

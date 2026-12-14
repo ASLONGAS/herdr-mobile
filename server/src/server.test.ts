@@ -13,7 +13,7 @@ import { extractInlineTerminalImages } from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
 import { PushManager, type PushPayload, type PushSubscriptionInput } from './push-manager.js';
-import { createAppServer } from './server.js';
+import { createAppServer, type AppServerInstance, type AppServerOptions } from './server.js';
 import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
@@ -228,10 +228,53 @@ function waitForWsMessage(
   });
 }
 
+function createTestAppServer(options: AppServerOptions = {}): AppServerInstance {
+  const needsPushIsolation = !options.pushManager && !options.pushConfigPath;
+  const needsArchiveIsolation = !options.archiveManager && !options.archiveConfigPath;
+  const tmpDir =
+    needsPushIsolation || needsArchiveIsolation
+      ? fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-test-app-'))
+      : null;
+
+  const mergedOptions: AppServerOptions = {
+    ...options,
+    ...(needsPushIsolation && tmpDir
+      ? {
+          pushManager: new PushManager({
+            configPath: path.join(tmpDir, 'push.json'),
+            sender: async () => {},
+          }),
+        }
+      : {}),
+    ...(needsArchiveIsolation && tmpDir
+      ? {
+          archiveConfigPath: path.join(tmpDir, 'archived.json'),
+        }
+      : {}),
+  };
+
+  const app = createAppServer(mergedOptions);
+  if (!tmpDir) {
+    return app;
+  }
+
+  const origClose = app.close.bind(app);
+  return {
+    ...app,
+    async close(): Promise<void> {
+      try {
+        await origClose();
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+  };
+}
+
 describe('herdr-web server authentication', () => {
   it('enforces token via Bearer header, query param, and cookie login', async () => {
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       token: 'super-secret-token-123',
       herdrClient: mock,
@@ -320,7 +363,7 @@ describe('herdr-web server authentication', () => {
 describe('herdr-web REST API with mocked HerdrClient', () => {
   it('handles health, snapshot, previews, read, prompt routing, keys, split, tab/workspace/agent ops', async () => {
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -490,7 +533,7 @@ describe('herdr-web REST API with mocked HerdrClient', () => {
       }
     };
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -556,7 +599,7 @@ describe('herdr-web REST API with mocked HerdrClient', () => {
 describe('herdr-web /ws/herdr live streaming & diff push', () => {
   it('sends initial snapshot/status, pushes pane_output only on changes, and handles actions', async () => {
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -850,7 +893,7 @@ describe('herdr-web /ws/pty real ConPTY echo test', () => {
     }
 
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -953,7 +996,7 @@ describe('real Herdr snapshot field names & nested RPC IDs', () => {
       'pane-real-shell': { ansi: 'PS> echo ok', clean: 'PS> echo ok' },
     };
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -1030,7 +1073,7 @@ describe('real Herdr snapshot field names & nested RPC IDs', () => {
 describe('image upload, path verification, safe serving, and inline terminal images', () => {
   it('supports POST /api/upload -> POST /api/images/check -> GET /api/image and blocks non-images', async () => {
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -1160,7 +1203,7 @@ describe('image upload, path verification, safe serving, and inline terminal ima
       ansi: `Chart:\n${osc1337}\n`,
       clean: 'Chart:\n',
     };
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -1496,7 +1539,7 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
         clean: 'bypass permissions on (shift+tab to cycle)',
       };
 
-      const app = createAppServer({
+      const app = createTestAppServer({
         port: 0,
         herdrClient: mock,
         autoConnectHerdr: false,
@@ -1511,8 +1554,32 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
       try {
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);
         assert.equal(snapRes.status, 200);
-        const snapBody = (await snapRes.json()) as { previews: Record<string, string> };
+        const snapBody = (await snapRes.json()) as {
+          previews: Record<string, string>;
+          paneActivity: Record<string, number>;
+        };
         assert.equal(snapBody.previews['pane-agent'], 'All checks completed cleanly!');
+        assert.equal(snapBody.paneActivity['pane-agent'], claudeChat.updatedAt);
+        assert.equal(snapBody.paneActivity['pane-shell'], undefined);
+
+        const beforePrompt = Date.now();
+        const promptRes = await fetch(`${baseUrl}/api/pane/pane-shell/prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'echo hi' }),
+        });
+        assert.equal(promptRes.status, 200);
+
+        const snapAfterPromptRes = await fetch(`${baseUrl}/api/snapshot`);
+        assert.equal(snapAfterPromptRes.status, 200);
+        const snapAfterPromptBody = (await snapAfterPromptRes.json()) as {
+          paneActivity: Record<string, number>;
+        };
+        assert.equal(snapAfterPromptBody.paneActivity['pane-agent'], claudeChat.updatedAt);
+        assert.ok(
+          typeof snapAfterPromptBody.paneActivity['pane-shell'] === 'number' &&
+            snapAfterPromptBody.paneActivity['pane-shell'] >= beforePrompt,
+        );
 
         const msgRes = await fetch(`${baseUrl}/api/pane/pane-agent/messages`);
         assert.equal(msgRes.status, 200);
@@ -1824,7 +1891,7 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
         'pane-codex-fresh': { ansi: freshBanner, clean: freshBanner },
       };
 
-      const app = createAppServer({
+      const app = createTestAppServer({
         port: 0,
         herdrClient: mock,
         autoConnectHerdr: false,
@@ -1860,7 +1927,7 @@ describe('1-tap session creation and folder picker APIs', () => {
     mock.snapshot.panes[0].cwd = activeDir;
     mock.snapshot.panes[1].cwd = activeDir; // duplicate should be deduped
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -1888,7 +1955,7 @@ describe('1-tap session creation and folder picker APIs', () => {
 
   it('creates tab/workspace/split sessions via POST /api/session/create and starts agent with fallback', async () => {
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       autoConnectHerdr: false,
@@ -2071,7 +2138,7 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
       ],
     });
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: localMock,
       machineManager,
@@ -2154,7 +2221,7 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     const localMock = makeSamePaneIdMock('LocalWork', 'Q:\\src\\local-proj', 'LOCAL_PANE_OUT');
     const gpuMock = makeSamePaneIdMock('GpuWork', '/home/ubuntu/my_vault', 'GPU_PANE_OUT');
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: localMock,
       machines: [
@@ -2404,7 +2471,7 @@ describe('Web Push (VAPID) notifications & user preferences', () => {
       'pane-2': { ansi: 'Running suite...', clean: 'Running suite...' },
     };
 
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       pushManager,
@@ -2647,6 +2714,192 @@ describe('Web Push (VAPID) notifications & user preferences', () => {
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it('suppresses Web Push for foreground devices via client_presence while still notifying background devices and resumes when hidden or closed', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-push-presence-test-'));
+    const pushConfigPath = path.join(tmpDir, 'push.json');
+    const sent: Array<{ sub: PushSubscriptionInput; payload: PushPayload }> = [];
+
+    const pushManager = new PushManager({
+      configPath: pushConfigPath,
+      sender: async (sub, rawPayload) => {
+        sent.push({ sub, payload: JSON.parse(rawPayload) as PushPayload });
+      },
+    });
+
+    const mock = new MockHerdrClient();
+    mock.snapshot = {
+      version: '0.10.0',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 'tab-1',
+      focused_pane_id: 'pane-1',
+      workspaces: [{ workspace_id: 'ws-1', label: 'Main' }],
+      tabs: [
+        { tab_id: 'tab-1', workspace_id: 'ws-1', label: 'Frontend' },
+        { tab_id: 'tab-2', workspace_id: 'ws-1', label: 'Backend' },
+      ],
+      panes: [
+        {
+          pane_id: 'pane-1',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-1',
+          title: 'Claude Code',
+          agent: 'claude',
+          agent_status: 'working',
+        },
+        {
+          pane_id: 'pane-2',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-2',
+          title: 'Codex',
+          agent: 'codex',
+          agent_status: 'working',
+        },
+      ],
+      agents: [
+        { pane_id: 'pane-1', kind: 'claude', agent_status: 'working' },
+        { pane_id: 'pane-2', kind: 'codex', agent_status: 'working' },
+      ],
+    };
+    mock.paneContent = {
+      'pane-1': { ansi: 'Working...', clean: 'Working...' },
+      'pane-2': { ansi: 'Building...', clean: 'Building...' },
+    };
+
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      pushManager,
+      autoConnectHerdr: false,
+      previewRefreshMs: 0,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let ws: WebSocket | null = null;
+
+    const waitUntil = async (fn: () => boolean, timeoutMs = 2000) => {
+      const start = Date.now();
+      while (!fn()) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`Condition not met within ${timeoutMs}ms`);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // Subscribe both devices
+      await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: sampleSub }),
+      });
+      await fetch(`${baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: sampleSub2 }),
+      });
+
+      // Connect WS client and wait for initial snapshot (initializes pane statuses)
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const initialSnapPromise = waitForWsMessage(ws, (m) => m.type === 'snapshot');
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+      await initialSnapPromise;
+
+      // Mark sampleSub.endpoint as visible in foreground
+      ws.send(
+        JSON.stringify({
+          type: 'client_presence',
+          visible: true,
+          pushEndpoint: sampleSub.endpoint,
+        }),
+      );
+
+      // Test push must still work while the device is in the foreground
+      const testRes = await fetch(`${baseUrl}/api/push/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: sampleSub.endpoint }),
+      });
+      assert.equal(testRes.status, 200);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].sub.endpoint, sampleSub.endpoint);
+      assert.equal(sent[0].payload.status, 'test');
+
+      // Transition pane-1 working -> blocked: skips foreground sampleSub, still notifies background sampleSub2
+      sent.length = 0;
+      mock.snapshot.panes[0].agent_status = 'blocked';
+      mock.snapshot.agents[0].agent_status = 'blocked';
+      mock.paneContent['pane-1'] = { ansi: 'Approve edit? [y/n]', clean: 'Approve edit? [y/n]' };
+
+      const blockedSnapPromise = waitForWsMessage(ws, (m) => m.type === 'snapshot');
+      ws.send(JSON.stringify({ type: 'refresh_snapshot', machineId: 'local' }));
+      await blockedSnapPromise;
+
+      await waitUntil(() => sent.length === 1);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].sub.endpoint, sampleSub2.endpoint);
+      assert.equal(sent[0].payload.status, 'blocked');
+      assert.equal(sent[0].payload.title, 'Frontend needs your input');
+
+      // Mark sampleSub.endpoint as hidden (backgrounded) -> next done transition delivers to sampleSub too
+      sent.length = 0;
+      ws.send(
+        JSON.stringify({
+          type: 'client_presence',
+          visible: false,
+          pushEndpoint: sampleSub.endpoint,
+        }),
+      );
+      mock.snapshot.panes[0].agent_status = 'done';
+      mock.snapshot.agents[0].agent_status = 'done';
+      mock.paneContent['pane-1'] = { ansi: 'Frontend ready', clean: 'Frontend ready' };
+
+      const doneSnapPromise = waitForWsMessage(ws, (m) => m.type === 'snapshot');
+      ws.send(JSON.stringify({ type: 'refresh_snapshot', machineId: 'local' }));
+      await doneSnapPromise;
+
+      await waitUntil(() => sent.length === 2);
+      const doneEndpoints = new Set(sent.map((item) => item.sub.endpoint));
+      assert.equal(doneEndpoints.has(sampleSub.endpoint), true);
+      assert.equal(doneEndpoints.has(sampleSub2.endpoint), true);
+      assert.ok(sent.every((item) => item.payload.status === 'done'));
+
+      // Mark foreground again, then close WS -> closing clears foreground presence so next transition delivers
+      sent.length = 0;
+      ws.send(
+        JSON.stringify({
+          type: 'client_presence',
+          visible: true,
+          pushEndpoint: sampleSub.endpoint,
+        }),
+      );
+      const closedPromise = new Promise<void>((resolve) => ws!.once('close', () => resolve()));
+      ws.close();
+      await closedPromise;
+      ws = null;
+
+      mock.snapshot.panes[1].agent_status = 'done';
+      mock.snapshot.agents[1].agent_status = 'done';
+      mock.paneContent['pane-2'] = { ansi: 'Backend ready', clean: 'Backend ready' };
+      await fetch(`${baseUrl}/api/snapshot`);
+
+      await waitUntil(() => sent.length === 2);
+      const afterCloseEndpoints = new Set(sent.map((item) => item.sub.endpoint));
+      assert.equal(afterCloseEndpoints.has(sampleSub.endpoint), true);
+      assert.equal(afterCloseEndpoints.has(sampleSub2.endpoint), true);
+    } finally {
+      ws?.close();
+      await app.close();
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });
 
 describe('session archive, auto-restore on blocked, and rename APIs', () => {
@@ -2655,7 +2908,7 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
     const archiveConfigPath = path.join(tmpDir, 'archived.json');
 
     const mock = new MockHerdrClient();
-    const app = createAppServer({
+    const app = createTestAppServer({
       port: 0,
       herdrClient: mock,
       archiveConfigPath,

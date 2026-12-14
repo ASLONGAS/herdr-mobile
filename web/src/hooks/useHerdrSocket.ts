@@ -48,6 +48,22 @@ function isSameChat(a: ChatTranscript | null | undefined, b: ChatTranscript | nu
   return true;
 }
 
+function mergePaneActivity(
+  prev: Record<string, number>,
+  incoming?: Record<string, number>
+): Record<string, number> {
+  if (!incoming) return prev;
+  let changed = false;
+  const next: Record<string, number> = { ...prev };
+  for (const [paneId, ts] of Object.entries(incoming)) {
+    if (typeof ts === 'number' && Number.isFinite(ts) && ts > (next[paneId] ?? 0)) {
+      next[paneId] = ts;
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
 export type SocketState = 'connecting' | 'connected' | 'reconnecting';
 
 export interface UseHerdrSocketResult {
@@ -59,6 +75,7 @@ export interface UseHerdrSocketResult {
   machineError: string | null;
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
+  paneActivity: Record<string, number>;
   paneOutputs: Record<string, PaneOutput>;
   archivedPaneIds: string[];
   setArchivedPaneIds: Dispatch<SetStateAction<string[]>>;
@@ -73,7 +90,10 @@ export interface UseHerdrSocketResult {
   sendPrompt: (paneId: string, text: string, useAgentPrompt?: boolean) => Promise<void>;
 }
 
-export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
+export function useHerdrSocket(
+  enabled = true,
+  pushEndpoint: string | null = null
+): UseHerdrSocketResult {
   const [socketState, setSocketState] = useState<SocketState>('connecting');
   const [herdrConnected, setHerdrConnected] = useState(false);
   const [machines, setMachines] = useState<MachineSummary[]>([]);
@@ -82,6 +102,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   const [machineError, setMachineError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<HerdrSnapshot | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [paneActivity, setPaneActivity] = useState<Record<string, number>>({});
   const [paneOutputs, setPaneOutputs] = useState<Record<string, PaneOutput>>({});
   const [archivedPaneIds, setArchivedPaneIds] = useState<string[]>([]);
   const [lastAutoRestored, setLastAutoRestored] = useState<{
@@ -97,6 +118,8 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   const autoRestoredSeqRef = useRef(0);
   const activeMachineIdRef = useRef<string>('local');
   const machinesRef = useRef<MachineSummary[]>([]);
+  const pushEndpointRef = useRef<string | null>(pushEndpoint);
+  pushEndpointRef.current = pushEndpoint;
   const subscribedRef = useRef<{ paneId: string | null; lines?: number }>({
     paneId: null,
     lines: 400,
@@ -117,6 +140,21 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
     }
     return false;
   }, []);
+
+  const sendPresence = useCallback(
+    (visibleOverride?: boolean) => {
+      const visible =
+        typeof visibleOverride === 'boolean'
+          ? visibleOverride
+          : typeof document !== 'undefined' && document.visibilityState === 'visible';
+      sendRaw({
+        type: 'client_presence',
+        visible,
+        pushEndpoint: pushEndpointRef.current,
+      });
+    },
+    [sendRaw]
+  );
 
   const fetchMachinesFallback = useCallback(() => {
     api
@@ -154,6 +192,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       retryCountRef.current = 0;
       setSocketState('connected');
       setLastError(null);
+      sendPresence();
       const mid = activeMachineIdRef.current;
       if (mid !== 'local') {
         ws.send(
@@ -208,6 +247,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           if (msgMachineId !== activeMachineIdRef.current) return;
           setSnapshot(msg.snapshot);
           setPreviews(msg.previews ?? {});
+          if (msg.paneActivity) {
+            setPaneActivity((prev) => mergePaneActivity(prev, msg.paneActivity));
+          }
           if (Array.isArray(msg.archivedPaneIds)) {
             setArchivedPaneIds(msg.archivedPaneIds);
           }
@@ -314,7 +356,12 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
         connect();
       }, delay);
     };
-  }, [enabled, fetchMachinesFallback, recordAutoRestored]);
+  }, [enabled, fetchMachinesFallback, recordAutoRestored, sendPresence]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    sendPresence();
+  }, [enabled, pushEndpoint, sendPresence]);
 
   useEffect(() => {
     if (!enabled) {
@@ -336,6 +383,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           setSnapshot((prev) => prev ?? res.snapshot);
           setPreviews((prev) => (Object.keys(prev).length > 0 ? prev : res.previews ?? {}));
         }
+        if (res.paneActivity) {
+          setPaneActivity((prev) => mergePaneActivity(prev, res.paneActivity));
+        }
         if (Array.isArray(res.archivedPaneIds)) {
           setArchivedPaneIds((prev) => (prev.length > 0 ? prev : res.archivedPaneIds ?? []));
         }
@@ -352,6 +402,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           retryCountRef.current = 0;
           connect();
         } else if (ws.readyState === WebSocket.OPEN) {
+          sendPresence(true);
           ws.send(
             JSON.stringify({
               type: 'refresh_snapshot',
@@ -359,7 +410,17 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
             } satisfies HerdrClientMessage)
           );
         }
+      } else {
+        sendPresence(false);
       }
+    };
+
+    const handlePageHide = () => {
+      sendPresence(false);
+    };
+
+    const handlePageShow = () => {
+      sendPresence(document.visibilityState === 'visible');
     };
 
     const handleOnline = () => {
@@ -368,10 +429,14 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('online', handleOnline);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnline);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
@@ -379,7 +444,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [enabled, connect, fetchMachinesFallback, recordAutoRestored]);
+  }, [enabled, connect, fetchMachinesFallback, recordAutoRestored, sendPresence]);
 
   const selectMachine = useCallback(
     (machineId: string) => {
@@ -395,6 +460,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       if (isSwitching || !target?.connected) {
         setSnapshot(null);
         setPreviews({});
+        setPaneActivity({});
         setPaneOutputs({});
         setArchivedPaneIds([]);
         setLastAutoRestored(null);
@@ -411,6 +477,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
             if (activeMachineIdRef.current !== machineId) return;
             setSnapshot(res.snapshot);
             setPreviews(res.previews ?? {});
+            if (res.paneActivity) {
+              setPaneActivity((prev) => mergePaneActivity(prev, res.paneActivity));
+            }
             if (Array.isArray(res.archivedPaneIds)) {
               setArchivedPaneIds(res.archivedPaneIds);
             }
@@ -452,6 +521,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           if (activeMachineIdRef.current !== mid) return;
           setSnapshot(res.snapshot);
           setPreviews(res.previews ?? {});
+          if (res.paneActivity) {
+            setPaneActivity((prev) => mergePaneActivity(prev, res.paneActivity));
+          }
           if (Array.isArray(res.archivedPaneIds)) {
             setArchivedPaneIds(res.archivedPaneIds);
           }
@@ -500,6 +572,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
     machineError,
     snapshot,
     previews,
+    paneActivity,
     paneOutputs,
     archivedPaneIds,
     setArchivedPaneIds,

@@ -57,6 +57,35 @@ const VIEW_MODES: { id: ViewMode; label: string }[] = [
   { id: 'tui', label: 'TUI' },
 ];
 
+const RECENT_PANES_STORAGE_KEY = 'herdr_recent_panes';
+const MAX_RECENT_PANES = 200;
+
+function loadLocalPaneActivity(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(RECENT_PANES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalPaneActivity(map: Record<string, number>): void {
+  try {
+    window.localStorage.setItem(RECENT_PANES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / private browsing errors
+  }
+}
+
 function serializeChatForImageScan(chat: ChatTranscript | null | undefined): string {
   if (!chat || chat.messages.length === 0) return '';
   const parts: string[] = [];
@@ -101,8 +130,16 @@ export function App() {
   const [healthChecked, setHealthChecked] = useState(false);
   const [ptyAvailable, setPtyAvailable] = useState(true);
 
-  const [selectedPaneId, setSelectedPaneId] = useState<string | null>(null);
-  const [mobileScreen, setMobileScreen] = useState<'list' | 'session'>('list');
+  const initialDeepLinkPane = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const p = new URLSearchParams(window.location.search).get('pane')?.trim();
+    return p || null;
+  }, []);
+
+  const [selectedPaneId, setSelectedPaneId] = useState<string | null>(initialDeepLinkPane);
+  const [mobileScreen, setMobileScreen] = useState<'list' | 'session'>(
+    initialDeepLinkPane ? 'session' : 'list'
+  );
   const [viewMode, setViewMode] = useState<ViewMode>('clean');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [fontSize, setFontSize] = useState<number>(() => {
@@ -121,6 +158,30 @@ export function App() {
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [launchedAgents, setLaunchedAgents] = useState<Record<string, CreateSessionAgentKind>>({});
+  const [localPaneActivity, setLocalPaneActivity] = useState<Record<string, number>>(() =>
+    loadLocalPaneActivity()
+  );
+
+  const recordPaneInteraction = useCallback((machineId: string, paneId: string) => {
+    if (!machineId || !paneId) return;
+    const now = Date.now();
+    const key = `${machineId}:${paneId}`;
+    setLocalPaneActivity((prev) => {
+      const next: Record<string, number> = {
+        ...prev,
+        [key]: Math.max(prev[key] ?? 0, now),
+      };
+      const entries = Object.entries(next);
+      if (entries.length > MAX_RECENT_PANES) {
+        entries.sort((a, b) => b[1] - a[1]);
+        const trimmed = Object.fromEntries(entries.slice(0, MAX_RECENT_PANES));
+        saveLocalPaneActivity(trimmed);
+        return trimmed;
+      }
+      saveLocalPaneActivity(next);
+      return next;
+    });
+  }, []);
 
   const push = usePushNotifications(healthChecked && !authRequired);
 
@@ -128,7 +189,9 @@ export function App() {
   const composerRef = useRef<MobileComposerHandle | null>(null);
   const prevStatusesRef = useRef<Map<string, AgentStatus>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
-  const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(null);
+  const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(
+    initialDeepLinkPane ? { paneId: initialDeepLinkPane, expiresAt: Date.now() + 15000 } : null
+  );
   const deepLinkConsumedRef = useRef(false);
 
   const showToast = useCallback(
@@ -201,6 +264,7 @@ export function App() {
     machineError,
     snapshot,
     previews,
+    paneActivity,
     paneOutputs,
     archivedPaneIds,
     setArchivedPaneIds,
@@ -213,7 +277,7 @@ export function App() {
     sendKeys,
     sendText,
     sendPrompt,
-  } = useHerdrSocket(healthChecked && !authRequired);
+  } = useHerdrSocket(healthChecked && !authRequired, push.endpoint);
 
   const activeMachine = useMemo(
     () => machines.find((m) => m.id === activeMachineId) ?? null,
@@ -221,6 +285,18 @@ export function App() {
   );
   const activeMachineLabel =
     activeMachine?.label ?? (activeMachineId === 'local' ? 'Local' : activeMachineId);
+
+  const mergedPaneActivity = useMemo(() => {
+    const merged: Record<string, number> = { ...paneActivity };
+    const prefix = `${activeMachineId}:`;
+    for (const [key, ts] of Object.entries(localPaneActivity)) {
+      if (!key.startsWith(prefix)) continue;
+      const paneId = key.slice(prefix.length);
+      if (!paneId) continue;
+      merged[paneId] = Math.max(merged[paneId] ?? 0, ts);
+    }
+    return merged;
+  }, [paneActivity, localPaneActivity, activeMachineId]);
 
   const tunnelActive = Boolean(tunnelUrl || tunnelStatus?.running);
 
@@ -466,6 +542,7 @@ export function App() {
       }
 
       if (targetPane) {
+        recordPaneInteraction(targetMachine || activeMachineId, targetPane);
         pendingPaneRef.current = { paneId: targetPane, expiresAt: Date.now() + 15000 };
         setSelectedPaneId(targetPane);
         setMobileScreen('session');
@@ -479,7 +556,7 @@ export function App() {
         setMobileScreen('list');
       }
     },
-    [activeMachineId, selectMachine, refreshSnapshot]
+    [activeMachineId, selectMachine, refreshSnapshot, recordPaneInteraction]
   );
 
   const navigateToPaneRef = useRef(navigateToPane);
@@ -558,20 +635,38 @@ export function App() {
       }
     }
 
+    const wakeTimers: number[] = [];
+    const scheduleConsumePendingNav = () => {
+      void consumePendingNavCache();
+      // Retry shortly after wake in case iOS foregrounded the PWA before sw.js finished cache.put()
+      wakeTimers.push(window.setTimeout(() => void consumePendingNavCache(), 250));
+      wakeTimers.push(window.setTimeout(() => void consumePendingNavCache(), 700));
+    };
+
     const handleWake = () => {
       if (document.visibilityState === 'visible') {
-        void consumePendingNavCache();
+        scheduleConsumePendingNav();
       }
     };
     const handleFocus = () => {
-      void consumePendingNavCache();
+      scheduleConsumePendingNav();
     };
+
+    if (hasSw) {
+      void navigator.serviceWorker
+        .getRegistration('/sw.js')
+        .then((reg) => reg?.update())
+        .catch(() => {});
+    }
 
     document.addEventListener('visibilitychange', handleWake);
     window.addEventListener('focus', handleFocus);
     window.addEventListener('pageshow', handleFocus);
 
     return () => {
+      for (const t of wakeTimers) {
+        window.clearTimeout(t);
+      }
       if (hasSw) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
@@ -621,11 +716,15 @@ export function App() {
     [activeMachineId, selectMachine]
   );
 
-  const handleSelectPane = useCallback((paneId: string) => {
-    setSelectedPaneId(paneId);
-    setMobileScreen('session');
-    setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
-  }, []);
+  const handleSelectPane = useCallback(
+    (paneId: string) => {
+      recordPaneInteraction(activeMachineIdRef.current, paneId);
+      setSelectedPaneId(paneId);
+      setMobileScreen('session');
+      setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
+    },
+    [recordPaneInteraction]
+  );
 
   const handleOpenRawTui = useCallback(() => {
     setViewMode('tui');
@@ -783,25 +882,28 @@ export function App() {
   const handleSendPrompt = useCallback(
     async (text: string) => {
       if (!activePane) return;
+      recordPaneInteraction(activeMachineId, activePane.pane_id);
       await sendPrompt(activePane.pane_id, text);
     },
-    [activePane, sendPrompt]
+    [activePane, activeMachineId, recordPaneInteraction, sendPrompt]
   );
 
   const handleSendKeys = useCallback(
     async (keys: string[]) => {
       if (!activePane) return;
+      recordPaneInteraction(activeMachineId, activePane.pane_id);
       await sendKeys(activePane.pane_id, keys);
     },
-    [activePane, sendKeys]
+    [activePane, activeMachineId, recordPaneInteraction, sendKeys]
   );
 
   const handleSendText = useCallback(
     async (text: string) => {
       if (!activePane) return;
+      recordPaneInteraction(activeMachineId, activePane.pane_id);
       await sendText(activePane.pane_id, text);
     },
-    [activePane, sendText]
+    [activePane, activeMachineId, recordPaneInteraction, sendText]
   );
 
   const handleSendRawInput = useCallback((data: string): boolean => {
@@ -855,6 +957,7 @@ export function App() {
         <SessionList
           snapshot={snapshot}
           previews={previews}
+          paneActivity={mergedPaneActivity}
           selectedPaneId={selectedPaneId}
           archivedPaneIds={archivedPaneIds}
           socketState={socketState}
@@ -1261,6 +1364,7 @@ export function App() {
         }}
         onCreated={(paneId, agentKind) => {
           if (paneId) {
+            recordPaneInteraction(activeMachineId, paneId);
             if (agentKind && agentKind !== 'shell') {
               const key = `${activeMachineId}:${paneId}`;
               setLaunchedAgents((prev) => ({ ...prev, [key]: agentKind }));

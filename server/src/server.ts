@@ -129,6 +129,7 @@ class UnknownMachineError extends Error {
 interface MachineRuntimeState {
   cachedSnapshot: HerdrSnapshot | null;
   cachedPreviews: Record<string, string>;
+  paneActivity: Record<string, number>;
   lastPreviewRefreshAt: number;
   previewRefreshPromise: Promise<Record<string, string>> | null;
   snapshotDebounceTimer: NodeJS.Timeout | null;
@@ -159,6 +160,8 @@ interface HerdrClientSocketMeta {
   subscribedPaneId: string | null;
   lines?: number;
   selectSeq: number;
+  visible: boolean;
+  pushEndpoint: string | null;
 }
 
 function panePollerKey(machineId: string, paneId: string): string {
@@ -538,6 +541,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       state = {
         cachedSnapshot: null,
         cachedPreviews: {},
+        paneActivity: {},
         lastPreviewRefreshAt: 0,
         previewRefreshPromise: null,
         snapshotDebounceTimer: null,
@@ -545,6 +549,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       machineStates.set(machineId, state);
     }
     return state;
+  }
+
+  function touchPaneActivity(machineId: string, paneId: string, ts = Date.now()): void {
+    if (!paneId || !(ts > 0 && Number.isFinite(ts))) return;
+    const mState = getMachineState(machineId);
+    mState.paneActivity[paneId] = Math.max(mState.paneActivity[paneId] ?? 0, ts);
   }
 
   async function resolveMachineEntry(requestedId: string): Promise<MachineEntry> {
@@ -663,6 +673,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             const needsVisibleForTranscript = isCodexOrCopilotWithoutSession(pane);
             if (!needsVisibleForTranscript) {
               const chatTranscript = await readTranscriptForMachine(machine, pane);
+              if (chatTranscript && chatTranscript.updatedAt > 0) {
+                touchPaneActivity(machine.id, paneId, chatTranscript.updatedAt);
+              }
               if (chatTranscript && chatTranscript.lastPreview) {
                 nextPreviews[paneId] = chatTranscript.lastPreview;
                 continue;
@@ -677,6 +690,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             });
             if (needsVisibleForTranscript) {
               const chatTranscript = await readTranscriptForMachine(machine, pane, text);
+              if (chatTranscript && chatTranscript.updatedAt > 0) {
+                touchPaneActivity(machine.id, paneId, chatTranscript.updatedAt);
+              }
               if (chatTranscript && chatTranscript.lastPreview) {
                 nextPreviews[paneId] = chatTranscript.lastPreview;
                 continue;
@@ -696,6 +712,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const workers = Array.from({ length: Math.min(concurrency, panes.length) }, () => worker());
       await Promise.all(workers);
 
+      if (snapshot.panes.length > 0) {
+        const activePaneIds = new Set<string>();
+        for (const pane of panes) {
+          const id = pane.pane_id ?? pane.id;
+          if (id) activePaneIds.add(id);
+        }
+        for (const key of Object.keys(mState.paneActivity)) {
+          if (!activePaneIds.has(key)) {
+            delete mState.paneActivity[key];
+          }
+        }
+      }
+
       mState.cachedPreviews = nextPreviews;
       mState.lastPreviewRefreshAt = Date.now();
       return mState.cachedPreviews;
@@ -704,6 +733,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     });
 
     return mState.previewRefreshPromise;
+  }
+
+  function getForegroundPushEndpoints(): Set<string> {
+    const endpoints = new Set<string>();
+    for (const [ws, meta] of herdrSockets.entries()) {
+      if (ws.readyState === WebSocket.OPEN && meta.visible && meta.pushEndpoint) {
+        endpoints.add(meta.pushEndpoint);
+      }
+    }
+    return endpoints;
   }
 
   function checkPushTransitions(
@@ -727,6 +766,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const prevStatus = lastKnownPaneStatus.get(key);
       lastKnownPaneStatus.set(key, status);
 
+      if (isInitialized && prevStatus !== undefined && prevStatus !== status) {
+        touchPaneActivity(machineId, paneId, Date.now());
+      }
+
       if (isInitialized && prevStatus !== status && (status === 'blocked' || status === 'done')) {
         const title = resolvePaneNotificationTitle(pane, snapshot);
         const preview =
@@ -737,14 +780,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           (typeof agent?.summary === 'string' && agent.summary.trim()
             ? agent.summary.trim()
             : undefined);
-        void pushManager.notifyAgentTransition({
-          machineId,
-          machineLabel,
-          paneId,
-          title,
-          status,
-          preview,
-        });
+        void pushManager.notifyAgentTransition(
+          {
+            machineId,
+            machineLabel,
+            paneId,
+            title,
+            status,
+            preview,
+          },
+          { skipEndpoints: getForegroundPushEndpoints() },
+        );
       }
     }
 
@@ -794,6 +840,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       machineId,
       snapshot,
       previews,
+      paneActivity: { ...getMachineState(machineId).paneActivity },
       connected: client.isConnected(),
       archivedPaneIds,
       ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
@@ -830,6 +877,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       if (typeof client.sendInput === 'function') {
         try {
           await client.sendInput(paneId, { text, keys: ['enter'] });
+          touchPaneActivity(machineId, paneId, Date.now());
           return { method: 'pane.send_text' };
         } catch {
           // Fall back to sendText + sendKeys on older daemons without pane.send_input
@@ -837,6 +885,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
       await client.sendText(paneId, text);
       await client.sendKeys(paneId, ['enter']);
+      touchPaneActivity(machineId, paneId, Date.now());
       return { method: 'pane.send_text' };
     };
 
@@ -847,6 +896,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     if (useAgentPrompt === true) {
       try {
         await client.promptAgent(paneId, text);
+        touchPaneActivity(machineId, paneId, Date.now());
         return { method: 'agent.prompt' };
       } catch (err) {
         if (isAgentPromptFallbackError(err)) {
@@ -883,6 +933,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
     try {
       await client.promptAgent(paneId, text);
+      touchPaneActivity(machineId, paneId, Date.now());
       return { method: 'agent.prompt' };
     } catch (err) {
       if (isAgentPromptFallbackError(err)) {
@@ -965,8 +1016,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const hash = hashPaneOutput(ansi, clean, chat);
       const now = Date.now();
 
+      if (chat && chat.updatedAt > 0) {
+        touchPaneActivity(state.machineId, state.paneId, chat.updatedAt);
+      }
+
       if (hash !== state.lastHash) {
         changed = true;
+        if (state.revision > 0) {
+          touchPaneActivity(state.machineId, state.paneId, now);
+        }
         const inlineImages = extractInlineTerminalImages(ansi);
         state.lastHash = hash;
         state.lastAnsi = ansi;
@@ -1157,6 +1215,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       machineId: 'local',
       subscribedPaneId: null,
       selectSeq: 0,
+      visible: false,
+      pushEndpoint: null,
     };
     herdrSockets.set(ws, meta);
 
@@ -1185,6 +1245,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         machineId: 'local',
         snapshot,
         previews,
+        paneActivity: { ...getMachineState('local').paneActivity },
         connected: localMachine.client.isConnected(),
         archivedPaneIds,
         ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
@@ -1202,6 +1263,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
 
       const type = msg.type;
+      if (type === 'client_presence') {
+        if (typeof msg.visible === 'boolean') {
+          meta.visible = msg.visible;
+        }
+        if (typeof msg.pushEndpoint === 'string' && msg.pushEndpoint.trim()) {
+          meta.pushEndpoint = msg.pushEndpoint.trim();
+        } else if (msg.pushEndpoint === null) {
+          meta.pushEndpoint = null;
+        }
+        return;
+      }
+
       if (type === 'select_machine') {
         const requestedId =
           typeof msg.machineId === 'string' && msg.machineId.trim()
@@ -1258,6 +1331,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               machineId: targetMachine.id,
               snapshot,
               previews,
+              paneActivity: { ...getMachineState(targetMachine.id).paneActivity },
               connected: client.isConnected(),
               archivedPaneIds,
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
@@ -1317,6 +1391,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               machineId: machine.id,
               snapshot,
               previews,
+              paneActivity: { ...getMachineState(machine.id).paneActivity },
               connected: client.isConnected(),
               archivedPaneIds,
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
@@ -1345,6 +1420,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         void resolveMachineClient(currentMachineId)
           .then(({ machine, client }) =>
             client.sendKeys(paneId, keys).then(() => {
+              touchPaneActivity(machine.id, paneId, Date.now());
               nudgePanePoller(machine.id, paneId);
             }),
           )
@@ -1368,6 +1444,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         void resolveMachineClient(currentMachineId)
           .then(({ machine, client }) =>
             client.sendText(paneId, text).then(() => {
+              touchPaneActivity(machine.id, paneId, Date.now());
               nudgePanePoller(machine.id, paneId);
             }),
           )
@@ -1666,6 +1743,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         sendJson(res, 200, {
           snapshot,
           previews,
+          paneActivity: { ...getMachineState(machine.id).paneActivity },
           machineId: machine.id,
           archivedPaneIds,
           autoRestoredPaneIds,
@@ -1985,6 +2063,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           nudgePanePoller(machine.id, paneId);
         }
 
+        if (paneId) {
+          touchPaneActivity(machine.id, paneId, Date.now());
+        }
+
         await broadcastSnapshot(machine.id, false);
         sendJson(res, 200, {
           ok: true,
@@ -2136,6 +2218,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           }
           const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           await client.sendKeys(paneId, keys);
+          touchPaneActivity(machine.id, paneId, Date.now());
           nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true });
           return;
@@ -2149,6 +2232,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           }
           const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           await client.sendText(paneId, body.text);
+          touchPaneActivity(machine.id, paneId, Date.now());
           nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true });
           return;
@@ -2158,6 +2242,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const body = await readJsonBody(req);
           const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           await client.focusPane(paneId);
+          touchPaneActivity(machine.id, paneId, Date.now());
           scheduleSnapshotBroadcast(machine.id);
           sendJson(res, 200, { ok: true });
           return;
@@ -2172,6 +2257,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
             focus: typeof body.focus === 'boolean' ? body.focus : undefined,
           });
+          touchPaneActivity(machine.id, paneId, Date.now());
+          if (result.paneId) {
+            touchPaneActivity(machine.id, result.paneId, Date.now());
+          }
           scheduleSnapshotBroadcast(machine.id);
           sendJson(res, 200, { ok: true, paneId: result.paneId });
           return;
@@ -2398,6 +2487,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             machineId,
             snapshot: mState.cachedSnapshot,
             previews,
+            paneActivity: { ...mState.paneActivity },
             connected: client.isConnected(),
             archivedPaneIds: archiveManager.getArchived(machineId),
           });
@@ -2428,6 +2518,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               machineId,
               snapshot,
               previews,
+              paneActivity: { ...getMachineState(machineId).paneActivity },
               connected: client.isConnected(),
               archivedPaneIds,
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),

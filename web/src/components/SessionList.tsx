@@ -6,9 +6,11 @@ import {
   Bell,
   Check,
   ChevronDown,
+  Clock,
   Folder,
   Globe,
   Laptop,
+  Layers,
   Loader2,
   MoreHorizontal,
   Plus,
@@ -20,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentInfo,
   HerdrSnapshot,
   MachineSummary,
   PaneInfo,
@@ -30,6 +33,7 @@ import type {
 import type { SocketState } from '../hooks/useHerdrSocket';
 import {
   basenamePath,
+  formatRelativeTime,
   getAgentMeta,
   getPaneDisplayInfo,
   getPaneTitle,
@@ -40,6 +44,7 @@ import { SessionActionSheet } from './SessionActionSheet';
 interface SessionListProps {
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
+  paneActivity?: Record<string, number>;
   selectedPaneId: string | null;
   archivedPaneIds: string[];
   socketState: SocketState;
@@ -64,10 +69,12 @@ interface SessionListProps {
 
 const LONG_PRESS_MS = 480;
 const LONG_PRESS_MOVE_PX = 10;
+const GROUP_BY_WORKSPACE_STORAGE_KEY = 'herdr_group_by_workspace';
 
 export function SessionList({
   snapshot,
   previews,
+  paneActivity,
   selectedPaneId,
   archivedPaneIds,
   socketState,
@@ -91,10 +98,31 @@ export function SessionList({
 }: SessionListProps) {
   const [filter, setFilter] = useState<SessionFilter>('all');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('all');
+  const [groupByWorkspace, setGroupByWorkspace] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(GROUP_BY_WORKSPACE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [actionPaneId, setActionPaneId] = useState<string | null>(null);
+  const [, setTimeTick] = useState(0);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(GROUP_BY_WORKSPACE_STORAGE_KEY, groupByWorkspace ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [groupByWorkspace]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setTimeTick((t) => t + 1), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -164,6 +192,41 @@ export function SessionList({
     return map;
   }, [workspaces]);
 
+  const agentByPaneId = useMemo(() => {
+    const map = new Map<string, AgentInfo>();
+    for (const agent of snapshot?.agents ?? []) {
+      if (agent.pane_id) {
+        map.set(agent.pane_id, agent);
+      }
+    }
+    return map;
+  }, [snapshot]);
+
+  const paneOrderIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    panes.forEach((p, idx) => {
+      map.set(p.pane_id, idx);
+    });
+    return map;
+  }, [panes]);
+
+  const comparePanesByRecent = useCallback(
+    (a: PaneInfo, b: PaneInfo): number => {
+      const tsA = paneActivity?.[a.pane_id] ?? 0;
+      const tsB = paneActivity?.[b.pane_id] ?? 0;
+      if (tsA !== tsB) return tsB - tsA;
+
+      const seqA = agentByPaneId.get(a.pane_id)?.state_change_seq ?? 0;
+      const seqB = agentByPaneId.get(b.pane_id)?.state_change_seq ?? 0;
+      if (seqA !== seqB) return seqB - seqA;
+
+      if (a.focused !== b.focused) return a.focused ? -1 : 1;
+
+      return (paneOrderIndex.get(a.pane_id) ?? 0) - (paneOrderIndex.get(b.pane_id) ?? 0);
+    },
+    [paneActivity, agentByPaneId, paneOrderIndex]
+  );
+
   // Live non-archived counts and status dots per workspace
   const workspaceStats = useMemo(() => {
     const map = new Map<string, { count: number; hasBlocked: boolean; hasWorking: boolean }>();
@@ -191,8 +254,11 @@ export function SessionList({
 
   // Urgent banner excludes archived panes
   const blockedPanes = useMemo(
-    () => panes.filter((p) => !archivedSet.has(p.pane_id) && p.agent_status === 'blocked'),
-    [panes, archivedSet]
+    () =>
+      panes
+        .filter((p) => !archivedSet.has(p.pane_id) && p.agent_status === 'blocked')
+        .sort(comparePanesByRecent),
+    [panes, archivedSet, comparePanesByRecent]
   );
 
   // Scope status counts & feed to selected workspace
@@ -262,9 +328,14 @@ export function SessionList({
     });
   }, [workspaceScopedPanes, archivedSet, filter, query, tabsById, workspacesById, previews]);
 
+  const sortedFilteredPanes = useMemo(
+    () => [...filteredPanes].sort(comparePanesByRecent),
+    [filteredPanes, comparePanesByRecent]
+  );
+
   const groupedWorkspaces = useMemo(() => {
     const byWs = new Map<string, PaneInfo[]>();
-    for (const pane of filteredPanes) {
+    for (const pane of sortedFilteredPanes) {
       const list = byWs.get(pane.workspace_id) ?? [];
       list.push(pane);
       byWs.set(pane.workspace_id, list);
@@ -274,16 +345,23 @@ export function SessionList({
       id: string,
       label: string,
       wsPanes: PaneInfo[],
+      order: number,
       number?: number
     ) => {
       let hasBlocked = false;
       let hasWorking = false;
+      let maxTs = 0;
+      let maxSeq = 0;
       for (const p of wsPanes) {
+        const ts = paneActivity?.[p.pane_id] ?? 0;
+        if (ts > maxTs) maxTs = ts;
+        const seq = agentByPaneId.get(p.pane_id)?.state_change_seq ?? 0;
+        if (seq > maxSeq) maxSeq = seq;
         if (archivedSet.has(p.pane_id)) continue;
         if (p.agent_status === 'blocked') hasBlocked = true;
         if (p.agent_status === 'working') hasWorking = true;
       }
-      return { id, label, number, panes: wsPanes, hasBlocked, hasWorking };
+      return { id, label, number, panes: wsPanes, hasBlocked, hasWorking, maxTs, maxSeq, order };
     };
 
     const sections: {
@@ -293,8 +371,12 @@ export function SessionList({
       panes: PaneInfo[];
       hasBlocked: boolean;
       hasWorking: boolean;
+      maxTs: number;
+      maxSeq: number;
+      order: number;
     }[] = [];
 
+    let orderIdx = 0;
     for (const ws of workspaces) {
       const wsPanes = byWs.get(ws.workspace_id);
       if (wsPanes && wsPanes.length > 0) {
@@ -303,6 +385,7 @@ export function SessionList({
             ws.workspace_id,
             ws.label || `Workspace ${ws.number}`,
             wsPanes,
+            orderIdx++,
             ws.number
           )
         );
@@ -310,10 +393,17 @@ export function SessionList({
       }
     }
     for (const [wsId, wsPanes] of byWs.entries()) {
-      sections.push(buildSection(wsId, 'Workspace', wsPanes));
+      sections.push(buildSection(wsId, 'Workspace', wsPanes, orderIdx++));
     }
+
+    sections.sort((a, b) => {
+      if (a.maxTs !== b.maxTs) return b.maxTs - a.maxTs;
+      if (a.maxSeq !== b.maxSeq) return b.maxSeq - a.maxSeq;
+      return a.order - b.order;
+    });
+
     return sections;
-  }, [filteredPanes, workspaces, archivedSet]);
+  }, [sortedFilteredPanes, workspaces, archivedSet, paneActivity, agentByPaneId]);
 
   const actionPane = useMemo(() => {
     if (!actionPaneId) return null;
@@ -420,16 +510,22 @@ export function SessionList({
 
   const defaultNewWorkspaceId = selectedWorkspaceId !== 'all' ? selectedWorkspaceId : undefined;
   const showArchivedPill = counts.archived > 0 || filter === 'archived';
-  const showGroupHeaders = selectedWorkspaceId === 'all';
+  const showGroupHeaders = selectedWorkspaceId === 'all' && groupByWorkspace;
+  const showFlatWorkspacePill =
+    selectedWorkspaceId === 'all' && !groupByWorkspace && workspaces.length > 1;
   const isSearchActive = searchOpen || query.length > 0;
 
   const renderCard = (pane: PaneInfo) => {
     const tab = tabsById.get(pane.tab_id);
+    const ws = workspacesById.get(pane.workspace_id);
+    const wsLabel = ws ? ws.label || `Workspace ${ws.number}` : '';
     const agent = getAgentMeta(pane);
     const status = getStatusMeta(pane.agent_status);
     const display = getPaneDisplayInfo(pane, tab);
     const folder = basenamePath(pane.cwd);
     const preview = previews[pane.pane_id]?.trim();
+    const lastUsedTs = paneActivity?.[pane.pane_id] ?? 0;
+    const relativeTime = lastUsedTs > 0 ? formatRelativeTime(lastUsedTs) : '';
     const isSelected = pane.pane_id === selectedPaneId;
     const isArchivedView = filter === 'archived';
 
@@ -538,7 +634,7 @@ export function SessionList({
           </div>
         </div>
 
-        {/* Metadata Pills: Agent + Folder + Tab Number */}
+        {/* Metadata Pills: Agent + Folder + Workspace Pill (Flat Recent) + Tab Number + Relative Time */}
         <div className="flex flex-wrap items-center gap-1.5">
           <span
             className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold tracking-wide ${agent.badgeClass}`}
@@ -551,9 +647,23 @@ export function SessionList({
               <span className="truncate">{folder}</span>
             </span>
           )}
+          {showFlatWorkspacePill && wsLabel && (
+            <span className="inline-flex max-w-[120px] items-center gap-1 rounded-md border border-violet-400/15 bg-violet-500/[0.08] px-1.5 py-0.5 text-[10.5px] font-medium text-violet-300/85">
+              <Layers className="h-2.5 w-2.5 shrink-0 text-violet-400/75" />
+              <span className="truncate">{wsLabel}</span>
+            </span>
+          )}
           {tab?.number !== undefined && (
             <span className="rounded-md bg-white/[0.03] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500">
               #{tab.number}
+            </span>
+          )}
+          {relativeTime && (
+            <span
+              title={new Date(lastUsedTs).toLocaleString()}
+              className="ml-auto shrink-0 text-[10.5px] text-zinc-500"
+            >
+              {relativeTime}
             </span>
           )}
         </div>
@@ -972,6 +1082,37 @@ export function SessionList({
                 )}
               </button>
             )}
+
+            {/* Flat Recent vs Grouped by Workspace Toggle */}
+            {selectedWorkspaceId === 'all' && workspaces.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setGroupByWorkspace((v) => !v)}
+                aria-pressed={groupByWorkspace}
+                title={
+                  groupByWorkspace
+                    ? 'Grouped by workspace — tap for flat Recent ranking'
+                    : 'Sorted by recent activity — tap to group by workspace'
+                }
+                className={`ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-all active:scale-95 ${
+                  groupByWorkspace
+                    ? 'border-violet-400/35 bg-violet-500/15 text-violet-200'
+                    : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                }`}
+              >
+                {groupByWorkspace ? (
+                  <>
+                    <Layers className="h-3 w-3 shrink-0" />
+                    <span>Grouped</span>
+                  </>
+                ) : (
+                  <>
+                    <Clock className="h-3 w-3 shrink-0" />
+                    <span>Recent</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </header>
 
@@ -1029,8 +1170,8 @@ export function SessionList({
             </button>
           )}
 
-          {/* Workspace Groups or Flat Cards (when single workspace tab selected) */}
-          {groupedWorkspaces.length > 0 ? (
+          {/* Workspace Groups or Flat Recent Cards */}
+          {sortedFilteredPanes.length > 0 ? (
             showGroupHeaders ? (
               <div className="space-y-4">
                 {groupedWorkspaces.map((section) => {
@@ -1084,7 +1225,7 @@ export function SessionList({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {filteredPanes.map((pane) => renderCard(pane))}
+                {sortedFilteredPanes.map((pane) => renderCard(pane))}
               </div>
             )
           ) : machineConnecting && !snapshot ? (
