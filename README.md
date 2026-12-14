@@ -1,32 +1,111 @@
-# herdr-mobile
+<div align="center">
+  <img src="web/public/icon.svg" width="76" height="76" alt="herdr-mobile icon" />
+  <h1>herdr-mobile</h1>
+  <p><strong>Claude Mobile &amp; Codex Mobile for your local coding agents.</strong></p>
+  <p>
+    Control <strong>Claude Code</strong>, <strong>Codex CLI</strong>, <strong>Copilot CLI</strong>, and local/remote <strong>Shells</strong> from your iPhone, iPad, or any browser — powered by <a href="https://herdr.dev/">Herdr</a> and a private, persistent Microsoft DevTunnel.
+  </p>
 
-Mobile-first PWA & web terminal for **[Herdr](https://herdr.dev/)** — brings a **Claude Mobile / Codex Mobile** experience to your local coding agents from iPhone, iPad, or any browser over a persistent Microsoft DevTunnel.
+  <p>
+    <a href="https://www.npmjs.com/package/herdr-mobile"><img src="https://img.shields.io/npm/v/herdr-mobile?color=10b981&label=npm" alt="npm version" /></a>
+    <a href="https://www.npmjs.com/package/herdr-mobile"><img src="https://img.shields.io/npm/dm/herdr-mobile?color=8b5cf6" alt="npm downloads" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white" alt="Node 20+" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-52525b" alt="Platforms" />
+  </p>
 
-<p align="center">
-  <img src="docs/screenshots/mobile-home.png" width="240" alt="Mobile Home Feed" />
-  <img src="docs/screenshots/mobile-chat.png" width="240" alt="Mobile Chat with Inline Images" />
-  <img src="docs/screenshots/mobile-new-session.png" width="240" alt="Mobile New Session Sheet" />
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/desktop.png" width="760" alt="Desktop Master-Detail View" />
-</p>
-
-## Highlights
-- **Claude & Codex Mobile Chat** — reads local Claude/Codex JSONL transcripts directly (user bubbles, Markdown, code copy cards, collapsible tool calls) without scrolling your PC terminal
-- **Inline Image Rendering & Upload** — renders Copilot CLI / agent-generated images inline with a tap-to-zoom lightbox, and lets you upload phone screenshots directly into prompts
-- **3 View Modes** — **Chat** (mobile default), **Term** (live single-pane ANSI with `Fit`/`Wide` scroll), and **TUI** (real ConPTY `herdr` TUI & `Shell` with native mobile command bar)
-- **1-Tap Session Launcher** — create tabs/workspaces and launch Claude Code, Codex CLI, Copilot CLI, or Shell in any repo folder from your phone
-- **Multi-Machine SSH Support** — automatically discovers saved Herdr SSH machines (e.g. `Local` + remote GPU/Linux servers) with a 1-tap switcher powered by persistent SSH socket forwarding
-- **iOS Lock-Screen Push Notifications (Opt-In)** — built-in VAPID Web Push for iOS 16.4+ Home Screen PWAs & desktop browsers with user-controlled toggles for `blocked` (needs approval) and `done` (task finished) alerts, plus tap-to-open deep linking
-- **Persistent DevTunnel + iPhone PWA** — saves your tunnel ID in `~/.herdr-web/tunnel.json` so your HTTPS URL and iPhone Home Screen shortcut stay the same across restarts
-
-## Install & Run
-
-**Prerequisites:** [Node.js 20+](https://nodejs.org/), [Herdr](https://herdr.dev/) running locally, and [Microsoft Dev Tunnels CLI](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started) (`devtunnel user login`).
+  <p>
+    <a href="#-quick-start">Quick Start</a> ·
+    <a href="#-features">Features</a> ·
+    <a href="#-why-herdr-mobile">Why herdr-mobile?</a> ·
+    <a href="#-iphone-pwa--push-notifications">iPhone PWA &amp; Push</a> ·
+    <a href="#-security--privacy">Security</a> ·
+    <a href="#%EF%B8%8F-cli-options">CLI</a>
+  </p>
+</div>
 
 ```bash
-# Run instantly with npx
+npx herdr-mobile --tunnel
+```
+
+<p align="center">
+  <img src="docs/screenshots/mobile-home.png" width="248" alt="Mobile Home Feed with Multi-Machine Switcher, Workspace Tabs, and Recent Ranking" />
+  <img src="docs/screenshots/mobile-chat.png" width="248" alt="Mobile Chat with Diff Highlighting, Callouts, Collapsible Tools, and Inline Charts" />
+  <img src="docs/screenshots/mobile-new-session.png" width="248" alt="Mobile 1-Tap Session Launcher" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop.png" width="768" alt="Desktop Master-Detail Cockpit" />
+</p>
+
+---
+
+## ✨ Why `herdr-mobile`?
+
+You kick off 5 coding agents across your Windows workstation and remote Linux GPU box, step away for coffee, and one blocks waiting for `Approve` — or finishes and needs your next instruction. Reading a 120-column raw TUI over mobile SSH is painful, and official cloud apps lock you into a single vendor.
+
+**`herdr-mobile` gives you a native mobile chat & terminal cockpit for every local agent you already run — with zero VPS, zero third-party relay, and zero cloud lock-in.**
+
+| Capability | **herdr-mobile** | Official Cloud Mobile Apps | Raw SSH / `ttyd` |
+|---|:---:|:---:|:---:|
+| **Multi-Agent Unified** (Claude + Codex + Copilot + Shell) | ✅ | ❌ Single vendor | ⚠️ Raw TUI only |
+| **Structured Mobile Chat** (Markdown, Diffs, Collapsible Tools) | ✅ | ✅ | ❌ |
+| **Chat + ANSI Term + Real PTY TUI** in one app | ✅ | ❌ Chat only | ❌ Terminal only |
+| **First-Class Windows** (Named Pipe + ConPTY) & macOS/Linux | ✅ | ☁️ Cloud only | ⚠️ Needs SSH/tmux |
+| **Local + Remote SSH Machines** (`Local` ↔ `gpu-box`) | ✅ 1-tap | ❌ | ✅ |
+| **Free iOS Lock-Screen Push** (no Apple Dev fee) | ✅ VAPID PWA | ✅ Native App | ❌ |
+| **Zero-Config Private HTTPS Tunnel** | ✅ DevTunnel | ☁️ Cloud | ❌ Needs Tailscale/VPS |
+
+---
+
+## 🚀 Features
+
+### 💬 Native Mobile Chat for Claude Code, Codex CLI & Copilot CLI
+- Reads local structured transcripts directly (**Claude** `~/.claude/projects`, **Codex** `~/.codex/sessions` with `cwd` auto-matching, **Copilot CLI** `~/.copilot/session-state/*/events.jsonl`) with **zero synthetic scrolling** on your desktop terminal.
+- Full **CommonMark + GFM Markdown**: **40+ language syntax highlighting**, GitHub-style **Diff** cards, `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts, task checkboxes, aligned tables, and `$$` **KaTeX** math.
+- Collapsible **Thought Process** & **Tool Call** pills (`Read`, `Bash`, `Edit`, MCP tools) with 1-tap copy.
+- **Branded Welcome Canvas** for newly created agents with 4 one-tap starter prompts — no raw shell/ASCII startup clutter.
+
+### 🗂️ Built for Managing 10+ Concurrent Sessions
+- **Recent-First Ranking** (default) sorted by each session's **last real message**, with relative timestamps (`1m ago`, `2h ago`) and a 1-tap `Recent` / `Grouped` toggle.
+- **Two-Tier Filtering**: prominent **Workspace tabs** (with live `blocked` / `working` status dots) + vivid status filters (`All`, `Needs Input`, `Active`, `Done`, `Archived`).
+- **Long-Press Action Sheet** (mobile long-press / desktop right-click or `...`):
+  - **Archive / Restore** — declutters your feed without killing the terminal, with a 4s **Undo** toast and **automatic restore** if an archived agent becomes `blocked`.
+  - **Rename** — calls Herdr's native `tab.rename` / `pane.rename` live.
+  - **Focus on Desktop** & **2-Tap Confirmed Close**.
+
+### ⌨️ 3 Seamless View Modes + Real Mobile IME Support
+- **Chat** — clean mobile reading & approval experience (default on phones).
+- **Term** — live single-pane ANSI output with mobile `A-/A+` and `Fit` / `Wide` horizontal scroll.
+- **TUI** — real ConPTY / PTY `herdr` TUI & `Shell` (`ttyd`-style) over `/ws/pty`.
+- **Mobile IME First**: tapping the terminal on touch devices focuses a native 16px composer (no iOS Safari zoom, full CJK Pinyin / predictive IME support) with **`Cmd` (line)** and **`Live` (real-time keystrokes + Backspace)** modes for interactive CLIs like `vim` or `sudo`.
+
+### 🖼️ Bidirectional Images
+- Automatically detects and renders **Copilot CLI / agent-generated images & charts** inline with a full-screen tap-to-zoom lightbox (supports local paths, HTTPS URLs, and iTerm2 OSC 1337 / Kitty inline images).
+- Tap **`+`** or paste directly into the composer to **upload iPhone screenshots** into your agent's prompt.
+
+### 🖥️ Multi-Machine SSH + Self-Healing DevTunnel
+- Automatically discovers saved Herdr SSH machines (`herdr machine list --json`) and bridges them via persistent localhost SSH socket forwarding — switch between **`Local`** and remote **`gpu-box`** in 1 tap.
+- Saves your persistent DevTunnel ID in `~/.herdr-web/tunnel.json` (same HTTPS URL across restarts) and runs an automatic **2-minute keepalive watchdog** that detects sleep/network disconnects (`hostConnections === 0`) and reconnects automatically.
+
+### 🔔 Opt-In iOS 16.4+ Lock-Screen Push Notifications
+- Built-in **VAPID Web Push** with user-controlled toggles for **`Agent needs input (blocked)`** and **`Task finishes (done)`**, plus a 1-tap **Send Test Notification** button.
+- **Smart Foreground Suppression**: never spams your phone while the app is open on screen; notifies immediately when locked or backgrounded.
+- **Tap-to-Open Deep Linking**: tapping a lock-screen alert opens the exact `machine` + `session`.
+
+---
+
+## ⚡ Quick Start
+
+### Prerequisites
+- **[Node.js 20+](https://nodejs.org/)**
+- **[Herdr](https://herdr.dev/)** running locally
+- **[Microsoft Dev Tunnels CLI](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started)** *(only needed for `--tunnel` remote access — sign in once with `devtunnel user login` or `devtunnel user login -g` for GitHub)*
+
+### 1. Launch with one command
+
+```bash
+# Run instantly via npx (no clone or build required)
 npx herdr-mobile --tunnel
 
 # Or install globally
@@ -34,9 +113,58 @@ npm install -g herdr-mobile
 herdr-mobile --tunnel
 ```
 
-Scan the printed QR code on your iPhone → Safari Share → **Add to Home Screen**.
+Prefer local-only access without a tunnel?
 
-### From Source (Development)
+```bash
+npx herdr-mobile
+# Opens at http://127.0.0.1:7681
+```
+
+### 2. Open on your iPhone
+1. Scan the terminal QR code with your iPhone camera (sign in once with your Microsoft or GitHub account).
+2. In Safari, tap **Share → Add to Home Screen** to install as a full-screen iOS PWA.
+
+---
+
+## 📱 iPhone PWA & Push Notifications
+
+1. Open **Herdr** from your **Home Screen icon** (required by iOS 16.4+ for Web Push).
+2. Tap the **Bell icon** in the top bar (or `...` → **Notifications** inside any session).
+3. Turn on **Push Notifications**, allow iOS permissions, pick your triggers (`blocked` / `done`), and hit **Send Test Notification**.
+
+---
+
+## 🔒 Security & Privacy
+
+> [!NOTE]
+> **Local-first by default.** Your code, transcripts, and terminal streams never pass through any third-party app server.
+
+- **Private by default**: `--tunnel` creates a **private** Microsoft DevTunnel (`Access control: {}`) that returns `401 Unauthorized` to anyone not authenticated as your account. Never pass `--public` without `--token`.
+- **Loopback binding**: the local server binds strictly to `127.0.0.1:7681` unless you explicitly set `--host 0.0.0.0`.
+- **Optional second lock**: pass `--token <secret>` (or `HERDR_WEB_TOKEN`) to require a bearer/cookie passphrase on top of DevTunnel authentication.
+
+---
+
+## ⚙️ CLI Options
+
+```bash
+herdr-mobile [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--tunnel` | `false` | Start persistent private Microsoft DevTunnel + print QR code |
+| `--port`, `-p <port>` | `7681` | HTTP & WebSocket port (`PORT` env var) |
+| `--host <host>` | `127.0.0.1` | Bind host (`HOST` env var) |
+| `--token <secret>` | *(none)* | Optional bearer / `HttpOnly` cookie auth token (`HERDR_WEB_TOKEN`) |
+| `--tunnel-id <id>` | *(auto)* | Pin a specific DevTunnel ID (`HERDR_TUNNEL_ID`) |
+| `--public` | `false` | Allow anonymous DevTunnel access (pair with `--token`) |
+| `--session <name>` | *(default)* | Target a specific named Herdr session (`HERDR_SESSION`) |
+| `--socket <path>` | *(auto)* | Override Herdr socket / Windows Named Pipe path |
+| `--version`, `-v` | — | Print installed version |
+
+<details>
+<summary><strong>🛠️ From Source &amp; Development</strong></summary>
 
 ```bash
 git clone https://github.com/ASLONGAS/herdr-mobile.git
@@ -46,18 +174,25 @@ npm run build
 npm run start:tunnel
 ```
 
-## Commands
-
-| Command | Description |
+| Script | Description |
 |---|---|
-| `npm run start:tunnel` | Start server (`:7681`) + persistent private HTTPS DevTunnel + QR code |
-| `npm start` | Start local server only (`http://127.0.0.1:7681`) |
-| `npm run tunnel` | Keep the persistent DevTunnel running in its own terminal during restarts |
+| `npm run start:tunnel` | Start production server (`:7681`) + persistent private DevTunnel |
+| `npm start` | Start local production server (`http://127.0.0.1:7681`) |
+| `npm run tunnel` | Keep the persistent DevTunnel alive in a separate terminal during restarts |
 | `npm run dev` | Hot-reload dev mode (`:7681` API/WS + `:5173` Vite UI) |
-| `npm test` | Run server unit/integration tests + frontend typecheck |
+| `npm test` | Run server unit/integration test suite (25 tests) + frontend TypeScript check |
 
-## CLI Options
+**Persisted local state** (stored locally in `~/.herdr-web/`):
+- `tunnel.json` — persistent DevTunnel ID
+- `push.json` — generated VAPID keys & per-device push preferences
+- `archived.json` — per-machine archived pane IDs
 
-```bash
-herdr-mobile --port 7681 --tunnel [--tunnel-id <id>] [--public] [--token <secret>] [--session <name>]
-```
+</details>
+
+---
+
+## 📄 License
+
+[MIT](LICENSE) © [ASLONGAS](https://github.com/ASLONGAS)
+
+If `herdr-mobile` saves you trips back to your desk, consider giving the repo a ⭐ on GitHub!
