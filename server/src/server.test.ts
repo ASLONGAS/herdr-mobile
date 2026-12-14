@@ -20,6 +20,7 @@ import {
   parseClaudeJsonlContent,
   readClaudeTranscript,
   readCodexTranscript,
+  readPaneTranscript,
 } from './transcript-reader.js';
 import {
   TunnelManager,
@@ -1534,6 +1535,308 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
         assert.equal(wsChat.lastPreview, 'All checks completed cleanly!');
       } finally {
         ws?.close();
+        await app.close();
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('parses Copilot CLI events.jsonl via readPaneTranscript with memory skip, tools, reasoning, and turn_end', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-copilot-test-'));
+    const copilotSessionStateDir = path.join(tmpRoot, 'copilot-session-state');
+    const sessionId = 'copilot-sess-42';
+    const sessionDir = path.join(copilotSessionStateDir, sessionId);
+    await fs.promises.mkdir(sessionDir, { recursive: true });
+
+    try {
+      const events = [
+        JSON.stringify({
+          type: 'session.start',
+          id: 'ev-start',
+          timestamp: '2026-12-12T09:00:00Z',
+          data: { context: { cwd: 'Q:\\src\\DemoApp' } },
+        }),
+        JSON.stringify({
+          type: 'user.message',
+          id: 'ev-mem',
+          timestamp: '2026-12-12T09:00:01Z',
+          data: { source: 'memory', content: 'Stored memory note that must be skipped' },
+        }),
+        JSON.stringify({
+          type: 'user.message',
+          id: 'ev-u1',
+          timestamp: '2026-12-12T09:00:02Z',
+          data: { messageId: 'm-u1', content: 'Check build status and inspect package.json' },
+        }),
+        JSON.stringify({
+          type: 'assistant.message',
+          id: 'ev-a1',
+          timestamp: '2026-12-12T09:00:03Z',
+          data: {
+            model: 'gpt-5',
+            reasoningText: 'First inspect package.json and run the build.',
+            content: 'Inspecting project files now.',
+            toolRequests: [
+              {
+                toolCallId: 'tc-read',
+                name: 'view',
+                arguments: { path: 'Q:\\src\\DemoApp\\package.json' },
+              },
+              {
+                toolCallId: 'tc-hanging',
+                name: 'bash',
+                arguments: { command: 'npm run lint' },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'tool.execution_start',
+          id: 'ev-ts1',
+          timestamp: '2026-12-12T09:00:04Z',
+          data: {
+            toolCallId: 'tc-read',
+            toolName: 'view',
+            toolTitle: 'View package.json',
+          },
+        }),
+        JSON.stringify({
+          type: 'tool.execution_complete',
+          id: 'ev-tc1',
+          timestamp: '2026-12-12T09:00:05Z',
+          data: {
+            toolCallId: 'tc-read',
+            success: true,
+            result: { content: '{"name":"demo-app"}' },
+          },
+        }),
+        JSON.stringify({
+          type: 'tool.execution_start',
+          id: 'ev-ts2',
+          timestamp: '2026-12-12T09:00:06Z',
+          data: {
+            toolCallId: 'tc-extra',
+            toolName: 'bash',
+            toolTitle: 'Run build script',
+            arguments: { command: 'npm run build' },
+          },
+        }),
+        JSON.stringify({
+          type: 'tool.execution_complete',
+          id: 'ev-tc2',
+          timestamp: '2026-12-12T09:00:07Z',
+          data: {
+            toolCallId: 'tc-extra',
+            success: false,
+            result: 'Build exited with code 1',
+          },
+        }),
+        // Sequential assistant message within the same turn (including duplicate text guard)
+        JSON.stringify({
+          type: 'assistant.message',
+          id: 'ev-a2',
+          timestamp: '2026-12-12T09:00:08Z',
+          data: {
+            model: 'gpt-5',
+            content: 'Inspecting project files now.',
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant.message',
+          id: 'ev-a3',
+          timestamp: '2026-12-12T09:00:09Z',
+          data: {
+            model: 'gpt-5',
+            content: 'Found one build issue in **demo-app**.',
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant.turn_end',
+          id: 'ev-end',
+          timestamp: '2026-12-12T09:00:10Z',
+          data: {},
+        }),
+      ];
+      await fs.promises.writeFile(
+        path.join(sessionDir, 'events.jsonl'),
+        events.join('\n') + '\n',
+      );
+
+      const chat = await readPaneTranscript(
+        {
+          pane_id: 'pane-copilot-1',
+          agent: 'copilot',
+          cwd: 'Q:\\src\\DemoApp',
+          agent_session: { agent: 'copilot', kind: 'id', value: sessionId },
+        },
+        { copilotSessionStateDir },
+      );
+
+      assert.ok(chat);
+      assert.equal(chat.source, 'copilot');
+      assert.equal(chat.sessionId, sessionId);
+      assert.equal(chat.messages.length, 2);
+
+      assert.equal(chat.messages[0].role, 'user');
+      assert.equal(chat.messages[0].text, 'Check build status and inspect package.json');
+
+      const assistant = chat.messages[1];
+      assert.equal(assistant.role, 'assistant');
+      assert.equal(assistant.model, 'gpt-5');
+      assert.equal(assistant.thinking, 'First inspect package.json and run the build.');
+      assert.equal(
+        assistant.text,
+        'Inspecting project files now.\n\nFound one build issue in **demo-app**.',
+      );
+      assert.equal(assistant.tools?.length, 3);
+      assert.equal(assistant.tools?.[0].id, 'tc-read');
+      assert.equal(assistant.tools?.[0].summary, 'View package.json');
+      assert.equal(assistant.tools?.[0].status, 'done');
+      assert.equal(assistant.tools?.[0].output, '{"name":"demo-app"}');
+      // Marked 'done' by assistant.turn_end so completed turns never stay 'running'
+      assert.equal(assistant.tools?.[1].id, 'tc-hanging');
+      assert.equal(assistant.tools?.[1].status, 'done');
+      assert.equal(assistant.tools?.[2].id, 'tc-extra');
+      assert.equal(assistant.tools?.[2].summary, 'Run build script');
+      assert.equal(assistant.tools?.[2].status, 'error');
+      assert.equal(assistant.tools?.[2].output, 'Build exited with code 1');
+      assert.equal(
+        chat.lastPreview,
+        'Inspecting project files now. Found one build issue in demo-app.',
+      );
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('discovers Codex rollout by cwd when agent_session is missing and guards brand-new welcome banners', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-cwd-test-'));
+    const codexSessionsDir = path.join(tmpRoot, 'codex-sessions');
+    const dayDir = path.join(codexSessionsDir, '2026', '12', '14');
+    await fs.promises.mkdir(dayDir, { recursive: true });
+
+    const targetCwd = 'Q:\\src\\DemoRepo';
+    const rolloutPath = path.join(dayDir, 'rollout-2026-12-14T10-00-00-cwd-sess-1.jsonl');
+
+    try {
+      const codexLines = [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: '2026-12-14T10:00:00Z',
+          payload: { id: 'cwd-sess-1', cwd: 'Q:/src/DemoRepo/' },
+        }),
+        JSON.stringify({
+          type: 'turn_context',
+          timestamp: '2026-12-14T10:00:01Z',
+          payload: { model: 'gpt-5.4' },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-14T10:00:02Z',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: '<tools>available tools</tools>' },
+              { type: 'input_text', text: 'hi' },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-14T10:00:03Z',
+          payload: {
+            type: 'reasoning',
+            id: 'rs-1',
+            summary: [{ type: 'summary_text', text: 'Greeting the user briefly.' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-14T10:00:04Z',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Hello! How can I help today?' }],
+          },
+        }),
+      ];
+      await fs.promises.writeFile(rolloutPath, codexLines.join('\n') + '\n');
+
+      const codexPane = {
+        pane_id: 'pane-codex-nosess',
+        agent: 'codex',
+        cwd: targetCwd,
+      };
+
+      // 1. Active visible screen with user prompt `› hi` attaches the matching recent rollout
+      const activeChat = await readPaneTranscript(codexPane, {
+        codexSessionsDir,
+        visibleText: '› hi\n• Hello! How can I help today?\n',
+      });
+      assert.ok(activeChat);
+      assert.equal(activeChat.source, 'codex');
+      assert.equal(activeChat.messages.length, 2);
+      assert.equal(activeChat.messages[0].text, 'hi');
+      assert.equal(activeChat.messages[1].thinking, 'Greeting the user briefly.');
+      assert.equal(activeChat.messages[1].text, 'Hello! How can I help today?');
+      assert.equal(activeChat.lastPreview, 'Hello! How can I help today?');
+
+      // 2. Brand-new empty Codex welcome banner returns null (prevents stale chat leakage)
+      const freshBanner = [
+        '╭────────────────────────────────────────────╮',
+        '│ >_ OpenAI Codex (v0.114.0)                 │',
+        '│ model:     gpt-5.4 high   /model to change │',
+        '│ directory: Q:\\src\\DemoRepo                │',
+        '╰────────────────────────────────────────────╯',
+        'Update available! 0.114.0 -> 0.115.0',
+        'See full release notes: https://example.com/releases',
+        'Run powershell -c "npm i -g @openai/codex"',
+        '› ',
+        'gpt-5.4 high · 100% left · Q:\\src\\DemoRepo',
+      ].join('\n');
+
+      const freshChat = await readPaneTranscript(codexPane, {
+        codexSessionsDir,
+        visibleText: freshBanner,
+      });
+      assert.equal(freshChat, null);
+
+      // 3. Server /api/snapshot preview also returns '' for fresh Codex banner (no banner noise or stale chat)
+      const mock = new MockHerdrClient();
+      mock.snapshot.panes = [
+        {
+          pane_id: 'pane-codex-fresh',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-1',
+          title: 'Codex',
+          agent: 'codex',
+          cwd: targetCwd,
+        },
+      ];
+      mock.snapshot.agents = [
+        { id: 'ag-codex', pane_id: 'pane-codex-fresh', kind: 'codex', status: 'idle' },
+      ];
+      mock.paneContent = {
+        'pane-codex-fresh': { ansi: freshBanner, clean: freshBanner },
+      };
+
+      const app = createAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        transcriptReaderOptions: { codexSessionsDir },
+      });
+      const { port } = await app.start();
+      try {
+        const snapRes = await fetch(`http://127.0.0.1:${port}/api/snapshot`);
+        assert.equal(snapRes.status, 200);
+        const snapBody = (await snapRes.json()) as { previews: Record<string, string> };
+        assert.equal(snapBody.previews['pane-codex-fresh'], '');
+      } finally {
         await app.close();
       }
     } finally {

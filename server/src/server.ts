@@ -226,13 +226,18 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
   });
 }
 
+const PREVIEW_DIVIDER_RE =
+  /^[\s─━│┃┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬╭╮╰╯▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟▔▕\-_=~.*•·|/\\+`'"^]+$/;
+
 const PREVIEW_CHROME_RE =
   /^(?:[▸►>]+\s*)?(?:bypass permissions|accept edits|plan mode|shift\+tab to cycle|\[OMC#|ctx:\[|branch:|esc to interrupt|[❯›>]\s*$|\|\s*$)/i;
+
+const PREVIEW_BANNER_NOISE_RE =
+  /update available!|see full release notes|openai codex \(v|\bcopilot v|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|^\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S/i;
 
 function extractPreviewLine(text: string): string {
   const cleaned = stripAnsi(text).replace(/\r/g, '');
   const lines = cleaned.split('\n');
-  let fallback = '';
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]
@@ -241,19 +246,34 @@ function extractPreviewLine(text: string): string {
       .replace(/\s+/g, ' ')
       .trim();
     if (!line) continue;
-    // Skip lines made exclusively of box-drawing/punctuation dividers
-    if (/^[\s─━│┃┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬\-_=~.*•·|]+$/.test(line)) {
+    // Skip lines made exclusively of box-drawing/block/punctuation dividers
+    if (PREVIEW_DIVIDER_RE.test(line)) {
       continue;
     }
-    if (!fallback) fallback = line;
-    // Skip Claude/Codex/OMC bottom footer chrome so card previews show real work
-    if (PREVIEW_CHROME_RE.test(line) || line.includes('shift+tab to cycle') || line.includes('ctx:[')) {
+    // Skip Claude/Codex/Copilot/OMC footer chrome and CLI startup banner noise
+    if (PREVIEW_CHROME_RE.test(line) || PREVIEW_BANNER_NOISE_RE.test(line)) {
       continue;
     }
     return line.length > 140 ? line.slice(0, 139) + '…' : line;
   }
 
-  return fallback.length > 140 ? fallback.slice(0, 139) + '…' : fallback;
+  return '';
+}
+
+function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
+  if (!pane) return false;
+  const sessionValue =
+    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+  if (sessionValue) return false;
+  const agentName = (
+    (typeof pane.agent_session?.agent === 'string' && pane.agent_session.agent) ||
+    (typeof pane.agent === 'string' && pane.agent) ||
+    (typeof pane.display_agent === 'string' && pane.display_agent) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  return agentName.includes('codex') || agentName.includes('copilot');
 }
 
 function isAgentPromptFallbackError(err: unknown): boolean {
@@ -550,10 +570,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   async function readTranscriptForMachine(
     machine: MachineEntry,
     pane: HerdrPane | undefined,
+    visibleText?: string,
   ): Promise<ChatTranscript | null> {
     if (!pane) return null;
     if (machine.isLocal) {
-      return readPaneTranscript(pane, transcriptReaderOptions);
+      const opts: TranscriptReaderOptions = {
+        ...transcriptReaderOptions,
+        ...(visibleText !== undefined ? { visibleText } : {}),
+      };
+      return readPaneTranscript(pane, opts);
     }
     if (machine.target && !machine.isCustomClient) {
       return readRemotePaneTranscript(machine.target, pane);
@@ -635,10 +660,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const paneId = pane.pane_id ?? pane.id;
           if (!paneId) continue;
           try {
-            const chatTranscript = await readTranscriptForMachine(machine, pane);
-            if (chatTranscript && chatTranscript.lastPreview) {
-              nextPreviews[paneId] = chatTranscript.lastPreview;
-              continue;
+            const needsVisibleForTranscript = isCodexOrCopilotWithoutSession(pane);
+            if (!needsVisibleForTranscript) {
+              const chatTranscript = await readTranscriptForMachine(machine, pane);
+              if (chatTranscript && chatTranscript.lastPreview) {
+                nextPreviews[paneId] = chatTranscript.lastPreview;
+                continue;
+              }
             }
             // Use 'visible' (never 'recent' with lines) so background preview
             // refreshes never trigger Herdr's alternate-screen synthetic scrolling.
@@ -647,6 +675,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               format: 'text',
               strip_ansi: true,
             });
+            if (needsVisibleForTranscript) {
+              const chatTranscript = await readTranscriptForMachine(machine, pane, text);
+              if (chatTranscript && chatTranscript.lastPreview) {
+                nextPreviews[paneId] = chatTranscript.lastPreview;
+                continue;
+              }
+            }
             nextPreviews[paneId] = extractPreviewLine(text);
           } catch {
             if (mState.cachedPreviews[paneId] !== undefined) {
@@ -911,7 +946,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       // strictly from the in-memory viewport and NEVER synthetically scrolls the
       // user's live PC alternate-screen pane up and down. Full Claude/Codex chat
       // history is read directly from JSONL transcripts via readTranscriptForMachine.
-      const [ansi, clean, chat] = await Promise.all([
+      const [ansi, clean] = await Promise.all([
         client.readPane(state.paneId, {
           source: 'visible',
           format: 'ansi',
@@ -922,8 +957,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           format: 'text',
           strip_ansi: true,
         }),
-        readTranscriptForMachine(machine, pane),
       ]);
+      const chat = await readTranscriptForMachine(machine, pane, clean);
 
       if (state.disposed) return;
 
@@ -2034,7 +2069,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               // Ignore snapshot refresh failure
             }
           }
-          const chat = await readTranscriptForMachine(machine, pane);
+          let visibleText: string | undefined;
+          if (isCodexOrCopilotWithoutSession(pane)) {
+            try {
+              visibleText = await client.readPane(paneId, {
+                source: 'visible',
+                format: 'text',
+                strip_ansi: true,
+              });
+            } catch {
+              // Ignore pane read failure
+            }
+          }
+          const chat = await readTranscriptForMachine(machine, pane, visibleText);
           sendJson(res, 200, { chat });
           return;
         }

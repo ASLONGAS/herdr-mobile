@@ -181,7 +181,7 @@ export interface ChatMessage {
 }
 
 export interface ChatTranscript {
-  source: 'claude' | 'codex';
+  source: 'claude' | 'codex' | 'copilot';
   sessionId: string;
   messages: ChatMessage[];
   lastPreview: string;

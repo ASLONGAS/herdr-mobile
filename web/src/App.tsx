@@ -74,7 +74,8 @@ function serializeChatForImageScan(chat: ChatTranscript | null | undefined): str
 
 function formatTranscriptForCopy(chat: ChatTranscript | null | undefined, cleanText: string): string {
   if (chat && chat.messages.length > 0) {
-    const label = chat.source === 'claude' ? 'Claude' : 'Codex';
+    const label =
+      chat.source === 'claude' ? 'Claude' : chat.source === 'codex' ? 'Codex' : 'Copilot';
     return chat.messages
       .map((m) => {
         const speaker = m.role === 'user' ? 'You' : label;
@@ -1151,6 +1152,8 @@ export function App() {
                 updatedAt={activeOutput?.ts}
                 detectedImages={detectedImages}
                 onOpenImage={handleOpenImage}
+                onQuickPrompt={(text) => void handleSendPrompt(text)}
+                onSwitchToTerm={() => setViewMode('terminal')}
               />
             ) : (
               <PaneTerminalView

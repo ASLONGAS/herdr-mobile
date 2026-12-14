@@ -25,7 +25,7 @@ export interface ChatMessage {
 }
 
 export interface ChatTranscript {
-  source: 'claude' | 'codex';
+  source: 'claude' | 'codex' | 'copilot';
   sessionId: string;
   messages: ChatMessage[];
   lastPreview: string;
@@ -35,6 +35,8 @@ export interface ChatTranscript {
 export interface TranscriptReaderOptions {
   claudeProjectsDir?: string;
   codexSessionsDir?: string;
+  copilotSessionStateDir?: string;
+  visibleText?: string;
 }
 
 const MAX_MESSAGES = 80;
@@ -73,6 +75,12 @@ interface CachedFileTitles {
   titles: Set<string>;
 }
 
+interface CachedHeadCwd {
+  mtimeMs: number;
+  size: number;
+  cwd: string | null;
+}
+
 const GENERIC_CLAUDE_TITLES = new Set([
   'claude',
   'claude code',
@@ -95,11 +103,16 @@ const codexPathCache = new Map<string, string>();
 const transcriptCache = new Map<string, CachedTranscriptEntry>();
 const fileTitleCache = new Map<string, CachedFileTitles>();
 const titleLookupCache = new Map<string, { filePath: string | null; checkedAt: number }>();
+const sessionHeadCwdCache = new Map<string, CachedHeadCwd>();
 const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
 const remoteTranscriptInFlight = new Map<string, Promise<ChatTranscript | null>>();
 
 const TITLE_LOOKUP_TTL_MS = 3000;
 const REMOTE_TRANSCRIPT_TTL_MS = 4000;
+const CWD_FALLBACK_MAX_AGE_MS = 12 * 3600 * 1000;
+const MAX_CODEX_CWD_CANDIDATES = 35;
+const MAX_COPILOT_CWD_CANDIDATES = 20;
+const MAX_VISIBLE_MATCH_CANDIDATES = 5;
 
 function normalizeClaudePaneTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -254,7 +267,42 @@ export function clearTranscriptCaches(): void {
   transcriptCache.clear();
   fileTitleCache.clear();
   titleLookupCache.clear();
+  sessionHeadCwdCache.clear();
   remoteTranscriptCache.clear();
+}
+
+export function normalizeFsPath(p: string): string {
+  const trimmed = p.trim();
+  if (!trimmed) return '';
+  let normalized = trimmed.replace(/[\\/]+/g, '/');
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+export function isFreshCodexScreen(visibleText?: string): boolean {
+  if (!visibleText) return false;
+  const lines = visibleText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/\bWorked for \d+/i.test(line)) {
+      return false;
+    }
+    if (
+      /^\s*•\s+\S/.test(rawLine) &&
+      !/update available|release notes|run powershell|openai codex/i.test(line)
+    ) {
+      return false;
+    }
+    if (/^\s*[›❯>]\s+\S/.test(rawLine)) {
+      if (/>\s*_\s*OpenAI Codex/i.test(line) || /OpenAI Codex/i.test(line)) continue;
+      if (/\bRun\s+powershell\b/i.test(line)) continue;
+      return false;
+    }
+  }
+  return true;
 }
 
 export function encodeClaudeProjectDir(cwd: string): string {
@@ -345,7 +393,13 @@ export function summarizeToolCall(name: string, rawInput: unknown): string {
   const lower = name.toLowerCase();
 
   if (input) {
-    if (lower === 'bash' || lower === 'exec' || lower === 'exec_command' || lower === 'shell_command') {
+    if (
+      lower === 'bash' ||
+      lower === 'exec' ||
+      lower === 'exec_command' ||
+      lower === 'shell_command' ||
+      lower === 'powershell'
+    ) {
       const desc = typeof input.description === 'string' && input.description.trim()
         ? input.description
         : typeof input.command === 'string' && input.command.trim()
@@ -358,6 +412,8 @@ export function summarizeToolCall(name: string, rawInput: unknown): string {
 
     if (
       lower === 'read' ||
+      lower === 'view' ||
+      lower === 'create' ||
       lower === 'edit' ||
       lower === 'write' ||
       lower === 'multiedit' ||
@@ -443,6 +499,9 @@ const CODEX_WRAPPER_PREFIXES = [
   '<collaboration_mode>',
   '<user_instructions>',
   '<system-reminder>',
+  '<tools>',
+  '<multi_agent',
+  '<turn_aborted>',
 ];
 
 function isCodexSystemWrapper(text: string): boolean {
@@ -787,6 +846,44 @@ function parseCodexJsonlContent(
       continue;
     }
 
+    if (payloadType === 'reasoning') {
+      const summaryParts: string[] = [];
+      const summary = payload.summary;
+      if (typeof summary === 'string') {
+        if (summary.trim()) summaryParts.push(summary.trim());
+      } else if (Array.isArray(summary)) {
+        for (const item of summary) {
+          if (typeof item === 'string' && item.trim()) {
+            summaryParts.push(item.trim());
+          } else if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.text === 'string' && rec.text.trim()) {
+              summaryParts.push(rec.text.trim());
+            }
+          }
+        }
+      }
+      const thinkingText = summaryParts.join('\n').trim();
+      if (thinkingText) {
+        if (!currentAssistant) {
+          const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
+          currentAssistant = {
+            id,
+            role: 'assistant',
+            text: '',
+            ...(currentModel ? { model: currentModel } : {}),
+            ...(timestamp ? { timestamp } : {}),
+          };
+          messages.push(currentAssistant);
+        }
+        const combined = currentAssistant.thinking
+          ? `${currentAssistant.thinking}\n${thinkingText}`
+          : thinkingText;
+        currentAssistant.thinking = truncateText(combined, MAX_THINKING_CHARS);
+      }
+      continue;
+    }
+
     if (payloadType === 'custom_tool_call' || payloadType === 'function_call') {
       const callId =
         typeof payload.call_id === 'string' && payload.call_id
@@ -859,6 +956,229 @@ function parseCodexJsonlContent(
 
   return {
     source: 'codex',
+    sessionId,
+    messages: capped,
+    lastPreview,
+    updatedAt,
+  };
+}
+
+export function parseCopilotEventsJsonl(
+  rawContent: string,
+  sessionId: string,
+  updatedAt: number,
+): ChatTranscript {
+  const lines = rawContent.split(/\r?\n/);
+  const messages: ChatMessage[] = [];
+  const toolCallsById = new Map<string, ChatToolCall>();
+  let currentAssistant: ChatMessage | null = null;
+  let seq = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const type = typeof entry.type === 'string' ? entry.type : '';
+    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+    const data =
+      entry.data && typeof entry.data === 'object'
+        ? (entry.data as Record<string, unknown>)
+        : null;
+
+    if (type === 'user.message') {
+      if (!data) continue;
+      if (data.source === 'memory') continue;
+      if (typeof data.content !== 'string') continue;
+      const text = data.content.trim();
+      if (!text) continue;
+      const id =
+        (typeof entry.id === 'string' && entry.id) ||
+        (typeof data.messageId === 'string' && data.messageId) ||
+        `u-${++seq}`;
+      messages.push({
+        id,
+        role: 'user',
+        text,
+        ...(timestamp ? { timestamp } : {}),
+      });
+      currentAssistant = null;
+      continue;
+    }
+
+    if (type === 'assistant.message') {
+      if (!data) continue;
+      const text = typeof data.content === 'string' ? data.content.trim() : '';
+      const model = typeof data.model === 'string' && data.model ? data.model : undefined;
+      const thinking = typeof data.reasoningText === 'string' ? data.reasoningText.trim() : '';
+      const toolRequests = Array.isArray(data.toolRequests) ? data.toolRequests : [];
+
+      if (!text && !thinking && toolRequests.length === 0) {
+        continue;
+      }
+
+      if (!currentAssistant) {
+        const id =
+          (typeof entry.id === 'string' && entry.id) ||
+          (typeof data.messageId === 'string' && data.messageId) ||
+          `a-${++seq}`;
+        currentAssistant = {
+          id,
+          role: 'assistant',
+          text: '',
+          ...(model ? { model } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        };
+        messages.push(currentAssistant);
+      } else {
+        if (model && !currentAssistant.model) currentAssistant.model = model;
+        if (timestamp) currentAssistant.timestamp = timestamp;
+      }
+
+      if (text) {
+        if (!currentAssistant.text) {
+          currentAssistant.text = text;
+        } else {
+          const existingParts = currentAssistant.text.split('\n\n');
+          if (currentAssistant.text !== text && existingParts[existingParts.length - 1] !== text) {
+            currentAssistant.text = `${currentAssistant.text}\n\n${text}`;
+          }
+        }
+      }
+
+      if (thinking) {
+        if (!currentAssistant.thinking) {
+          currentAssistant.thinking = truncateText(thinking, MAX_THINKING_CHARS);
+        } else if (!currentAssistant.thinking.includes(thinking)) {
+          currentAssistant.thinking = truncateText(
+            `${currentAssistant.thinking}\n${thinking}`,
+            MAX_THINKING_CHARS,
+          );
+        }
+      }
+
+      for (const rawReq of toolRequests) {
+        if (!rawReq || typeof rawReq !== 'object') continue;
+        const req = rawReq as Record<string, unknown>;
+        const toolCallId =
+          typeof req.toolCallId === 'string' && req.toolCallId
+            ? req.toolCallId
+            : `tool-${++seq}`;
+        if (toolCallsById.has(toolCallId)) continue;
+        const name = typeof req.name === 'string' && req.name ? req.name : 'tool';
+        const toolCall: ChatToolCall = {
+          id: toolCallId,
+          name,
+          summary: summarizeToolCall(name, req.arguments),
+          input: serializeTruncated(req.arguments, MAX_TOOL_INPUT_CHARS),
+          status: 'running',
+        };
+        if (!currentAssistant.tools) {
+          currentAssistant.tools = [];
+        }
+        currentAssistant.tools.push(toolCall);
+        toolCallsById.set(toolCallId, toolCall);
+      }
+      continue;
+    }
+
+    if (type === 'tool.execution_start') {
+      if (!data) continue;
+      const toolCallId =
+        typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
+      const toolTitle =
+        typeof data.toolTitle === 'string' && data.toolTitle.trim()
+          ? collapseOneLine(data.toolTitle)
+          : '';
+      const existing = toolCallId ? toolCallsById.get(toolCallId) : undefined;
+      if (existing) {
+        if (toolTitle) {
+          existing.summary = toolTitle;
+        }
+        if (!existing.input && data.arguments !== undefined) {
+          existing.input = serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS);
+        }
+      } else {
+        if (!currentAssistant) {
+          const id = (typeof entry.id === 'string' && entry.id) || `a-${++seq}`;
+          currentAssistant = {
+            id,
+            role: 'assistant',
+            text: '',
+            tools: [],
+            ...(timestamp ? { timestamp } : {}),
+          };
+          messages.push(currentAssistant);
+        }
+        const id = toolCallId || `tool-${++seq}`;
+        const name = typeof data.toolName === 'string' && data.toolName ? data.toolName : 'tool';
+        const toolCall: ChatToolCall = {
+          id,
+          name,
+          summary: toolTitle || summarizeToolCall(name, data.arguments),
+          input: serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS),
+          status: 'running',
+        };
+        if (!currentAssistant.tools) {
+          currentAssistant.tools = [];
+        }
+        currentAssistant.tools.push(toolCall);
+        toolCallsById.set(id, toolCall);
+      }
+      continue;
+    }
+
+    if (type === 'tool.execution_complete') {
+      if (!data) continue;
+      const toolCallId =
+        typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
+      const target = toolCallId ? toolCallsById.get(toolCallId) : undefined;
+      if (target) {
+        target.status = data.success === false ? 'error' : 'done';
+        const rawResult =
+          data.result &&
+          typeof data.result === 'object' &&
+          !Array.isArray(data.result) &&
+          (data.result as Record<string, unknown>).content !== undefined
+            ? (data.result as Record<string, unknown>).content
+            : data.result;
+        const output = serializeTruncated(rawResult, MAX_TOOL_OUTPUT_CHARS);
+        if (output !== undefined) {
+          target.output = output;
+        }
+      }
+      continue;
+    }
+
+    if (type === 'assistant.turn_end') {
+      if (currentAssistant?.tools) {
+        for (const tool of currentAssistant.tools) {
+          if (tool.status === 'running') {
+            tool.status = 'done';
+          }
+        }
+      }
+    }
+  }
+
+  const filtered = messages.filter(
+    (m) =>
+      m.role === 'user' ||
+      m.text.trim().length > 0 ||
+      Boolean(m.thinking) ||
+      (m.tools && m.tools.length > 0),
+  );
+  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
+  const lastPreview = computeLastPreview(capped);
+
+  return {
+    source: 'copilot',
     sessionId,
     messages: capped,
     lastPreview,
@@ -1108,17 +1428,156 @@ async function findCodexSessionFile(
   return found;
 }
 
-export async function readCodexTranscript(
-  sessionValue: string,
-  kind?: string,
-  opts?: TranscriptReaderOptions,
+async function readFileHead(filePath: string, size: number, maxBytes = 4096): Promise<string> {
+  const toRead = Math.min(size, maxBytes);
+  if (toRead <= 0) return '';
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, 'r');
+    const buf = Buffer.alloc(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, 0);
+    return buf.toString('utf8', 0, bytesRead);
+  } catch {
+    return '';
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function readCodexSessionCwd(filePath: string, stat: fs.Stats): Promise<string | null> {
+  const cached = sessionHeadCwdCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.cwd;
+  }
+
+  const head = await readFileHead(filePath, stat.size, 4096);
+  let cwd: string | null = null;
+  for (const rawLine of head.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as Record<string, unknown>;
+      if (entry.type === 'session_meta' && entry.payload && typeof entry.payload === 'object') {
+        const rawCwd = (entry.payload as Record<string, unknown>).cwd;
+        if (typeof rawCwd === 'string' && rawCwd.trim()) {
+          cwd = rawCwd.trim();
+        }
+        break;
+      }
+    } catch {
+      if (line.includes('"session_meta"')) {
+        const m = /"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(line);
+        if (m) {
+          try {
+            const decoded = JSON.parse(`"${m[1]}"`) as string;
+            if (decoded.trim()) cwd = decoded.trim();
+          } catch {
+            if (m[1].trim()) cwd = m[1].trim();
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  sessionHeadCwdCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
+  return cwd;
+}
+
+async function readCopilotSessionCwd(filePath: string, stat: fs.Stats): Promise<string | null> {
+  const cached = sessionHeadCwdCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.cwd;
+  }
+
+  const head = await readFileHead(filePath, stat.size, 4096);
+  let cwd: string | null = null;
+  for (const rawLine of head.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as Record<string, unknown>;
+      if (entry.type === 'session.start' && entry.data && typeof entry.data === 'object') {
+        const data = entry.data as Record<string, unknown>;
+        const ctx =
+          data.context && typeof data.context === 'object'
+            ? (data.context as Record<string, unknown>)
+            : null;
+        const rawCwd = ctx?.cwd ?? data.cwd;
+        if (typeof rawCwd === 'string' && rawCwd.trim()) {
+          cwd = rawCwd.trim();
+        }
+        break;
+      }
+    } catch {
+      if (line.includes('"session.start"')) {
+        const m = /"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(line);
+        if (m) {
+          try {
+            const decoded = JSON.parse(`"${m[1]}"`) as string;
+            if (decoded.trim()) cwd = decoded.trim();
+          } catch {
+            if (m[1].trim()) cwd = m[1].trim();
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  sessionHeadCwdCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
+  return cwd;
+}
+
+function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: string): boolean {
+  if (!visibleText || transcript.messages.length === 0) return false;
+  const normVisible = visibleText.replace(/\s+/g, ' ').toLowerCase();
+  const promptLines = visibleText
+    .split(/\r?\n/)
+    .map((l) => {
+      const m = /^\s*[›❯>]\s+(.+)$/.exec(l);
+      return m ? m[1].replace(/\s+/g, ' ').trim().toLowerCase() : null;
+    })
+    .filter((x): x is string => Boolean(x));
+
+  const recent = transcript.messages.slice(-10);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const msg = recent[i];
+    if (!msg.text) continue;
+    if (msg.role === 'user') {
+      const firstLine = msg.text.split(/\r?\n/)[0]?.replace(/\s+/g, ' ').trim().toLowerCase() ?? '';
+      if (!firstLine) continue;
+      const snippet = firstLine.slice(0, 60);
+      if (snippet.length >= 8 && normVisible.includes(snippet)) {
+        return true;
+      }
+      if (
+        promptLines.some(
+          (pl) =>
+            pl === snippet ||
+            (snippet.length >= 4 && pl.startsWith(snippet)) ||
+            (pl.length >= 4 && snippet.startsWith(pl)),
+        )
+      ) {
+        return true;
+      }
+    } else {
+      const cleaned = stripMarkdownForPreview(msg.text).toLowerCase();
+      const snippet = cleaned.slice(0, 60);
+      if (snippet.length >= 8 && normVisible.includes(snippet)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function readOrParseCodexFile(
+  filePath: string,
+  sessionId: string,
 ): Promise<ChatTranscript | null> {
-  const codexSessionsDir =
-    opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
-
-  const filePath = await findCodexSessionFile(sessionValue, kind, codexSessionsDir);
-  if (!filePath) return null;
-
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(filePath);
@@ -1139,10 +1598,6 @@ export async function readCodexTranscript(
     return null;
   }
 
-  const sessionId =
-    kind === 'path' || sessionValue.endsWith('.jsonl')
-      ? path.basename(filePath, '.jsonl')
-      : sessionValue;
   const transcript = parseCodexJsonlContent(raw, sessionId, Math.round(stat.mtimeMs));
 
   transcriptCache.set(filePath, {
@@ -1154,6 +1609,270 @@ export async function readCodexTranscript(
   });
 
   return transcript;
+}
+
+async function collectRecentCodexFiles(
+  dir: string,
+  out: Array<{ fullPath: string; stat: fs.Stats }>,
+  limit: number,
+): Promise<void> {
+  if (out.length >= limit) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  // Sort reverse so newest date folders (YYYY/MM/DD) and rollout files are visited first
+  entries.sort((a, b) => b.name.localeCompare(a.name));
+
+  for (const entry of entries) {
+    if (out.length >= limit) return;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isFile()) {
+      if (!entry.name.endsWith('.jsonl')) continue;
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.size > 0) {
+          out.push({ fullPath, stat });
+        }
+      } catch {
+        // Ignore unreadable file
+      }
+    } else if (entry.isDirectory()) {
+      await collectRecentCodexFiles(fullPath, out, limit);
+    }
+  }
+}
+
+export async function findCodexSessionFileByCwd(
+  cwd: string,
+  codexSessionsDir: string,
+  visibleText?: string,
+): Promise<string | null> {
+  const targetCwd = normalizeFsPath(cwd);
+  if (!targetCwd) return null;
+
+  if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
+    return null;
+  }
+
+  const collected: Array<{ fullPath: string; stat: fs.Stats }> = [];
+  await collectRecentCodexFiles(codexSessionsDir, collected, MAX_CODEX_CWD_CANDIDATES);
+  if (collected.length === 0) return null;
+
+  collected.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+
+  const matching: Array<{ fullPath: string; stat: fs.Stats }> = [];
+  for (const cand of collected) {
+    const metaCwd = await readCodexSessionCwd(cand.fullPath, cand.stat);
+    if (metaCwd && normalizeFsPath(metaCwd) === targetCwd) {
+      matching.push(cand);
+    }
+  }
+
+  if (matching.length === 0) return null;
+
+  if (visibleText && visibleText.trim()) {
+    const top = matching.slice(0, MAX_VISIBLE_MATCH_CANDIDATES);
+    for (const cand of top) {
+      const transcript = await readOrParseCodexFile(
+        cand.fullPath,
+        path.basename(cand.fullPath, '.jsonl'),
+      );
+      if (transcript && transcriptMatchesVisibleText(transcript, visibleText)) {
+        return cand.fullPath;
+      }
+    }
+  }
+
+  const newest = matching[0];
+  if (Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+    const transcript = await readOrParseCodexFile(
+      newest.fullPath,
+      path.basename(newest.fullPath, '.jsonl'),
+    );
+    if (transcript && transcript.messages.length >= 1) {
+      return newest.fullPath;
+    }
+  }
+
+  return null;
+}
+
+export async function readCodexTranscript(
+  sessionValue: string,
+  kind?: string,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const codexSessionsDir =
+    opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+
+  const filePath = await findCodexSessionFile(sessionValue, kind, codexSessionsDir);
+  if (!filePath) return null;
+
+  const sessionId =
+    kind === 'path' || sessionValue.endsWith('.jsonl')
+      ? path.basename(filePath, '.jsonl')
+      : sessionValue;
+  return readOrParseCodexFile(filePath, sessionId);
+}
+
+export async function readCodexTranscriptByCwd(
+  cwd: string,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const codexSessionsDir =
+    opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+
+  const filePath = await findCodexSessionFileByCwd(cwd, codexSessionsDir, opts?.visibleText);
+  if (!filePath) return null;
+
+  return readOrParseCodexFile(filePath, path.basename(filePath, '.jsonl'));
+}
+
+async function readOrParseCopilotFile(
+  filePath: string,
+  sessionId: string,
+): Promise<ChatTranscript | null> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const cached = transcriptCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.transcript;
+  }
+
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const transcript = parseCopilotEventsJsonl(raw, sessionId, Math.round(stat.mtimeMs));
+
+  transcriptCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    transcript,
+    continuedInSessionId: null,
+    titles: new Set(),
+  });
+
+  return transcript;
+}
+
+async function findCopilotSessionFileByCwd(
+  cwd: string,
+  copilotSessionStateDir: string,
+  visibleText?: string,
+): Promise<string | null> {
+  const targetCwd = normalizeFsPath(cwd);
+  if (!targetCwd) return null;
+
+  if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
+    return null;
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(copilotSessionStateDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const candidates: Array<{ fullPath: string; stat: fs.Stats; sessionId: string }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const eventsPath = path.join(copilotSessionStateDir, entry.name, 'events.jsonl');
+    try {
+      const stat = await fs.promises.stat(eventsPath);
+      if (stat.isFile() && stat.size > 0) {
+        candidates.push({ fullPath: eventsPath, stat, sessionId: entry.name });
+      }
+    } catch {
+      // Missing or unreadable events.jsonl
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const recent = candidates.slice(0, MAX_COPILOT_CWD_CANDIDATES);
+
+  const matching: Array<{ fullPath: string; stat: fs.Stats; sessionId: string }> = [];
+  for (const cand of recent) {
+    const metaCwd = await readCopilotSessionCwd(cand.fullPath, cand.stat);
+    if (metaCwd && normalizeFsPath(metaCwd) === targetCwd) {
+      matching.push(cand);
+    }
+  }
+
+  if (matching.length === 0) return null;
+
+  if (visibleText && visibleText.trim()) {
+    const top = matching.slice(0, MAX_VISIBLE_MATCH_CANDIDATES);
+    for (const cand of top) {
+      const transcript = await readOrParseCopilotFile(cand.fullPath, cand.sessionId);
+      if (transcript && transcriptMatchesVisibleText(transcript, visibleText)) {
+        return cand.fullPath;
+      }
+    }
+  }
+
+  const newest = matching[0];
+  if (Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+    const transcript = await readOrParseCopilotFile(newest.fullPath, newest.sessionId);
+    if (transcript && transcript.messages.length >= 1) {
+      return newest.fullPath;
+    }
+  }
+
+  return null;
+}
+
+export async function readCopilotTranscript(
+  sessionValue: string,
+  cwd?: string,
+  opts?: TranscriptReaderOptions & { kind?: string },
+): Promise<ChatTranscript | null> {
+  const copilotSessionStateDir =
+    opts?.copilotSessionStateDir ?? path.join(os.homedir(), '.copilot', 'session-state');
+
+  let filePath: string | null = null;
+  let sessionId = sessionValue;
+
+  if (opts?.kind === 'path' && sessionValue && (await fileExists(sessionValue))) {
+    filePath = sessionValue;
+    sessionId = path.basename(path.dirname(sessionValue)) || path.basename(sessionValue, '.jsonl');
+  } else if (sessionValue) {
+    if (sessionValue.endsWith('.jsonl') && (await fileExists(sessionValue))) {
+      filePath = sessionValue;
+      sessionId =
+        path.basename(path.dirname(sessionValue)) || path.basename(sessionValue, '.jsonl');
+    } else {
+      const candidate = path.join(copilotSessionStateDir, sessionValue, 'events.jsonl');
+      if (await fileExists(candidate)) {
+        filePath = candidate;
+        sessionId = sessionValue;
+      }
+    }
+  } else if (cwd) {
+    filePath = await findCopilotSessionFileByCwd(cwd, copilotSessionStateDir, opts?.visibleText);
+    if (filePath) {
+      sessionId = path.basename(path.dirname(filePath));
+    }
+  }
+
+  if (!filePath) return null;
+  return readOrParseCopilotFile(filePath, sessionId);
 }
 
 export async function readPaneTranscript(
@@ -1186,10 +1905,22 @@ export async function readPaneTranscript(
     });
   }
 
-  if (!value) return null;
-
   if (agentName === 'codex' || agentName.includes('codex')) {
-    return readCodexTranscript(value, agentSession?.kind, opts);
+    if (value) {
+      return readCodexTranscript(value, agentSession?.kind, opts);
+    }
+    if (pane.cwd) {
+      return readCodexTranscriptByCwd(pane.cwd, opts);
+    }
+    return null;
+  }
+
+  if (agentName === 'copilot' || agentName.includes('copilot')) {
+    if (!value && !pane.cwd) return null;
+    return readCopilotTranscript(value, pane.cwd, {
+      ...opts,
+      kind: agentSession?.kind,
+    });
   }
 
   return null;

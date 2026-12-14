@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Folder,
   Image as ImageIcon,
   Loader2,
   Sparkles,
@@ -15,7 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, ChatTranscript, DetectedImage, PaneInfo } from '../types';
-import { formatRelativeTime, getAgentMeta } from '../utils/format';
+import { basenamePath, formatRelativeTime, getAgentMeta } from '../utils/format';
 import { formatBytes } from '../utils/images';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -27,6 +28,8 @@ interface CleanReaderViewProps {
   updatedAt?: number;
   detectedImages: DetectedImage[];
   onOpenImage: (img: DetectedImage) => void;
+  onQuickPrompt?: (text: string) => void;
+  onSwitchToTerm?: () => void;
 }
 
 type Block =
@@ -38,11 +41,192 @@ type Block =
 
 // eslint-disable-next-line no-control-regex
 const STRAY_ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const PURE_BORDER_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬│┃║|▀▄█▌▐░▒▓\-_=~·•*]+$/;
+const PURE_BORDER_RE =
+  /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬│┃║|▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟▔▁\-_=~·•*]+$/;
+const BLOCK_ART_CHAR_RE = /[▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟]/;
+const COPILOT_TAB_BAR_RE =
+  /^Current\s{2,}Sessions(?:\s{2,}Issues|\s{2,}Pull requests|\s{2,}Gists|\b)/i;
 const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
 const DIFF_HEADER_RE = /^(?:diff --git |@@\s+[-+0-9,\s]+\s+@@|\+\+\+\s|---\s)/;
 const TOOL_LINE_RE = /^([●⏺✓✔✗✘▪▸▹◆◇•*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])\s+(.+)$/;
+const BARE_EMPTY_PROMPT_RE = /^[❯›>$]\s*$/;
+const USER_PROMPT_LINE_RE = /^[❯›>]\s+\S/;
+const SHELL_LAUNCH_RE =
+  /^[❯›>$]\s*(?:claude|codex|copilot)(?:\s+(?:--?\S+|resume|continue))*\s*$/i;
+
+const CODEX_BANNER_FRAGMENTS = [
+  'update available',
+  'run powershell',
+  'see full release notes',
+  'https://github.com/openai/codex',
+  'openai codex',
+  'model:',
+  'directory:',
+  'for shortcuts',
+  '? for shortcuts',
+  'context left',
+  'hook failed',
+  'hook exited',
+  'tip:',
+];
+
+const COPILOT_BANNER_FRAGMENTS = [
+  'current   sessions',
+  'getting started',
+  'copilot v',
+  'uses ai',
+  'check for mistakes',
+  '/experimental',
+  '/model',
+  'use the tabs above',
+  'detected azure devops',
+  'detected git',
+  'failed to load',
+  'administrator-managed setting',
+  'run /skills',
+  'shift+tab',
+  'ctrl+',
+];
+
+const CLAUDE_BANNER_FRAGMENTS = [
+  'claude code',
+  'welcome back',
+  'tips for getting started',
+  'recent activity',
+  'no recent activity',
+  'run /init',
+  'try "',
+  '? for shortcuts',
+  'shift+tab',
+  'bypass permissions',
+  'plan mode',
+  'opus',
+  'sonnet',
+  'haiku',
+];
+
+const STARTER_PROMPTS = [
+  {
+    title: 'Explain this codebase',
+    prompt: "Give me a quick overview of this project's architecture and key files.",
+  },
+  {
+    title: 'Review git diff',
+    prompt: 'Review my current git status and uncommitted changes, and flag any issues.',
+  },
+  {
+    title: 'Run tests',
+    prompt: 'Run the project test suite and summarize any failures.',
+  },
+  {
+    title: 'Recent changes',
+    prompt: 'Summarize the most recent commits and what changed.',
+  },
+] as const;
+
+function isShellBootstrapLine(line: string): boolean {
+  if (
+    /^Windows PowerShell\b/i.test(line) ||
+    /^PowerShell\s+7\b/i.test(line) ||
+    /^Copyright\s*\(C\)\s*Microsoft\b/i.test(line) ||
+    /^Install the latest PowerShell\b/i.test(line) ||
+    /^Try the new cross-platform PowerShell\b/i.test(line) ||
+    /^Loading personal and system profiles\b/i.test(line)
+  ) {
+    return true;
+  }
+  if (/^(?:\([^)]+\)\s*)?PS\s+[^>]+>\s*(?:(?:claude|codex|copilot)(?:\s+.*)?)?$/i.test(line)) {
+    return true;
+  }
+  if (/^\(base\)\s+PS(?:\s+[^>]*>)?\s*(?:(?:claude|codex|copilot)(?:\s+.*)?)?$/i.test(line)) {
+    return true;
+  }
+  return SHELL_LAUNCH_RE.test(line);
+}
+
+function isCwdPathLine(line: string, cwd?: string): boolean {
+  const normalizedCwd = cwd?.trim().toLowerCase();
+  const lower = line.toLowerCase();
+  if (normalizedCwd && lower === normalizedCwd) return true;
+  if (/\s/.test(line) || /^https?:\/\//i.test(line)) return false;
+  if (!/[\\/]/.test(line)) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(line) || line.startsWith('/') || line.startsWith('~/') || line.startsWith('~\\')) {
+    return true;
+  }
+  if (normalizedCwd && normalizedCwd.endsWith(lower)) return true;
+  return false;
+}
+
+function isKnownBannerLine(line: string, brand: string): boolean {
+  const lower = line.toLowerCase();
+  if (brand === 'codex') {
+    return CODEX_BANNER_FRAGMENTS.some((frag) => lower.includes(frag));
+  }
+  if (brand === 'copilot') {
+    return (
+      COPILOT_TAB_BAR_RE.test(line) ||
+      COPILOT_BANNER_FRAGMENTS.some((frag) => lower.includes(frag))
+    );
+  }
+  if (brand === 'claude') {
+    return CLAUDE_BANNER_FRAGMENTS.some((frag) => lower.includes(frag));
+  }
+  return false;
+}
+
+function isStartupBannerOnly(raw: string, brand: string, cwd?: string): boolean {
+  if (brand !== 'claude' && brand !== 'codex' && brand !== 'copilot') return false;
+  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
+  const lines = sanitized.split('\n');
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || PURE_BORDER_RE.test(trimmed)) continue;
+
+    const cleanLine = normalizeTuiLine(rawLine).trim();
+    if (!cleanLine || PURE_BORDER_RE.test(cleanLine)) continue;
+    if (BARE_EMPTY_PROMPT_RE.test(cleanLine)) continue;
+    if (isShellBootstrapLine(cleanLine)) continue;
+
+    if (USER_PROMPT_LINE_RE.test(cleanLine)) {
+      const lower = cleanLine.toLowerCase();
+      if (brand === 'codex' && lower.includes('openai codex')) continue;
+      if (brand === 'claude' && lower.includes('try "')) continue;
+      return false;
+    }
+
+    if (isKnownBannerLine(cleanLine, brand)) continue;
+    if (isCwdPathLine(cleanLine, cwd)) continue;
+
+    return false;
+  }
+
+  return true;
+}
+
+function isStartingUp(raw: string, brand: string): boolean {
+  if (brand !== 'claude' && brand !== 'codex' && brand !== 'copilot') return false;
+  if (!raw.trim()) return true;
+
+  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
+  const lines = sanitized.split('\n');
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (BLOCK_ART_CHAR_RE.test(trimmed)) return false;
+
+    const cleanLine = normalizeTuiLine(rawLine).trim();
+    if (!cleanLine || PURE_BORDER_RE.test(cleanLine)) continue;
+    if (isShellBootstrapLine(cleanLine)) continue;
+    if (/^[$>]\s*$/.test(cleanLine)) continue;
+
+    return false;
+  }
+
+  return true;
+}
 
 function normalizeTuiLine(rawLine: string): string {
   return rawLine
@@ -97,7 +281,7 @@ function parseCleanTranscript(raw: string): Block[] {
     }
     blankStreak = 0;
 
-    if (PURE_BORDER_RE.test(trimmed)) {
+    if (PURE_BORDER_RE.test(trimmed) || COPILOT_TAB_BAR_RE.test(trimmed)) {
       i++;
       continue;
     }
@@ -146,7 +330,7 @@ function parseCleanTranscript(raw: string): Block[] {
     const unwrapped = normalizeTuiLine(rawLine);
     const cleanTrimmed = unwrapped.trim();
 
-    if (!cleanTrimmed || PURE_BORDER_RE.test(cleanTrimmed)) {
+    if (!cleanTrimmed || PURE_BORDER_RE.test(cleanTrimmed) || COPILOT_TAB_BAR_RE.test(cleanTrimmed)) {
       i++;
       continue;
     }
@@ -194,7 +378,7 @@ function extractLiveTerminalTail(raw: string): string[] {
   const meaningful: string[] = [];
   for (let i = lines.length - 1; i >= 0 && meaningful.length < 2; i--) {
     const cleaned = normalizeTuiLine(lines[i]).trim();
-    if (!cleaned || PURE_BORDER_RE.test(cleaned)) continue;
+    if (!cleaned || PURE_BORDER_RE.test(cleaned) || COPILOT_TAB_BAR_RE.test(cleaned)) continue;
     // Skip bare shell/input prompt chrome with no text
     if (/^[❯›>$]\s*$/.test(cleaned)) continue;
     meaningful.unshift(cleaned);
@@ -491,6 +675,8 @@ export function CleanReaderView({
   fontSize,
   detectedImages,
   onOpenImage,
+  onQuickPrompt,
+  onSwitchToTerm,
 }: CleanReaderViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
@@ -661,9 +847,44 @@ export function CleanReaderView({
 
   const agentMeta = getAgentMeta(pane);
   const assistantLabel =
-    chat?.source === 'claude' ? 'Claude' : chat?.source === 'codex' ? 'Codex' : agentMeta.label;
+    chat?.source === 'claude'
+      ? 'Claude'
+      : chat?.source === 'codex'
+        ? 'Codex'
+        : chat?.source === 'copilot'
+          ? 'Copilot'
+          : agentMeta.label;
   const isClaude = chat?.source === 'claude' || agentMeta.brand === 'claude';
   const isCodex = chat?.source === 'codex' || agentMeta.brand === 'codex';
+  const isCopilot = chat?.source === 'copilot' || agentMeta.brand === 'copilot';
+  const isAiAgent =
+    agentMeta.brand === 'claude' ||
+    agentMeta.brand === 'codex' ||
+    agentMeta.brand === 'copilot';
+  const showWelcomeCanvas = useMemo(
+    () =>
+      !hasChat &&
+      isAiAgent &&
+      detectedImages.length === 0 &&
+      (blocks.length === 0 || isStartupBannerOnly(clean, agentMeta.brand, pane.cwd)),
+    [hasChat, isAiAgent, detectedImages.length, blocks.length, clean, agentMeta.brand, pane.cwd]
+  );
+  const startingUp = useMemo(
+    () => (showWelcomeCanvas ? isStartingUp(clean, agentMeta.brand) : false),
+    [showWelcomeCanvas, clean, agentMeta.brand]
+  );
+  const welcomeTitle =
+    agentMeta.brand === 'claude'
+      ? 'Claude Code'
+      : agentMeta.brand === 'codex'
+        ? 'Codex CLI'
+        : 'Copilot CLI';
+  const folderName = basenamePath(pane.cwd);
+  const workingDotClass = isClaude
+    ? 'bg-violet-400'
+    : isCopilot
+      ? 'bg-sky-400'
+      : 'bg-emerald-400';
   const readerFontPx = Math.max(13, Math.min(19, fontSize + 2));
   const isWorking = pane.agent_status === 'working';
   const isBlocked = pane.agent_status === 'blocked';
@@ -724,10 +945,12 @@ export function CleanReaderView({
                           ? 'border-violet-500/35 bg-violet-500/15 text-violet-300'
                           : isCodex
                             ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                            : 'border-white/15 bg-zinc-800 text-zinc-300'
+                            : isCopilot
+                              ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
+                              : 'border-white/15 bg-zinc-800 text-zinc-300'
                       }`}
                     >
-                      {isClaude ? (
+                      {isClaude || isCopilot ? (
                         <Sparkles className="h-3 w-3" />
                       ) : (
                         <Terminal className="h-3 w-3" />
@@ -807,14 +1030,10 @@ export function CleanReaderView({
                   ) : (
                     <span className="relative flex h-2 w-2 shrink-0">
                       <span
-                        className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${
-                          isClaude ? 'bg-violet-400' : 'bg-emerald-400'
-                        }`}
+                        className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${workingDotClass}`}
                       />
                       <span
-                        className={`relative inline-flex h-2 w-2 rounded-full ${
-                          isClaude ? 'bg-violet-400' : 'bg-emerald-400'
-                        }`}
+                        className={`relative inline-flex h-2 w-2 rounded-full ${workingDotClass}`}
                       />
                     </span>
                   )}
@@ -842,6 +1061,79 @@ export function CleanReaderView({
             )}
 
             <div className="h-4 shrink-0" />
+          </div>
+        ) : showWelcomeCanvas ? (
+          <div className="flex min-h-full flex-col items-center justify-center px-5 pt-[calc(var(--safe-top-effective,0px)+4.5rem)] pb-8 text-center">
+            <div
+              className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border ${
+                isClaude
+                  ? 'border-violet-500/35 bg-violet-500/15 text-violet-300 shadow-[0_0_32px_rgba(139,92,246,0.22)]'
+                  : isCodex
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_32px_rgba(16,185,129,0.22)]'
+                    : 'border-sky-500/35 bg-sky-500/15 text-sky-300 shadow-[0_0_32px_rgba(14,165,233,0.22)]'
+              }`}
+            >
+              {isClaude || isCopilot ? (
+                <Sparkles className="h-6 w-6" />
+              ) : (
+                <Terminal className="h-6 w-6" />
+              )}
+            </div>
+
+            <h3 className="text-lg font-semibold tracking-tight text-zinc-100">
+              {welcomeTitle}
+            </h3>
+
+            <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+              {folderName && (
+                <span className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111115] px-2.5 py-1 text-[11.5px] font-medium text-zinc-300">
+                  <Folder className="h-3 w-3 shrink-0 text-zinc-400" />
+                  <span className="truncate">{folderName}</span>
+                </span>
+              )}
+              {startingUp ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111115] px-2.5 py-1 text-[11.5px] font-medium text-zinc-400">
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-zinc-400" />
+                  <span>Starting {agentMeta.label}…</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  <span>Ready</span>
+                </span>
+              )}
+            </div>
+
+            <p className="mt-3 max-w-sm text-[13px] leading-relaxed text-zinc-500">
+              Ask anything about this codebase or pick a quick start below.
+            </p>
+
+            <div className="mt-6 grid w-full max-w-md grid-cols-1 gap-2 sm:grid-cols-2">
+              {STARTER_PROMPTS.map((item) => (
+                <button
+                  key={item.title}
+                  type="button"
+                  onClick={() => onQuickPrompt?.(item.prompt)}
+                  className="rounded-2xl border border-white/[0.08] bg-[#111115] px-3.5 py-3 text-left transition-all hover:border-white/18 hover:bg-[#16161c] active:scale-[0.99]"
+                >
+                  <div className="text-[13px] font-medium text-zinc-100">{item.title}</div>
+                  <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-zinc-500">
+                    {item.prompt}
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            {clean.trim() && onSwitchToTerm && (
+              <button
+                type="button"
+                onClick={onSwitchToTerm}
+                className="mt-6 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-zinc-500 transition-colors hover:bg-white/[0.05] hover:text-zinc-300 active:scale-95"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                <span>Inspect startup terminal</span>
+              </button>
+            )}
           </div>
         ) : blocks.length === 0 && detectedImages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center text-zinc-500">
