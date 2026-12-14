@@ -25,11 +25,17 @@ export interface ChatMessage {
 }
 
 export interface ChatTranscript {
-  source: 'claude' | 'codex' | 'copilot';
+  source: string;
   sessionId: string;
   messages: ChatMessage[];
   lastPreview: string;
   updatedAt: number;
+}
+
+export interface TranscriptAdapter {
+  id: string;
+  match: (agentName: string) => boolean;
+  read: (pane: HerdrPane, opts?: TranscriptReaderOptions) => Promise<ChatTranscript | null>;
 }
 
 export interface TranscriptReaderOptions {
@@ -1892,13 +1898,86 @@ export async function readCopilotTranscript(
   return readOrParseCopilotFile(filePath, sessionId);
 }
 
+const transcriptAdapters: TranscriptAdapter[] = [
+  {
+    id: 'claude',
+    match: (agentName: string) => agentName === 'claude' || agentName.includes('claude'),
+    read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
+      const agentSession = pane.agent_session;
+      const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+      const paneTitle = normalizeClaudePaneTitle(
+        pane.terminal_title_stripped ?? pane.terminal_title,
+      );
+      if (!value && !paneTitle) return null;
+      return readClaudeTranscript(value, pane.cwd, {
+        ...opts,
+        kind: agentSession?.kind,
+        expectedTitle: paneTitle,
+      });
+    },
+  },
+  {
+    id: 'codex',
+    match: (agentName: string) => agentName === 'codex' || agentName.includes('codex'),
+    read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
+      const agentSession = pane.agent_session;
+      const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+      if (value) {
+        return readCodexTranscript(value, agentSession?.kind, opts);
+      }
+      if (pane.cwd) {
+        return readCodexTranscriptByCwd(pane.cwd, opts);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'copilot',
+    match: (agentName: string) => agentName === 'copilot' || agentName.includes('copilot'),
+    read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
+      const agentSession = pane.agent_session;
+      const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+      if (!value && !pane.cwd) return null;
+      return readCopilotTranscript(value, pane.cwd, {
+        ...opts,
+        kind: agentSession?.kind,
+      });
+    },
+  },
+];
+
+export function registerTranscriptAdapter(adapter: TranscriptAdapter): void {
+  const existingIdx = transcriptAdapters.findIndex((a) => a.id === adapter.id);
+  if (existingIdx !== -1) {
+    transcriptAdapters[existingIdx] = adapter;
+  } else {
+    transcriptAdapters.push(adapter);
+  }
+}
+
+export function unregisterTranscriptAdapter(id: string): boolean {
+  const existingIdx = transcriptAdapters.findIndex((a) => a.id === id);
+  if (existingIdx === -1) return false;
+  transcriptAdapters.splice(existingIdx, 1);
+  return true;
+}
+
+export function listTranscriptAdapterIds(): string[] {
+  return transcriptAdapters.map((a) => a.id);
+}
+
+export function hasTranscriptAdapterFor(agentName: string): boolean {
+  const normalized = agentName.trim().toLowerCase();
+  if (!normalized) return false;
+  return transcriptAdapters.some((a) => a.match(normalized));
+}
+
 export async function readPaneTranscript(
   pane: HerdrPane | undefined,
   opts?: TranscriptReaderOptions,
 ): Promise<ChatTranscript | null> {
   if (!pane) return null;
   const agentSession = pane.agent_session;
-  const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
 
   const agentName = (
     (typeof agentSession?.agent === 'string' && agentSession.agent) ||
@@ -1909,35 +1988,12 @@ export async function readPaneTranscript(
     .trim()
     .toLowerCase();
 
-  const paneTitle = normalizeClaudePaneTitle(
-    pane.terminal_title_stripped ?? pane.terminal_title,
-  );
+  if (!agentName) return null;
 
-  if (agentName === 'claude' || agentName.includes('claude')) {
-    if (!value && !paneTitle) return null;
-    return readClaudeTranscript(value, pane.cwd, {
-      ...opts,
-      kind: agentSession?.kind,
-      expectedTitle: paneTitle,
-    });
-  }
-
-  if (agentName === 'codex' || agentName.includes('codex')) {
-    if (value) {
-      return readCodexTranscript(value, agentSession?.kind, opts);
+  for (const adapter of transcriptAdapters) {
+    if (adapter.match(agentName)) {
+      return adapter.read(pane, opts);
     }
-    if (pane.cwd) {
-      return readCodexTranscriptByCwd(pane.cwd, opts);
-    }
-    return null;
-  }
-
-  if (agentName === 'copilot' || agentName.includes('copilot')) {
-    if (!value && !pane.cwd) return null;
-    return readCopilotTranscript(value, pane.cwd, {
-      ...opts,
-      kind: agentSession?.kind,
-    });
   }
 
   return null;

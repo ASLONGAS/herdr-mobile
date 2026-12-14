@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AgentManifestEntry,
   AgentStartOptions,
   HerdrEvent,
   HerdrSnapshot,
@@ -485,6 +486,11 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
       params.args = opts.args;
     }
     await this.rpc('agent.start', params);
+  }
+
+  async listAgentManifests(): Promise<AgentManifestEntry[]> {
+    const res = await this.rpc<{ manifests?: AgentManifestEntry[] }>('server.agent_manifests', {});
+    return Array.isArray(res.manifests) ? res.manifests : [];
   }
 
   startEventStream(): void {

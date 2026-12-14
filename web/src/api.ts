@@ -1,4 +1,5 @@
 import type {
+  AgentsResponse,
   CheckImagesResponse,
   CreateSessionRequest,
   CreateSessionResponse,
@@ -183,6 +184,7 @@ export const api = {
       body: JSON.stringify(opts),
     }),
   getFolders: (machine?: string) => request<FoldersResponse>(withMachine('/api/folders', machine)),
+  getAgents: (machine?: string) => request<AgentsResponse>(withMachine('/api/agents', machine)),
   createSession: (opts: CreateSessionRequest) =>
     request<CreateSessionResponse>('/api/session/create', {
       method: 'POST',

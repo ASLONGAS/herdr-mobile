@@ -1,0 +1,2366 @@
+#!/usr/bin/env node
+/**
+ * Permanent, zero-flakiness, 100% isolated Playwright E2E regression suite
+ * for Herdr Mobile Web (10 suites covering mobile 390x844 & desktop 1280x800).
+ *
+ * Usage:
+ *   npm run build && npm run test:e2e
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const STATIC_DIR = path.resolve(__dirname, '../web/dist');
+const SERVER_DIST_DIR = path.resolve(__dirname, '../server/dist');
+
+const MOBILE_VIEWPORT = { width: 390, height: 844 };
+const DESKTOP_VIEWPORT = { width: 1280, height: 800 };
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+
+// Valid 1x1 emerald PNG (68 bytes) for inline image + lightbox testing
+const SAMPLE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+// ---------------------------------------------------------------------------
+// Portable Playwright & Chromium resolution
+// ---------------------------------------------------------------------------
+
+function resolvePlaywright() {
+  const req = createRequire(import.meta.url);
+
+  const tryRequire = (id) => {
+    try {
+      const mod = req(id);
+      if (mod && mod.chromium) return mod;
+    } catch {
+      // Continue searching
+    }
+    return null;
+  };
+
+  // 1. Local / workspace node_modules
+  const direct = tryRequire('playwright');
+  if (direct) return direct;
+
+  // 2. NODE_PATH entries
+  if (process.env.NODE_PATH) {
+    for (const entry of process.env.NODE_PATH.split(path.delimiter)) {
+      const dir = entry.trim();
+      if (!dir) continue;
+      const mod = tryRequire(path.join(dir, 'playwright'));
+      if (mod) return mod;
+    }
+  }
+
+  // 3. Global npm root
+  try {
+    const globalRoot = (
+      process.platform === 'win32'
+        ? execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm root -g'], {
+            encoding: 'utf8',
+            timeout: 5000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
+          })
+        : execFileSync('npm', ['root', '-g'], {
+            encoding: 'utf8',
+            timeout: 5000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          })
+    ).trim();
+    if (globalRoot) {
+      const mod = tryRequire(path.join(globalRoot, 'playwright'));
+      if (mod) return mod;
+    }
+  } catch {
+    // Ignore global npm lookup failures
+  }
+
+  // 4. npx cache scan (Windows LOCALAPPDATA or POSIX ~/.npm)
+  const npxDirs = [];
+  if (process.platform === 'win32') {
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    npxDirs.push(path.join(localAppData, 'npm-cache', '_npx'));
+  } else {
+    npxDirs.push(path.join(os.homedir(), '.npm', '_npx'));
+  }
+
+  for (const npxRoot of npxDirs) {
+    try {
+      if (!fs.existsSync(npxRoot)) continue;
+      const entries = fs
+        .readdirSync(npxRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => {
+          const candidate = path.join(npxRoot, d.name, 'node_modules', 'playwright');
+          let mtimeMs = 0;
+          try {
+            mtimeMs = fs.statSync(candidate).mtimeMs;
+          } catch {
+            mtimeMs = -1;
+          }
+          return { candidate, mtimeMs };
+        })
+        .filter((x) => x.mtimeMs >= 0)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      for (const { candidate } of entries) {
+        const mod = tryRequire(candidate);
+        if (mod) return mod;
+      }
+    } catch {
+      // Ignore unreadable npx cache
+    }
+  }
+
+  console.error(
+    'Playwright is not installed. Run `npm i -D playwright` (or `npx playwright install chromium`) and retry.',
+  );
+  process.exit(1);
+}
+
+function resolveChromiumExecutable(playwright) {
+  try {
+    const bundled = playwright.chromium.executablePath();
+    if (bundled && fs.existsSync(bundled)) {
+      return undefined; // Let Playwright launch its bundled Chromium
+    }
+  } catch {
+    // Fall through to system browser auto-detection
+  }
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    candidates.push(
+      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    );
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(
+        path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      );
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+    );
+  }
+
+  for (const exe of candidates) {
+    try {
+      if (exe && fs.existsSync(exe) && fs.statSync(exe).isFile()) {
+        return exe;
+      }
+    } catch {
+      // Continue
+    }
+  }
+
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Load compiled server modules
+// ---------------------------------------------------------------------------
+
+function ensureBuiltArtifacts() {
+  const indexHtml = path.join(STATIC_DIR, 'index.html');
+  const serverJs = path.join(SERVER_DIST_DIR, 'server.js');
+  if (!fs.existsSync(indexHtml) || !fs.existsSync(serverJs)) {
+    console.error('Build artifacts missing. Run `npm run build` first.');
+    process.exit(1);
+  }
+}
+
+ensureBuiltArtifacts();
+
+const { createAppServer } = await import(pathToFileURL(path.join(SERVER_DIST_DIR, 'server.js')).href);
+const { PushManager } = await import(pathToFileURL(path.join(SERVER_DIST_DIR, 'push-manager.js')).href);
+const { clearTranscriptCaches, encodeClaudeProjectDir } = await import(
+  pathToFileURL(path.join(SERVER_DIST_DIR, 'transcript-reader.js')).href
+);
+
+// ---------------------------------------------------------------------------
+// Reusable Mock Herdr Client & Isolated Test Harness
+// ---------------------------------------------------------------------------
+
+class MockHerdrClient extends EventEmitter {
+  constructor(initialSnapshot, paneContent = {}, options = {}) {
+    super();
+    this.connected = true;
+    this.version = '0.9.1';
+    this.protocol = 2;
+    this.calls = [];
+    this.snapshot = structuredClone(initialSnapshot);
+    this.paneContent = structuredClone(paneContent);
+    this.agentManifests = options.agentManifests ?? null;
+    this.onCreateTab = options.onCreateTab ?? null;
+    this.onStartAgent = options.onStartAgent ?? null;
+    this.enableSendInput = options.enableSendInput ?? true;
+    if (this.enableSendInput) {
+      this.sendInput = async (paneId, opts) => {
+        this.calls.push({ method: 'sendInput', args: [paneId, opts] });
+      };
+    }
+  }
+
+  isConnected() {
+    return this.connected;
+  }
+
+  getVersionInfo() {
+    return { version: this.version, protocol: this.protocol };
+  }
+
+  async ping() {
+    this.calls.push({ method: 'ping', args: [] });
+    return { ok: this.connected, version: this.version, protocol: this.protocol };
+  }
+
+  async getSnapshot() {
+    this.calls.push({ method: 'getSnapshot', args: [] });
+    return structuredClone(this.snapshot);
+  }
+
+  async readPane(paneId, opts) {
+    this.calls.push({ method: 'readPane', args: [paneId, opts] });
+    const entry = this.paneContent[paneId] ?? { ansi: '', clean: '' };
+    return opts?.format === 'ansi' ? entry.ansi : entry.clean;
+  }
+
+  async sendKeys(paneId, keys) {
+    this.calls.push({ method: 'sendKeys', args: [paneId, keys] });
+  }
+
+  async sendText(paneId, text) {
+    this.calls.push({ method: 'sendText', args: [paneId, text] });
+  }
+
+  async promptAgent(paneId, text) {
+    this.calls.push({ method: 'promptAgent', args: [paneId, text] });
+  }
+
+  async focusPane(paneId) {
+    this.calls.push({ method: 'focusPane', args: [paneId] });
+  }
+
+  async splitPane(paneId, opts) {
+    this.calls.push({ method: 'splitPane', args: [paneId, opts] });
+    return { paneId: `split-${Date.now()}` };
+  }
+
+  async closePane(paneId) {
+    this.calls.push({ method: 'closePane', args: [paneId] });
+    this.snapshot.panes = this.snapshot.panes.filter((p) => (p.pane_id ?? p.id) !== paneId);
+    this.snapshot.agents = this.snapshot.agents.filter((a) => a.pane_id !== paneId);
+  }
+
+  async renameTab(tabId, label) {
+    this.calls.push({ method: 'renameTab', args: [tabId, label] });
+    const tab = this.snapshot.tabs.find((t) => (t.tab_id ?? t.id) === tabId);
+    if (tab) {
+      tab.label = label;
+    }
+  }
+
+  async renamePane(paneId, label) {
+    this.calls.push({ method: 'renamePane', args: [paneId, label] });
+    const pane = this.snapshot.panes.find((p) => (p.pane_id ?? p.id) === paneId);
+    if (pane) {
+      pane.label = label;
+    }
+  }
+
+  async createTab(opts = {}) {
+    this.calls.push({ method: 'createTab', args: [opts] });
+    if (this.onCreateTab) {
+      return this.onCreateTab(opts, this);
+    }
+    const id = `p-new-${this.snapshot.panes.length + 1}`;
+    const tabId = `t-new-${this.snapshot.tabs.length + 1}`;
+    const wsId = opts.workspace_id || this.snapshot.workspaces[0]?.workspace_id || 'ws-1';
+    this.snapshot.tabs.push({
+      tab_id: tabId,
+      workspace_id: wsId,
+      number: this.snapshot.tabs.length + 1,
+      label: opts.label || 'new-tab',
+      focused: true,
+      pane_count: 1,
+    });
+    this.snapshot.panes.push({
+      pane_id: id,
+      workspace_id: wsId,
+      tab_id: tabId,
+      focused: true,
+      cwd: opts.cwd || '',
+      agent_status: 'idle',
+    });
+    return { tabId, paneId: id };
+  }
+
+  async createWorkspace(opts = {}) {
+    this.calls.push({ method: 'createWorkspace', args: [opts] });
+    const wsId = `ws-${this.snapshot.workspaces.length + 1}`;
+    const tabId = `t-ws-${this.snapshot.tabs.length + 1}`;
+    const paneId = `p-ws-${this.snapshot.panes.length + 1}`;
+    this.snapshot.workspaces.push({
+      workspace_id: wsId,
+      number: this.snapshot.workspaces.length + 1,
+      label: opts.label || 'New Workspace',
+      focused: true,
+      pane_count: 1,
+      tab_count: 1,
+    });
+    this.snapshot.tabs.push({
+      tab_id: tabId,
+      workspace_id: wsId,
+      number: 1,
+      label: opts.label || 'Tab 1',
+      focused: true,
+      pane_count: 1,
+    });
+    this.snapshot.panes.push({
+      pane_id: paneId,
+      workspace_id: wsId,
+      tab_id: tabId,
+      focused: true,
+      cwd: opts.cwd || '',
+      agent_status: 'idle',
+    });
+    return { workspaceId: wsId, tabId, paneId };
+  }
+
+  async startAgent(opts) {
+    this.calls.push({ method: 'startAgent', args: [opts] });
+    if (this.onStartAgent) {
+      await this.onStartAgent(opts, this);
+    }
+  }
+
+  async listAgentManifests() {
+    this.calls.push({ method: 'listAgentManifests', args: [] });
+    if (Array.isArray(this.agentManifests)) {
+      return structuredClone(this.agentManifests);
+    }
+    return [
+      { agent: 'claude' },
+      { agent: 'codex' },
+      { agent: 'copilot' },
+    ];
+  }
+
+  startEventStream() {}
+  stopEventStream() {}
+}
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `herdr-e2e-${prefix}-`));
+}
+
+function ensureDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+  return dirPath;
+}
+
+function writeClaudeSession(claudeProjectsDir, cwd, sessionId, lines) {
+  const dir = ensureDir(path.join(claudeProjectsDir, encodeClaudeProjectDir(cwd)));
+  const filePath = path.join(dir, `${sessionId}.jsonl`);
+  fs.writeFileSync(
+    filePath,
+    lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n',
+    'utf8',
+  );
+  return filePath;
+}
+
+async function startIsolatedServer(tmpDir, { herdrClient, machines, transcriptReaderOptions, agentStartDelayMs = 5 }) {
+  clearTranscriptCaches();
+  const pushConfigPath = path.join(tmpDir, 'push.json');
+  const archiveConfigPath = path.join(tmpDir, 'archived.json');
+  const pushManager = new PushManager({
+    configPath: pushConfigPath,
+    sender: async () => {},
+  });
+
+  const app = createAppServer({
+    host: '127.0.0.1',
+    port: 0,
+    herdrClient,
+    machines,
+    pushManager,
+    archiveConfigPath,
+    discoverMachines: false,
+    autoConnectHerdr: false,
+    staticDir: STATIC_DIR,
+    pollFastMs: 60,
+    pollIdleMs: 140,
+    previewRefreshMs: 500,
+    agentStartDelayMs,
+    transcriptReaderOptions,
+  });
+
+  const { host, port } = await app.start();
+  return {
+    app,
+    baseUrl: `http://${host}:${port}`,
+  };
+}
+
+async function createTrackedContext(browser, options = {}) {
+  const context = await browser.newContext({
+    viewport: MOBILE_VIEWPORT,
+    ...options,
+  });
+  const errors = [];
+  const attachErrorListeners = (page) => {
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        errors.push(`console.error: ${msg.text()}`);
+      }
+    });
+    page.on('pageerror', (err) => {
+      errors.push(`pageerror: ${err?.message || String(err)}`);
+    });
+  };
+  return {
+    context,
+    errors,
+    async newPage() {
+      const page = await context.newPage();
+      attachErrorListeners(page);
+      return page;
+    },
+    assertNoErrors() {
+      assert.equal(
+        errors.length,
+        0,
+        `Expected 0 console/page errors, got ${errors.length}:\n  - ${errors.join('\n  - ')}`,
+      );
+    },
+  };
+}
+
+async function waitFor(fn, { timeout = 8000, interval = 50, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fn();
+      if (res) return res;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  throw new Error(
+    `Timed out waiting for ${label} after ${timeout}ms${lastErr ? `: ${lastErr.message}` : ''}`,
+  );
+}
+
+async function assertNoHorizontalOverflow(page, maxWidth) {
+  const widths = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  assert.ok(
+    widths.scrollWidth <= maxWidth,
+    `Horizontal overflow detected: scrollWidth=${widths.scrollWidth} > maxWidth=${maxWidth} (clientWidth=${widths.clientWidth})`,
+  );
+  return widths;
+}
+
+async function getCardTitles(page) {
+  return page.locator('aside [role="button"] h3').allTextContents();
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: Default Recent ranking, Workspace tabs, Recent/Grouped toggle & Search
+// ---------------------------------------------------------------------------
+
+async function runSuite1(browser) {
+  const tmpDir = makeTempDir('s1');
+  let app = null;
+  let ctx = null;
+  try {
+    const claudeProjectsDir = ensureDir(path.join(tmpDir, 'claude-projects'));
+    const cwdNew = ensureDir(path.join(tmpDir, 'repos', 'api-gateway'));
+    const cwdMid = ensureDir(path.join(tmpDir, 'repos', 'checkout-ui'));
+    const cwdOld = ensureDir(path.join(tmpDir, 'repos', 'legacy-cache'));
+
+    const now = Date.now();
+    const ts1m = new Date(now - 60_000).toISOString();
+    const ts15m = new Date(now - 15 * 60_000).toISOString();
+    const ts3d = new Date(now - 3 * 86_400_000).toISOString();
+    const tsNow = new Date(now).toISOString();
+
+    writeClaudeSession(claudeProjectsDir, cwdNew, 'sess-new', [
+      { type: 'user', uuid: 'u1', timestamp: ts1m, message: { content: 'Deploy api-gateway' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        timestamp: ts1m,
+        message: { id: 'm1', content: [{ type: 'text', text: 'Gateway deployed cleanly.' }] },
+      },
+    ]);
+    writeClaudeSession(claudeProjectsDir, cwdMid, 'sess-mid', [
+      { type: 'user', uuid: 'u2', timestamp: ts15m, message: { content: 'Fix checkout cart' } },
+      {
+        type: 'assistant',
+        uuid: 'a2',
+        timestamp: ts15m,
+        message: { id: 'm2', content: [{ type: 'text', text: 'Checkout UI totals fixed.' }] },
+      },
+    ]);
+    // Last REAL message is 3 days ago, BUT append a brand-new cost-state line so file mtimeMs is NOW!
+    writeClaudeSession(claudeProjectsDir, cwdOld, 'sess-old', [
+      { type: 'user', uuid: 'u3', timestamp: ts3d, message: { content: 'Audit legacy cache' } },
+      {
+        type: 'assistant',
+        uuid: 'a3',
+        timestamp: ts3d,
+        message: { id: 'm3', content: [{ type: 'text', text: 'Cache eviction policy audited.' }] },
+      },
+      { type: 'cost-state', timestamp: tsNow, totalCostUsd: 0.42 },
+    ]);
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-old',
+      focused_pane_id: 'p-old',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Backend', focused: true, pane_count: 2, tab_count: 2 },
+        { workspace_id: 'ws-2', number: 2, label: 'Web App', focused: false, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-old', workspace_id: 'ws-1', number: 1, label: 'legacy-cache', focused: true, pane_count: 1 },
+        { tab_id: 't-mid', workspace_id: 'ws-2', number: 1, label: 'checkout-ui', focused: false, pane_count: 1 },
+        { tab_id: 't-new', workspace_id: 'ws-1', number: 2, label: 'api-gateway', focused: false, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-old',
+          workspace_id: 'ws-1',
+          tab_id: 't-old',
+          focused: true,
+          cwd: cwdOld,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'sess-old' },
+        },
+        {
+          pane_id: 'p-mid',
+          workspace_id: 'ws-2',
+          tab_id: 't-mid',
+          focused: false,
+          cwd: cwdMid,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'sess-mid' },
+        },
+        {
+          pane_id: 'p-new',
+          workspace_id: 'ws-1',
+          tab_id: 't-new',
+          focused: false,
+          cwd: cwdNew,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'sess-new' },
+        },
+      ],
+      agents: [
+        { pane_id: 'p-old', kind: 'claude', status: 'idle' },
+        { pane_id: 'p-mid', kind: 'claude', status: 'idle' },
+        { pane_id: 'p-new', kind: 'claude', status: 'idle' },
+      ],
+    };
+
+    const client = new MockHerdrClient(snapshot);
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: client,
+      transcriptReaderOptions: { claudeProjectsDir },
+    });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Wait for true Recent ranking: api-gateway (#1), checkout-ui (#2), legacy-cache (#3)
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return (
+          titles.length === 3 &&
+          titles[0] === 'api-gateway' &&
+          titles[1] === 'checkout-ui' &&
+          titles[2] === 'legacy-cache'
+        );
+      },
+      { label: 'Recent ranking order [api-gateway, checkout-ui, legacy-cache]' },
+    );
+
+    // Verify legacy-cache displays '3d ago' and was NOT floated by cost-state mtime
+    const oldCardText = await page.locator('aside [role="button"]').nth(2).textContent();
+    assert.ok(
+      oldCardText && oldCardText.includes('3d ago'),
+      `Expected legacy-cache card to show "3d ago", got: ${oldCardText}`,
+    );
+
+    // Recent pill active by default (aria-pressed="false" means flat Recent mode)
+    const toggleBtn = page.locator('aside button', { hasText: /^Recent$/ });
+    await toggleBtn.waitFor({ state: 'visible' });
+    assert.equal(await toggleBtn.getAttribute('aria-pressed'), 'false');
+
+    // Switch to 'Web App' workspace tab -> filters strictly to checkout-ui
+    await page
+      .locator('[role="tablist"][aria-label="Workspaces"] [role="tab"]', { hasText: 'Web App' })
+      .click();
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.length === 1 && titles[0] === 'checkout-ui';
+      },
+      { label: 'Web App tab filters to checkout-ui only' },
+    );
+
+    // Switch back to 'All' workspace tab
+    await page
+      .locator('[role="tablist"][aria-label="Workspaces"] [role="tab"]')
+      .first()
+      .click();
+    await waitFor(async () => (await getCardTitles(page)).length === 3, {
+      label: 'All tab restores 3 cards',
+    });
+
+    // Toggle Recent <-> Grouped
+    await page.locator('aside button', { hasText: /^Recent$/ }).click();
+    const groupedBtn = page.locator('aside button', { hasText: /^Grouped$/ });
+    await groupedBtn.waitFor({ state: 'visible' });
+    assert.equal(await groupedBtn.getAttribute('aria-pressed'), 'true');
+    const sectionHeaders = await page.locator('aside section h2').allTextContents();
+    assert.ok(
+      sectionHeaders.includes('Backend') && sectionHeaders.includes('Web App'),
+      `Expected Backend and Web App group headers, got: ${JSON.stringify(sectionHeaders)}`,
+    );
+
+    // Toggle back to Recent
+    await groupedBtn.click();
+    await page.locator('aside button', { hasText: /^Recent$/ }).waitFor({ state: 'visible' });
+    assert.equal(await page.locator('aside section h2').count(), 0);
+
+    // Search button expands inline search & filters cleanly
+    await page.locator('button[aria-label="Search sessions"]').click();
+    const searchInput = page.locator('input[placeholder="Search sessions, repos, messages…"]');
+    await searchInput.waitFor({ state: 'visible' });
+    await searchInput.fill('legacy');
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.length === 1 && titles[0] === 'legacy-cache';
+      },
+      { label: 'search filters to legacy-cache' },
+    );
+    await page.locator('button[aria-label="Clear search"]').click();
+    await waitFor(async () => (await getCardTitles(page)).length === 3, {
+      label: 'clearing search restores 3 cards',
+    });
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: Archive, Undo toast, idle->blocked auto-restore, blocked stays archived, Rename, 2-tap Close
+// ---------------------------------------------------------------------------
+
+async function runSuite2(browser) {
+  const tmpDir = makeTempDir('s2');
+  let app = null;
+  let ctx = null;
+  try {
+    const cwdNew = ensureDir(path.join(tmpDir, 'repos', 'api-gateway'));
+    const cwdMid = ensureDir(path.join(tmpDir, 'repos', 'checkout-ui'));
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-new',
+      focused_pane_id: 'p-new',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Backend', focused: true, pane_count: 2, tab_count: 2 },
+      ],
+      tabs: [
+        { tab_id: 't-new', workspace_id: 'ws-1', number: 1, label: 'api-gateway', focused: true, pane_count: 1 },
+        { tab_id: 't-mid', workspace_id: 'ws-1', number: 2, label: 'checkout-ui', focused: false, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-new',
+          workspace_id: 'ws-1',
+          tab_id: 't-new',
+          focused: true,
+          cwd: cwdNew,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+        {
+          pane_id: 'p-mid',
+          workspace_id: 'ws-1',
+          tab_id: 't-mid',
+          focused: false,
+          cwd: cwdMid,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [
+        { pane_id: 'p-new', kind: 'claude', status: 'idle' },
+        { pane_id: 'p-mid', kind: 'claude', status: 'idle' },
+      ],
+    };
+
+    const client = new MockHerdrClient(snapshot, {
+      'p-new': { ansi: 'Ready', clean: 'Ready' },
+      'p-mid': { ansi: 'Idle', clean: 'Idle' },
+    });
+
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    await waitFor(async () => (await getCardTitles(page)).length === 2, {
+      label: 'initial 2 cards',
+    });
+
+    // Right-click on p-mid (checkout-ui) -> Archive
+    const midCard = page.locator('aside [role="button"]', { hasText: 'checkout-ui' });
+    await midCard.click({ button: 'right' });
+    const actionSheet = page.locator('[role="dialog"][aria-label="Session actions"]');
+    await actionSheet.waitFor({ state: 'visible' });
+    await actionSheet.getByRole('button', { name: /Archive Session/ }).click();
+
+    // Disappears from All, Undo toast visible
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.length === 1 && titles[0] === 'api-gateway';
+      },
+      { label: 'checkout-ui removed from All after archiving' },
+    );
+    await page.getByRole('button', { name: 'Undo' }).waitFor({ state: 'visible' });
+
+    // Archived tab shows checkout-ui + Restore button
+    const statusBar = page.locator('[role="tablist"][aria-label="Session status filters"]');
+    await statusBar.locator('[role="tab"]', { hasText: 'Archived' }).click();
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.length === 1 && titles[0] === 'checkout-ui';
+      },
+      { label: 'Archived tab shows checkout-ui' },
+    );
+    await page.locator('button[aria-label="Restore checkout-ui"]').waitFor({ state: 'visible' });
+
+    // Return to All tab
+    await statusBar.locator('[role="tab"]', { hasText: /^All/ }).click();
+    await waitFor(async () => (await getCardTitles(page)).length === 1, {
+      label: 'All tab shows 1 active card',
+    });
+
+    // Simulate p-mid transitioning idle -> blocked -> auto-restores into All!
+    client.snapshot.panes[1].agent_status = 'blocked';
+    client.snapshot.agents[1].status = 'blocked';
+    client.emit('event', { type: 'agent_status_changed', pane_id: 'p-mid' });
+
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.includes('checkout-ui') && titles.includes('api-gateway');
+      },
+      { label: 'checkout-ui auto-restored on idle -> blocked' },
+    );
+
+    // Deliberately archive p-mid while ALREADY blocked -> trigger snapshot refresh -> MUST stay archived!
+    await page.locator('aside [role="button"]', { hasText: 'checkout-ui' }).click({ button: 'right' });
+    await actionSheet.waitFor({ state: 'visible' });
+    await actionSheet.getByRole('button', { name: /Archive Session/ }).click();
+
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.length === 1 && titles[0] === 'api-gateway';
+      },
+      { label: 'already-blocked checkout-ui archived' },
+    );
+
+    // Emit multiple snapshot refreshes while still blocked
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.waitForTimeout(250);
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.waitForTimeout(250);
+
+    const titlesAfterRefresh = await getCardTitles(page);
+    assert.deepEqual(
+      titlesAfterRefresh,
+      ['api-gateway'],
+      `Already-blocked archived pane bounced back into All: ${JSON.stringify(titlesAfterRefresh)}`,
+    );
+
+    // Open Action Sheet on p-new -> inline Rename to 'Gateway v2'
+    await page.locator('button[aria-label="Actions for api-gateway"]').click();
+    await actionSheet.waitFor({ state: 'visible' });
+    await actionSheet.getByRole('button', { name: /Rename Session/ }).click();
+    const renameInput = actionSheet.locator('input[placeholder="Session title"]');
+    await renameInput.waitFor({ state: 'visible' });
+    await renameInput.fill('Gateway v2');
+    await actionSheet.getByRole('button', { name: 'Save' }).click();
+
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        return titles.includes('Gateway v2');
+      },
+      { label: 'card updated to Gateway v2' },
+    );
+    const renameCalls = client.calls.filter((c) => c.method === 'renameTab');
+    assert.ok(
+      renameCalls.some((c) => c.args[0] === 't-new' && c.args[1] === 'Gateway v2'),
+      `Expected renameTab('t-new', 'Gateway v2'), got: ${JSON.stringify(renameCalls)}`,
+    );
+
+    // Open Action Sheet -> 2-tap Close Session in Herdr
+    await page.locator('button[aria-label="Actions for Gateway v2"]').click();
+    await actionSheet.waitFor({ state: 'visible' });
+    await actionSheet.getByRole('button', { name: /Close Session in Herdr/ }).click();
+
+    // 1st tap shows confirm prompt and MUST NOT call closePane yet
+    const confirmBtn = actionSheet.getByRole('button', { name: /Tap again to terminate terminal/ });
+    await confirmBtn.waitFor({ state: 'visible' });
+    assert.equal(
+      client.calls.filter((c) => c.method === 'closePane').length,
+      0,
+      'closePane must NOT be called on 1st tap',
+    );
+
+    // 2nd tap calls closePane
+    await confirmBtn.click();
+    await waitFor(
+      () => client.calls.some((c) => c.method === 'closePane' && c.args[0] === 'p-new'),
+      { label: 'closePane called on 2nd tap' },
+    );
+    await waitFor(async () => (await getCardTitles(page)).length === 0, {
+      label: 'Gateway v2 removed after closePane',
+    });
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: Dynamic 22+ Herdr Agents, More agents search & Custom CLI, Folder stability (>3s), & 450px iOS Keyboard Viewport
+// ---------------------------------------------------------------------------
+
+async function runSuite3(browser) {
+  const tmpDir = makeTempDir('s3');
+  let app = null;
+  let ctx = null;
+  try {
+    const cwdAlpha = ensureDir(path.join(tmpDir, 'repos', 'alpha-app'));
+    const cwdBeta = ensureDir(path.join(tmpDir, 'repos', 'beta-service'));
+
+    const manifests = [
+      'claude',
+      'codex',
+      'copilot',
+      'gemini',
+      'opencode',
+      'cursor',
+      'kimi',
+      'qwen',
+      'grok',
+      'devin',
+      'cline',
+      'droid',
+      'amp',
+      'nova-agent',
+    ].map((agent) => ({ agent, source: 'builtin' }));
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-1',
+      focused_pane_id: 'p-1',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Main', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-1', workspace_id: 'ws-1', number: 1, label: 'alpha-app', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-1',
+          workspace_id: 'ws-1',
+          tab_id: 't-1',
+          focused: true,
+          cwd: cwdAlpha,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [{ pane_id: 'p-1', kind: 'claude', status: 'idle' }],
+    };
+
+    const client = new MockHerdrClient(snapshot, { 'p-1': { ansi: 'Ready', clean: 'Ready' } }, {
+      agentManifests: manifests,
+    });
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    // Verify GET /api/agents directly includes all mocked manifests
+    const agentsRes = await fetch(`${srv.baseUrl}/api/agents`);
+    assert.equal(agentsRes.status, 200);
+    const agentsJson = await agentsRes.json();
+    const agentIds = agentsJson.agents.map((a) => a.id);
+    for (const id of ['claude', 'codex', 'copilot', 'gemini', 'opencode', 'cursor', 'kimi', 'qwen', 'grok', 'devin', 'nova-agent']) {
+      assert.ok(agentIds.includes(id), `Expected GET /api/agents to include "${id}"`);
+    }
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    // Install controllable visualViewport mock + window.scrollTo spy BEFORE page scripts run
+    await ctx.context.addInitScript(() => {
+      const listeners = { resize: new Set(), scroll: new Set() };
+      const state = { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, scale: 1 };
+      const mockVV = {
+        get width() { return state.width; },
+        get height() { return state.height; },
+        get offsetTop() { return state.offsetTop; },
+        get offsetLeft() { return state.offsetLeft; },
+        get pageTop() { return state.offsetTop; },
+        get pageLeft() { return state.offsetLeft; },
+        get scale() { return state.scale; },
+        addEventListener(type, fn) { listeners[type]?.add(fn); },
+        removeEventListener(type, fn) { listeners[type]?.delete(fn); },
+      };
+      Object.defineProperty(window, 'visualViewport', {
+        configurable: true,
+        get: () => mockVV,
+      });
+      window.__setMockVV = (height, offsetTop = 0) => {
+        state.height = height;
+        state.offsetTop = offsetTop;
+        for (const fn of listeners.resize) fn(new Event('resize'));
+        for (const fn of listeners.scroll) fn(new Event('scroll'));
+      };
+      window.__scrollToCalls = 0;
+      const origScrollTo = window.scrollTo.bind(window);
+      window.scrollTo = (...args) => {
+        window.__scrollToCalls += 1;
+        return origScrollTo(...args);
+      };
+    });
+
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Open New Session modal
+    await page.locator('aside header button[aria-label="New Session"]').click();
+    const modal = page.locator('.modal-viewport > div');
+    await modal.waitFor({ state: 'visible' });
+
+    // Verify primary grid + More agents button
+    await modal.locator('button[type="button"]', { hasText: 'Claude Code' }).waitFor({ state: 'visible' });
+    const moreBtn = modal.locator('button[type="button"]', { hasText: /More agents \(\d+\)/ });
+    await moreBtn.waitFor({ state: 'visible' });
+
+    // Expand More agents
+    await moreBtn.click();
+    const filterInput = modal.locator('input[placeholder="Filter agents…"]');
+    await filterInput.waitFor({ state: 'visible' });
+
+    // Test Custom CLI command input first
+    const customInput = modal.locator('input[placeholder="e.g. aider or goose"]');
+    await customInput.fill('aider');
+    await waitFor(
+      async () => (await modal.locator('button[type="submit"]').textContent())?.includes('Launch Aider'),
+      { label: 'Custom CLI updates CTA to Launch Aider' },
+    );
+    await customInput.fill('');
+
+    // Filter for gemini and select Gemini CLI (works whether gemini is in More agents or promoted if installed locally)
+    const geminiInDrawer = (await modal.locator('button[type="button"]', { hasText: 'Gemini CLI' }).count()) > 0;
+    if (geminiInDrawer) {
+      await filterInput.fill('gemini');
+      const filteredGemini = modal.locator('button[type="button"]', { hasText: 'Gemini CLI' }).first();
+      await filteredGemini.waitFor({ state: 'visible' });
+      await filteredGemini.click();
+    } else {
+      await filterInput.fill('nova');
+      await modal.locator('button[type="button"]', { hasText: 'Nova Agent' }).click();
+      await modal.locator('button[type="button"]', { hasText: 'Gemini CLI' }).first().click();
+    }
+
+    await waitFor(
+      async () => (await modal.locator('button[type="submit"]').textContent())?.includes('Launch Gemini CLI'),
+      { label: 'Launch CTA updates to Launch Gemini CLI' },
+    );
+
+    // Collapse More agents drawer so folder + name inputs are comfortably positioned
+    await moreBtn.click();
+
+    // Pick beta-service folder chip & verify stability for >3.1s across live snapshot updates
+    const betaChip = modal.locator('button', { hasText: 'beta-service' });
+    await betaChip.waitFor({ state: 'visible' });
+    await betaChip.click();
+
+    const cwdInput = modal.locator('input[placeholder*="Custom folder path"]');
+    assert.equal(await cwdInput.inputValue(), cwdBeta);
+
+    for (let i = 0; i < 4; i++) {
+      await page.waitForTimeout(800);
+      client.emit('event', { type: 'pane_updated', seq: i + 1 });
+    }
+    assert.equal(
+      await cwdInput.inputValue(),
+      cwdBeta,
+      'Selected folder input must NEVER reset across live snapshot updates (>3.1s)',
+    );
+
+    // Simulate 450px iOS keyboard viewport + 5 IME resize/scroll jitters while focusing Session name
+    await page.evaluate(() => {
+      window.__scrollToCalls = 0;
+    });
+    const nameInput = modal.locator('input[placeholder="Session name (optional)"]');
+    await nameInput.focus();
+
+    const jitters = [
+      [450, 0],
+      [451, 1],
+      [450, 0],
+      [449, 0],
+      [450, 1],
+    ];
+    for (const [h, top] of jitters) {
+      await page.evaluate(([vh, vt]) => window.__setMockVV(vh, vt), [h, top]);
+      await page.waitForTimeout(30);
+    }
+    await nameInput.type('Sprint Review');
+    await page.waitForTimeout(250);
+
+    const modalBox = await modal.boundingBox();
+    const inputBox = await nameInput.boundingBox();
+    const scrollToCalls = await page.evaluate(() => window.__scrollToCalls);
+
+    assert.ok(modalBox && modalBox.height <= 460, `Expected modal height <= 460px, got ${modalBox?.height}`);
+    assert.ok(
+      inputBox && inputBox.y >= 0 && inputBox.y + inputBox.height <= 465,
+      `Expected focused input inside 0..465px, got y=${inputBox?.y}, bottom=${inputBox ? inputBox.y + inputBox.height : 'null'}`,
+    );
+    assert.equal(scrollToCalls, 0, `Expected window.scrollTo called 0 times during typing, got ${scrollToCalls}`);
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: 0ms Branded Welcome Canvas (zero PowerShell flash) & Universal Markdown Fallback
+// ---------------------------------------------------------------------------
+
+async function runSuite4(browser) {
+  const tmpDir = makeTempDir('s4');
+  let app = null;
+  let ctx = null;
+  try {
+    const cwdDemo = ensureDir(path.join(tmpDir, 'repos', 'demo-app'));
+    const cwdGemini = ensureDir(path.join(tmpDir, 'repos', 'gemini-lab'));
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-gemini',
+      focused_pane_id: 'p-gemini',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Lab', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-gemini', workspace_id: 'ws-1', number: 1, label: 'gemini-lab', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-gemini',
+          workspace_id: 'ws-1',
+          tab_id: 't-gemini',
+          focused: true,
+          cwd: cwdGemini,
+          agent: 'gemini',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [{ pane_id: 'p-gemini', kind: 'gemini', status: 'idle' }],
+    };
+
+    const geminiMd = '**Hello** from Gemini!\n\n```python\nprint(1)\n```';
+    const pwshBoot = [
+      'PowerShell 7.5.0',
+      'Loading personal and system profiles took 389ms.',
+      `PS ${cwdDemo}> claude`,
+    ].join('\n');
+
+    const client = new MockHerdrClient(
+      snapshot,
+      {
+        'p-gemini': { ansi: geminiMd, clean: geminiMd },
+      },
+      {
+        onCreateTab: (opts, self) => {
+          const tabId = 't-launch';
+          const paneId = 'p-launch';
+          self.snapshot.tabs.push({
+            tab_id: tabId,
+            workspace_id: opts.workspace_id || 'ws-1',
+            number: 2,
+            label: opts.label || 'claude',
+            focused: true,
+            pane_count: 1,
+          });
+          // Initially agent is undefined and pane shows PowerShell profile bootstrap output
+          self.snapshot.panes.push({
+            pane_id: paneId,
+            workspace_id: opts.workspace_id || 'ws-1',
+            tab_id: tabId,
+            focused: true,
+            cwd: opts.cwd || cwdDemo,
+            agent: undefined,
+            agent_status: 'idle',
+          });
+          self.paneContent[paneId] = { ansi: pwshBoot, clean: pwshBoot };
+          return { tabId, paneId };
+        },
+      },
+    );
+
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client, agentStartDelayMs: 5 });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Launch Claude Code from New Session modal
+    await page.locator('aside header button[aria-label="New Session"]').click();
+    const modal = page.locator('.modal-viewport > div');
+    await modal.waitFor({ state: 'visible' });
+    await modal.locator('button[type="submit"]').click();
+
+    // Verify 0ms Branded Welcome Canvas: Claude Code + Starting Claude…, ZERO PowerShell leak, disabled starters
+    const main = page.locator('main');
+    await main.locator('h3', { hasText: 'Claude Code' }).waitFor({ state: 'visible' });
+    await main.getByText('Starting Claude…').waitFor({ state: 'visible' });
+
+    const bootingText = await main.textContent();
+    assert.ok(
+      !bootingText.includes('PowerShell 7.5.0') && !bootingText.includes('Loading personal and system profiles'),
+      `PowerShell bootstrap leaked into Welcome Canvas: ${bootingText}`,
+    );
+
+    const starterBtn = main.getByRole('button', { name: /Explain this codebase/ });
+    assert.equal(await starterBtn.isDisabled(), true, 'Starter prompts must be disabled while starting up');
+
+    // Transition mock pane to agent: 'claude' + Claude mascot / billing / context screen
+    const launchedPane = client.snapshot.panes.find((p) => p.pane_id === 'p-launch');
+    launchedPane.agent = 'claude';
+    client.snapshot.agents.push({ pane_id: 'p-launch', kind: 'claude', status: 'idle' });
+    const claudeBanner = [
+      ' ▝▜██████▀  Claude Code v2.1',
+      '            API Usage Billing',
+      '            Context 1M (4%)',
+      '❯',
+    ].join('\n');
+    client.paneContent['p-launch'] = { ansi: claudeBanner, clean: claudeBanner };
+    client.emit('event', { type: 'agent_started', pane_id: 'p-launch' });
+
+    // Welcome Canvas switches to Ready with enabled starter prompts and zero mascot/billing leak
+    await main.getByText('Ready', { exact: true }).waitFor({ state: 'visible' });
+    await waitFor(async () => !(await starterBtn.isDisabled()), {
+      label: 'starter prompts enabled when Ready',
+    });
+
+    const readyText = await main.textContent();
+    for (const forbidden of ['▝▜██████▀', 'API Usage Billing', 'Context 1M (4%)']) {
+      assert.ok(
+        !readyText.includes(forbidden),
+        `Claude banner junk "${forbidden}" leaked into Welcome Canvas`,
+      );
+    }
+
+    // Navigate back & open Gemini pane (no JSONL adapter) -> Universal Markdown Fallback
+    await page.locator('button[aria-label="Back to sessions"]').click();
+    await page
+      .locator('aside [role="button"]', {
+        has: page.locator('h3', { hasText: /^gemini-lab$/ }),
+      })
+      .click();
+
+    await main.locator('.md-content strong', { hasText: 'Hello' }).waitFor({ state: 'visible' });
+    const pyCode = main.locator('.md-content code.language-python');
+    await pyCode.waitFor({ state: 'visible' });
+    assert.ok((await pyCode.textContent())?.includes('print(1)'));
+    assert.ok(
+      (await pyCode.locator('[class*="hljs-"]').count()) > 0,
+      'Expected highlight.js spans inside code.language-python',
+    );
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: Full CommonMark + GFM Markdown + Inline Image Lightbox (390x844)
+// ---------------------------------------------------------------------------
+
+async function runSuite5(browser) {
+  const tmpDir = makeTempDir('s5');
+  let app = null;
+  let ctx = null;
+  try {
+    const claudeProjectsDir = ensureDir(path.join(tmpDir, 'claude-projects'));
+    const cwdDir = ensureDir(path.join(tmpDir, 'repos', 'md-suite'));
+
+    // Write a real synthetic PNG inside cwd
+    const pngName = 'arch-diagram.png';
+    fs.writeFileSync(path.join(cwdDir, pngName), Buffer.from(SAMPLE_PNG_BASE64, 'base64'));
+
+    const longBashCmd =
+      'curl -sSL https://api.example.com/v2/deployments/canary/status --header "Authorization: Bearer tok_0123456789abcdef0123456789" --retry 5';
+    assert.ok(longBashCmd.length >= 110);
+
+    const kitchenSinkMd = [
+      '1. Run the verification command:',
+      '',
+      '   ```bash',
+      `   ${longBashCmd}`,
+      '   ```',
+      '',
+      '2. Untagged output snippet inside list:',
+      '',
+      '   ```',
+      '   untagged_block_line = 42',
+      '   ```',
+      '',
+      '```ts',
+      'const computeScore = (items: string[]): number => items.length * 2;',
+      '```',
+      '',
+      '```powershell',
+      'Get-ChildItem -Path $env:TEMP | Where-Object { $_.Length -gt 0 }',
+      '```',
+      '',
+      '```diff',
+      '@@ -1,2 +1,2 @@',
+      '-const oldTimeout = 1000;',
+      '+const newTimeout = 5000;',
+      '```',
+      '',
+      '- [x] Parser verified',
+      '- [ ] Release notes drafted',
+      '',
+      '| Service | Latency |',
+      '| --- | --- |',
+      '| Gateway | 12ms |',
+      '',
+      '> [!TIP]',
+      '> Always verify mobile overflow at 390px width.',
+      '',
+      '$$',
+      'E=mc^2',
+      '$$',
+      '',
+      'Keep $PATH and $100 untouched as literal text, and render inline multi-backtick `` ```bash `` cleanly.',
+      '',
+      `Saved architecture diagram to ${pngName}.`,
+    ].join('\n');
+
+    const nowIso = new Date().toISOString();
+    writeClaudeSession(claudeProjectsDir, cwdDir, 'sess-md', [
+      { type: 'user', uuid: 'u1', timestamp: nowIso, message: { content: 'Show kitchen sink markdown' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        timestamp: nowIso,
+        message: { id: 'm-md', content: [{ type: 'text', text: kitchenSinkMd }] },
+      },
+    ]);
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-md',
+      focused_pane_id: 'p-md',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Docs', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-md', workspace_id: 'ws-1', number: 1, label: 'md-suite', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-md',
+          workspace_id: 'ws-1',
+          tab_id: 't-md',
+          focused: true,
+          cwd: cwdDir,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'sess-md' },
+        },
+      ],
+      agents: [{ pane_id: 'p-md', kind: 'claude', status: 'idle' }],
+    };
+
+    const client = new MockHerdrClient(snapshot);
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: client,
+      transcriptReaderOptions: { claudeProjectsDir },
+    });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(`${srv.baseUrl}/?machine=local&pane=p-md`, { waitUntil: 'networkidle' });
+
+    const md = page.locator('main .md-content');
+    await md.waitFor({ state: 'visible' });
+
+    // 1. Nested bash code block inside <ol><li> with 110+ char command
+    const nestedBash = md.locator('ol li pre code.language-bash');
+    await nestedBash.waitFor({ state: 'visible' });
+    assert.ok((await nestedBash.textContent())?.includes('https://api.example.com/v2/deployments/canary/status'));
+
+    // 2. Untagged code block inside <ol><li> has NO inline-code border
+    const untaggedCode = md.locator('ol li pre code', { hasText: 'untagged_block_line = 42' });
+    await untaggedCode.waitFor({ state: 'visible' });
+    const untaggedBorderWidth = await untaggedCode.evaluate(
+      (el) => window.getComputedStyle(el).borderTopWidth,
+    );
+    assert.equal(untaggedBorderWidth, '0px', `Untagged code inside list must have no border, got ${untaggedBorderWidth}`);
+
+    // 3. TypeScript & PowerShell syntax highlighting
+    const tsCode = md.locator('code.language-ts');
+    await tsCode.waitFor({ state: 'visible' });
+    assert.ok((await tsCode.locator('[class*="hljs-"]').count()) > 0, 'TypeScript block should be highlighted');
+
+    const psCode = md.locator('code.language-powershell');
+    await psCode.waitFor({ state: 'visible' });
+    assert.ok((await psCode.locator('[class*="hljs-"]').count()) > 0, 'PowerShell block should be highlighted');
+
+    // 4. Diff green (+) and red (-) lines
+    await md.locator('div.text-emerald-300', { hasText: '+const newTimeout = 5000;' }).waitFor({ state: 'visible' });
+    await md.locator('div.text-rose-300', { hasText: '-const oldTimeout = 1000;' }).waitFor({ state: 'visible' });
+
+    // 5. GFM checkboxes
+    const checkboxes = md.locator('input[type="checkbox"]');
+    assert.equal(await checkboxes.count(), 2);
+    assert.equal(await checkboxes.nth(0).isChecked(), true);
+    assert.equal(await checkboxes.nth(1).isChecked(), false);
+
+    // 6. GFM table
+    await md.locator('table th', { hasText: 'Service' }).waitFor({ state: 'visible' });
+    await md.locator('table td', { hasText: '12ms' }).waitFor({ state: 'visible' });
+
+    // 7. > [!TIP] callout
+    await md.getByText('Tip', { exact: true }).waitFor({ state: 'visible' });
+    const mdText = await md.textContent();
+    assert.ok(!mdText.includes('[!TIP]'), 'Raw [!TIP] marker should be converted to Tip callout');
+    assert.ok(mdText.includes('Always verify mobile overflow at 390px width.'));
+
+    // 8. KaTeX $$ E=mc^2 $$
+    const katexEl = md.locator('.katex');
+    await katexEl.first().waitFor({ state: 'visible' });
+    assert.ok((await katexEl.first().textContent())?.includes('E=mc'));
+
+    // 9. $PATH and $100 preserved literally (not swallowed by math)
+    assert.ok(mdText.includes('$PATH'), 'Expected $PATH to be preserved');
+    assert.ok(mdText.includes('$100'), 'Expected $100 to be preserved');
+
+    // 10. Inline multi-backtick `` ```bash ``
+    const inlineMultiTick = md.locator('p code', { hasText: '```bash' });
+    await inlineMultiTick.waitFor({ state: 'visible' });
+    assert.equal((await inlineMultiTick.textContent())?.trim(), '```bash');
+
+    // 11. Inline image card loads real PNG -> tap to open Lightbox -> close Lightbox
+    const inlineImgBtn = page.locator(`button[title="View ${pngName}"]`);
+    await inlineImgBtn.waitFor({ state: 'visible' });
+    await waitFor(
+      async () =>
+        inlineImgBtn.locator('img').evaluate((img) => img.complete && img.naturalWidth > 0),
+      { label: 'inline PNG loaded' },
+    );
+
+    await inlineImgBtn.click();
+    const lightbox = page.locator(`[role="dialog"][aria-label="${pngName}"]`);
+    await lightbox.waitFor({ state: 'visible' });
+    await waitFor(
+      async () =>
+        lightbox.locator('img').first().evaluate((img) => img.complete && img.naturalWidth > 0),
+      { label: 'lightbox enlarged image visible' },
+    );
+
+    await page.locator('button[aria-label="Close lightbox"]').click();
+    await lightbox.waitFor({ state: 'hidden' });
+
+    // Strictly scrollWidth === 390 (zero horizontal overflow)
+    const { scrollWidth } = await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    assert.equal(scrollWidth, MOBILE_VIEWPORT.width, `Expected scrollWidth === 390, got ${scrollWidth}`);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: Structured Transcripts for Claude, Codex (cwd fallback), & Copilot (events.jsonl)
+// ---------------------------------------------------------------------------
+
+async function runSuite6(browser) {
+  const tmpDir = makeTempDir('s6');
+  let app = null;
+  let ctx = null;
+  try {
+    const claudeProjectsDir = ensureDir(path.join(tmpDir, 'claude-projects'));
+    const codexSessionsDir = ensureDir(path.join(tmpDir, 'codex-sessions'));
+    const copilotSessionStateDir = ensureDir(path.join(tmpDir, 'copilot-state'));
+
+    const cwdClaude = ensureDir(path.join(tmpDir, 'repos', 'claude-repo'));
+    const cwdCodex = ensureDir(path.join(tmpDir, 'repos', 'codex-repo'));
+    const cwdCopilot = ensureDir(path.join(tmpDir, 'repos', 'copilot-repo'));
+
+    const nowIso = new Date().toISOString();
+
+    // 1. Claude fixture
+    writeClaudeSession(claudeProjectsDir, cwdClaude, 'claude-s6', [
+      { type: 'user', uuid: 'cu1', timestamp: nowIso, message: { content: 'Inspect health checks' } },
+      {
+        type: 'assistant',
+        uuid: 'ca1',
+        timestamp: nowIso,
+        message: {
+          id: 'cm1',
+          content: [{ type: 'text', text: 'Structured **Claude** transcript verified.' }],
+        },
+      },
+    ]);
+
+    // 2. Codex fixture (NO agent_session on pane -> resolved via cwd + visibleText!)
+    const codexDayDir = ensureDir(path.join(codexSessionsDir, '2026', '12', '14'));
+    const codexFile = path.join(codexDayDir, 'rollout-2026-12-14-codex-s6.jsonl');
+    const codexLines = [
+      { type: 'session_meta', timestamp: nowIso, payload: { id: 'codex-s6', cwd: cwdCodex } },
+      { type: 'turn_context', timestamp: nowIso, payload: { model: 'gpt-5-codex' } },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '<environment_context>HIDDEN_WRAPPER_JUNK</environment_context>' }],
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'hello codex' }],
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Structured **Codex** transcript verified.' }],
+        },
+      },
+    ];
+    fs.writeFileSync(codexFile, codexLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+
+    // 3. Copilot fixture (events.jsonl with synthetic source:'memory' + real user/assistant + tool)
+    const copilotSessDir = ensureDir(path.join(copilotSessionStateDir, 'copilot-s6'));
+    const copilotEventsPath = path.join(copilotSessDir, 'events.jsonl');
+    const copilotLines = [
+      { type: 'session.start', timestamp: nowIso, data: { context: { cwd: cwdCopilot } } },
+      {
+        type: 'user.message',
+        id: 'mem-1',
+        timestamp: nowIso,
+        data: { source: 'memory', content: 'SYNTHETIC_MEMORY_SECRET_DO_NOT_SHOW' },
+      },
+      {
+        type: 'user.message',
+        id: 'u-cop-1',
+        timestamp: nowIso,
+        data: { content: 'Check build script' },
+      },
+      {
+        type: 'assistant.message',
+        id: 'a-cop-1',
+        timestamp: nowIso,
+        data: {
+          content: 'Structured **Copilot** transcript verified.',
+          toolRequests: [
+            { toolCallId: 'tc-cop-1', name: 'view', arguments: { path: 'package.json' } },
+          ],
+        },
+      },
+      {
+        type: 'tool.execution_complete',
+        timestamp: nowIso,
+        data: { toolCallId: 'tc-cop-1', success: true, result: { content: '{"name":"herdr"}' } },
+      },
+      { type: 'assistant.turn_end', timestamp: nowIso, data: {} },
+    ];
+    fs.writeFileSync(
+      copilotEventsPath,
+      copilotLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-claude',
+      focused_pane_id: 'p-claude',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Agents', focused: true, pane_count: 3, tab_count: 3 },
+      ],
+      tabs: [
+        { tab_id: 't-claude', workspace_id: 'ws-1', number: 1, label: 'Claude Task', focused: true, pane_count: 1 },
+        { tab_id: 't-codex', workspace_id: 'ws-1', number: 2, label: 'Codex Task', focused: false, pane_count: 1 },
+        { tab_id: 't-copilot', workspace_id: 'ws-1', number: 3, label: 'Copilot Task', focused: false, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-claude',
+          workspace_id: 'ws-1',
+          tab_id: 't-claude',
+          focused: true,
+          cwd: cwdClaude,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'claude-s6' },
+        },
+        {
+          pane_id: 'p-codex',
+          workspace_id: 'ws-1',
+          tab_id: 't-codex',
+          focused: false,
+          cwd: cwdCodex,
+          agent: 'codex',
+          agent_status: 'idle',
+          agent_session: undefined,
+        },
+        {
+          pane_id: 'p-copilot',
+          workspace_id: 'ws-1',
+          tab_id: 't-copilot',
+          focused: false,
+          cwd: cwdCopilot,
+          agent: 'copilot',
+          agent_status: 'idle',
+          agent_session: { agent: 'copilot', kind: 'path', value: copilotEventsPath },
+        },
+      ],
+      agents: [
+        { pane_id: 'p-claude', kind: 'claude', status: 'idle' },
+        { pane_id: 'p-codex', kind: 'codex', status: 'idle' },
+        { pane_id: 'p-copilot', kind: 'copilot', status: 'idle' },
+      ],
+    };
+
+    const codexVisible = 'OpenAI Codex (v0.1.0)\n› hello codex\n• Worked for 2s\n';
+    const copilotVisible = 'GitHub Copilot CLI v1.0\nCurrent  Sessions  Issues\n';
+
+    const client = new MockHerdrClient(snapshot, {
+      'p-claude': { ansi: 'Claude Code banner', clean: 'Claude Code banner' },
+      'p-codex': { ansi: codexVisible, clean: codexVisible },
+      'p-copilot': { ansi: copilotVisible, clean: copilotVisible },
+    });
+
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: client,
+      transcriptReaderOptions: {
+        claudeProjectsDir,
+        codexSessionsDir,
+        copilotSessionStateDir,
+      },
+    });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    const main = page.locator('main');
+
+    // Check Claude
+    await page.locator('aside [role="button"]', { hasText: 'Claude Task' }).click();
+    await main.locator('.md-content strong', { hasText: 'Claude' }).waitFor({ state: 'visible' });
+    await main.locator('span', { hasText: /^Claude$/ }).waitFor({ state: 'visible' });
+    assert.ok((await main.textContent())?.includes('Structured Claude transcript verified.'));
+
+    // Check Codex (cwd fallback without agent_session)
+    await page.locator('button[aria-label="Back to sessions"]').click();
+    await page.locator('aside [role="button"]', { hasText: 'Codex Task' }).click();
+    await main.locator('.md-content strong', { hasText: 'Codex' }).waitFor({ state: 'visible' });
+    await main.locator('span', { hasText: /^Codex$/ }).waitFor({ state: 'visible' });
+    const codexDom = await main.textContent();
+    assert.ok(codexDom.includes('hello codex'));
+    assert.ok(codexDom.includes('Structured Codex transcript verified.'));
+    assert.ok(!codexDom.includes('HIDDEN_WRAPPER_JUNK'), 'Codex wrapper leaked');
+    assert.ok(!codexDom.includes('OpenAI Codex (v0.1.0)'), 'Codex raw banner leaked');
+
+    // Check Copilot (events.jsonl with memory skip + tool pill)
+    await page.locator('button[aria-label="Back to sessions"]').click();
+    await page.locator('aside [role="button"]', { hasText: 'Copilot Task' }).click();
+    await main.locator('.md-content strong', { hasText: 'Copilot' }).waitFor({ state: 'visible' });
+    await main.locator('span', { hasText: /^Copilot$/ }).waitFor({ state: 'visible' });
+    await main.getByText('view · package.json').waitFor({ state: 'visible' });
+    const copilotDom = await main.textContent();
+    assert.ok(copilotDom.includes('Structured Copilot transcript verified.'));
+    assert.ok(!copilotDom.includes('SYNTHETIC_MEMORY_SECRET_DO_NOT_SHOW'), 'Copilot synthetic memory leaked');
+    assert.ok(!copilotDom.includes('GitHub Copilot CLI v1.0'), 'Copilot raw banner leaked');
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: Mobile Shell Typing (Chat, Term Live mode + Backspace, & TUI Shell ConPTY)
+// ---------------------------------------------------------------------------
+
+async function runSuite7(browser) {
+  const tmpDir = makeTempDir('s7');
+  let app = null;
+  let ctx = null;
+  try {
+    const cwdShell = ensureDir(path.join(tmpDir, 'repos', 'shell-work'));
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-shell',
+      focused_pane_id: 'p-shell',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Terminal', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-shell', workspace_id: 'ws-1', number: 1, label: 'PowerShell', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-shell',
+          workspace_id: 'ws-1',
+          tab_id: 't-shell',
+          focused: true,
+          cwd: cwdShell,
+          terminal_title: 'pwsh.exe',
+          agent_status: 'unknown',
+        },
+      ],
+      agents: [],
+    };
+
+    const client = new MockHerdrClient(
+      snapshot,
+      {
+        'p-shell': { ansi: 'PS > \r\n', clean: 'PS > \n' },
+      },
+      { enableSendInput: true },
+    );
+
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(`${srv.baseUrl}/?machine=local&pane=p-shell`, { waitUntil: 'networkidle' });
+
+    // 1. Chat mode on pwsh.exe shell pane
+    const shellTextarea = page.locator('textarea[placeholder="Run command in shell…"]');
+    await shellTextarea.waitFor({ state: 'visible' });
+    assert.equal(await shellTextarea.getAttribute('autocapitalize'), 'none');
+    assert.equal(await shellTextarea.getAttribute('autocorrect'), 'off');
+
+    await shellTextarea.fill('ls -la');
+    await shellTextarea.press('Enter');
+
+    await waitFor(
+      () =>
+        client.calls.some(
+          (c) =>
+            c.method === 'sendInput' &&
+            c.args[0] === 'p-shell' &&
+            c.args[1]?.text === 'ls -la' &&
+            Array.isArray(c.args[1]?.keys) &&
+            c.args[1].keys.includes('enter'),
+        ),
+      { label: 'server received sendInput for shell command' },
+    );
+    assert.equal(
+      client.calls.filter((c) => c.method === 'promptAgent').length,
+      0,
+      'Shell pane must NOT route commands to promptAgent',
+    );
+
+    // 2. Switch to Term -> toggle Live mode -> type 'hi' + Backspace
+    await page.locator('main header button', { hasText: /^Term$/ }).click();
+    await page.locator('button[aria-label="Switch to live keys mode"]').click();
+
+    const liveInput = page.locator('input[placeholder="Live keys (type / IME)…"]');
+    await liveInput.waitFor({ state: 'visible' });
+    await liveInput.focus();
+    await page.keyboard.type('hi');
+    await page.keyboard.press('Backspace');
+
+    await waitFor(
+      () => {
+        const sentText = client.calls
+          .filter((c) => c.method === 'sendText' && c.args[0] === 'p-shell')
+          .map((c) => c.args[1])
+          .join('');
+        const sentBackspace = client.calls.some(
+          (c) =>
+            c.method === 'sendKeys' &&
+            c.args[0] === 'p-shell' &&
+            Array.isArray(c.args[1]) &&
+            c.args[1].includes('Backspace'),
+        );
+        return sentText.includes('hi') && sentBackspace;
+      },
+      { label: 'Live mode sent sendText(hi) and sendKeys([Backspace])' },
+    );
+
+    // 3. Switch to TUI -> click Shell -> verify real PTY connects & Cmd input sends + clears
+    await page.locator('main header button', { hasText: /^TUI$/ }).click();
+    await page.locator('main button', { hasText: /^Shell$/ }).click();
+
+    // Switch back from Live mode to Cmd mode so 'Run command…' input is active
+    const toCmdBtn = page.locator('button[aria-label="Switch to command line mode"]');
+    if (await toCmdBtn.isVisible()) {
+      await toCmdBtn.click();
+    }
+
+    // Wait for real PTY shell connection (green Connected dot)
+    await page.locator('main span[title="Connected"]').waitFor({ state: 'visible', timeout: 10_000 });
+
+    const cmdInput = page.locator('input[placeholder="Run command…"]');
+    await cmdInput.waitFor({ state: 'visible' });
+    await cmdInput.fill('echo E2E_SHELL_OK');
+    await cmdInput.press('Enter');
+
+    await waitFor(async () => (await cmdInput.inputValue()) === '', {
+      label: 'TUI Cmd input cleared after sending to real PTY',
+    });
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 8: Push Notifications Modal, iOS Home Screen Banner, & 3-Channel Deep-Link Navigation
+// ---------------------------------------------------------------------------
+
+async function runSuite8(browser) {
+  const tmpDir = makeTempDir('s8');
+  let app = null;
+  let ctx = null;
+  let iosCtx = null;
+  try {
+    const cwdAlpha = ensureDir(path.join(tmpDir, 'repos', 'alpha'));
+    const cwdBeta = ensureDir(path.join(tmpDir, 'repos', 'beta'));
+
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 'p-alpha',
+      focused_pane_id: 'p-alpha',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Core', focused: true, pane_count: 2, tab_count: 2 },
+      ],
+      tabs: [
+        { tab_id: 't-alpha', workspace_id: 'ws-1', number: 1, label: 'Alpha', focused: true, pane_count: 1 },
+        { tab_id: 't-mid', workspace_id: 'ws-1', number: 2, label: 'Beta', focused: false, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-alpha',
+          workspace_id: 'ws-1',
+          tab_id: 't-alpha',
+          focused: true,
+          cwd: cwdAlpha,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+        {
+          pane_id: 'p-mid',
+          workspace_id: 'ws-1',
+          tab_id: 't-mid',
+          focused: false,
+          cwd: cwdBeta,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [
+        { pane_id: 'p-alpha', kind: 'claude', status: 'idle' },
+        { pane_id: 'p-mid', kind: 'claude', status: 'idle' },
+      ],
+    };
+
+    const client = new MockHerdrClient(snapshot, {
+      'p-alpha': { ansi: 'Alpha ready', clean: 'Alpha ready' },
+      'p-mid': { ansi: 'Beta ready', clean: 'Beta ready' },
+    });
+
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    // Part A: NotificationsModal switches + toggle Task finishes
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    await page.locator('button[aria-label="Notifications"]').click();
+    const switches = page.locator('[role="switch"]');
+    assert.equal(await switches.count(), 3, 'Expected 3 switches in NotificationsModal');
+
+    const doneSwitch = page.locator('[role="switch"][aria-label="Notify when task finishes"]');
+    const before = await doneSwitch.getAttribute('aria-checked');
+    assert.equal(before, 'true');
+    await doneSwitch.click();
+    assert.equal(await doneSwitch.getAttribute('aria-checked'), 'false');
+    await doneSwitch.click();
+    assert.equal(await doneSwitch.getAttribute('aria-checked'), 'true');
+    await page.locator('button[aria-label="Close notifications"]').click();
+
+    // Part B: iPhone Safari non-standalone UA -> Home Screen install banner with zero overflow
+    iosCtx = await createTrackedContext(browser, {
+      viewport: MOBILE_VIEWPORT,
+      userAgent: IPHONE_UA,
+    });
+    const iosPage = await iosCtx.newPage();
+    await iosPage.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    await iosPage.locator('button[aria-label="Notifications"]').click();
+    await iosPage
+      .getByText('Install to Home Screen for iPhone Push')
+      .waitFor({ state: 'visible' });
+    await assertNoHorizontalOverflow(iosPage, MOBILE_VIEWPORT.width);
+    iosCtx.assertNoErrors();
+    await iosCtx.context.close();
+    iosCtx = null;
+
+    // Part C: 3 Deep-Link Navigation Channels (Alpha <-> Beta + dismissing open modals)
+    // Start on Alpha with NotificationsModal open
+    await page.locator('aside [role="button"]', { hasText: 'Alpha' }).click();
+    await page.locator('main header h2', { hasText: 'Alpha' }).waitFor({ state: 'visible' });
+    await page.locator('button[aria-label="Session actions"]').click();
+    await page.locator('main button', { hasText: /^Notifications$/ }).click();
+    await page.locator('button[aria-label="Close notifications"]').waitFor({ state: 'visible' });
+
+    // Channel 1: Cache Storage 'herdr-nav-v1' + focus wake (dropped postMessage fallback)
+    await page.evaluate(async () => {
+      const cache = await caches.open('herdr-nav-v1');
+      await cache.put(
+        '/__herdr_pending_nav',
+        new Response(
+          JSON.stringify({
+            id: 'e2e-cache-nav-1',
+            machineId: 'local',
+            paneId: 'p-mid',
+            ts: Date.now(),
+          }),
+          { headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await page.locator('button[aria-label="Close notifications"]').waitFor({ state: 'hidden' });
+    await page.locator('main header h2', { hasText: 'Beta' }).waitFor({ state: 'visible' });
+
+    // Channel 2: BroadcastChannel('herdr-nav') while NewSessionModal is open
+    await page.locator('button[aria-label="Session actions"]').click();
+    await page.locator('main button', { hasText: /^New Session$/ }).click();
+    await page.locator('.modal-viewport > div').waitFor({ state: 'visible' });
+
+    await page.evaluate(() => {
+      const bc = new BroadcastChannel('herdr-nav');
+      bc.postMessage({
+        type: 'OPEN_PANE',
+        id: 'e2e-bc-nav-2',
+        machineId: 'local',
+        paneId: 'p-alpha',
+      });
+      bc.close();
+    });
+
+    await page.locator('.modal-viewport > div').waitFor({ state: 'hidden' });
+    await page.locator('main header h2', { hasText: 'Alpha' }).waitFor({ state: 'visible' });
+
+    // Channel 3: Cold-start URL /?machine=local&pane=p-mid
+    const coldPage = await ctx.newPage();
+    await coldPage.goto(`${srv.baseUrl}/?machine=local&pane=p-mid`, { waitUntil: 'networkidle' });
+    await coldPage.locator('main header h2', { hasText: 'Beta' }).waitFor({ state: 'visible' });
+    await assertNoHorizontalOverflow(coldPage, MOBILE_VIEWPORT.width);
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (iosCtx) await iosCtx.context.close().catch(() => {});
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 9: iOS Standalone PWA 58px Safe-Top Clearance & Frosted Header Modes
+// ---------------------------------------------------------------------------
+
+async function runSuite9(browser) {
+  const tmpDir = makeTempDir('s9');
+  let app = null;
+  let pwaCtx = null;
+  let safariCtx = null;
+  try {
+    const cwdApp = ensureDir(path.join(tmpDir, 'repos', 'pwa-app'));
+    const snapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-1',
+      focused_pane_id: 'p-1',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Mobile', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-1', workspace_id: 'ws-1', number: 1, label: 'pwa-app', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-1',
+          workspace_id: 'ws-1',
+          tab_id: 't-1',
+          focused: true,
+          cwd: cwdApp,
+          agent: 'claude',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [{ pane_id: 'p-1', kind: 'claude', status: 'idle' }],
+    };
+
+    const client = new MockHerdrClient(snapshot, { 'p-1': { ansi: 'Ready', clean: 'Ready' } });
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    // Part A: Simulated iPhone Standalone PWA (390x844, navigator.standalone = true, env safe-area = 0px)
+    pwaCtx = await createTrackedContext(browser, {
+      viewport: MOBILE_VIEWPORT,
+      userAgent: IPHONE_UA,
+    });
+    await pwaCtx.context.addInitScript(() => {
+      Object.defineProperty(navigator, 'standalone', {
+        configurable: true,
+        get: () => true,
+      });
+      Object.defineProperty(window, 'screen', {
+        configurable: true,
+        value: { width: 390, height: 844, availWidth: 390, availHeight: 844 },
+      });
+    });
+
+    const pwaPage = await pwaCtx.newPage();
+    await pwaPage.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    const pwaMetrics = await pwaPage.evaluate(() => {
+      const safeTopVar = window
+        .getComputedStyle(document.documentElement)
+        .getPropertyValue('--safe-top-effective')
+        .trim();
+      const homeHeader = document.querySelector('aside header');
+      const homePaddingTop = homeHeader ? window.getComputedStyle(homeHeader).paddingTop : '';
+      return { safeTopVar, homePaddingTop };
+    });
+    assert.equal(pwaMetrics.safeTopVar, '58px', `Expected --safe-top-effective: 58px, got ${pwaMetrics.safeTopVar}`);
+    assert.equal(pwaMetrics.homePaddingTop, '58px', `Expected Home header padding-top: 58px, got ${pwaMetrics.homePaddingTop}`);
+
+    // Enter Chat view -> main header is absolute with 58px padding-top
+    await pwaPage.locator('aside [role="button"]', { hasText: 'pwa-app' }).click();
+    await pwaPage.locator('main header h2', { hasText: 'pwa-app' }).waitFor({ state: 'visible' });
+    const chatHeader = await pwaPage.locator('main header').evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return { position: cs.position, paddingTop: cs.paddingTop };
+    });
+    assert.equal(chatHeader.position, 'absolute', `Expected Chat header position: absolute, got ${chatHeader.position}`);
+    assert.equal(chatHeader.paddingTop, '58px', `Expected Chat header padding-top: 58px, got ${chatHeader.paddingTop}`);
+
+    // Switch to Term view -> main header is relative
+    await pwaPage.locator('main header button', { hasText: /^Term$/ }).click();
+    const termHeader = await pwaPage.locator('main header').evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return { position: cs.position, paddingTop: cs.paddingTop };
+    });
+    assert.equal(termHeader.position, 'relative', `Expected Term header position: relative, got ${termHeader.position}`);
+    assert.equal(termHeader.paddingTop, '58px', `Expected Term header padding-top: 58px, got ${termHeader.paddingTop}`);
+
+    await assertNoHorizontalOverflow(pwaPage, MOBILE_VIEWPORT.width);
+    pwaCtx.assertNoErrors();
+
+    // Part B: Regular non-standalone Safari keeps headerPaddingTop === '0px'
+    safariCtx = await createTrackedContext(browser, {
+      viewport: MOBILE_VIEWPORT,
+      userAgent: IPHONE_UA,
+    });
+    await safariCtx.context.addInitScript(() => {
+      Object.defineProperty(navigator, 'standalone', {
+        configurable: true,
+        get: () => false,
+      });
+      Object.defineProperty(window, 'screen', {
+        configurable: true,
+        value: { width: 390, height: 844, availWidth: 390, availHeight: 844 },
+      });
+    });
+
+    const safariPage = await safariCtx.newPage();
+    await safariPage.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    const safariPaddingTop = await safariPage
+      .locator('aside header')
+      .evaluate((el) => window.getComputedStyle(el).paddingTop);
+    assert.equal(
+      safariPaddingTop,
+      '0px',
+      `Expected non-standalone Safari Home header padding-top: 0px, got ${safariPaddingTop}`,
+    );
+
+    await assertNoHorizontalOverflow(safariPage, MOBILE_VIEWPORT.width);
+    safariCtx.assertNoErrors();
+  } finally {
+    if (pwaCtx) await pwaCtx.context.close().catch(() => {});
+    if (safariCtx) await safariCtx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 10: Multi-Machine (Local <-> gpu-box identical pane_id 'w1:p1') & Desktop 1280x800
+// ---------------------------------------------------------------------------
+
+async function runSuite10(browser) {
+  const tmpDir = makeTempDir('s10');
+  let app = null;
+  let ctx = null;
+  try {
+    const cwdLocal = ensureDir(path.join(tmpDir, 'repos', 'local-api'));
+
+    const localSnapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-local',
+      focused_tab_id: 't-local',
+      focused_pane_id: 'w1:p1',
+      workspaces: [
+        { workspace_id: 'ws-local', number: 1, label: 'Workstation', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-local', workspace_id: 'ws-local', number: 1, label: 'Local API', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'w1:p1',
+          workspace_id: 'ws-local',
+          tab_id: 't-local',
+          focused: true,
+          cwd: cwdLocal,
+          terminal_title: 'Local API',
+          agent_status: 'idle',
+        },
+      ],
+      agents: [],
+    };
+
+    const gpuSnapshot = {
+      version: '0.9.1',
+      protocol: 2,
+      focused_workspace_id: 'ws-gpu',
+      focused_tab_id: 't-gpu',
+      focused_pane_id: 'w1:p1',
+      workspaces: [
+        { workspace_id: 'ws-gpu', number: 1, label: 'Training', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-gpu', workspace_id: 'ws-gpu', number: 1, label: 'GPU Trainer', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'w1:p1',
+          workspace_id: 'ws-gpu',
+          tab_id: 't-gpu',
+          focused: true,
+          cwd: '/home/ubuntu/trainer',
+          terminal_title: 'GPU Trainer',
+          agent_status: 'working',
+        },
+      ],
+      agents: [],
+    };
+
+    const localClient = new MockHerdrClient(localSnapshot, {
+      'w1:p1': { ansi: 'LOCAL_API_LIVE_OUTPUT', clean: 'LOCAL_API_LIVE_OUTPUT' },
+    });
+    const gpuClient = new MockHerdrClient(gpuSnapshot, {
+      'w1:p1': { ansi: 'GPU_TRAINER_EPOCH_42', clean: 'GPU_TRAINER_EPOCH_42' },
+    });
+
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: localClient,
+      machines: [
+        {
+          id: 'gpu-box',
+          label: 'gpu-box',
+          target: 'ubuntu@gpu-box',
+          client: gpuClient,
+        },
+      ],
+    });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: DESKTOP_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Verify Desktop Master-Detail layout side-by-side without overflow
+    const asideBox = await page.locator('aside').boundingBox();
+    const mainBox = await page.locator('main').boundingBox();
+    assert.ok(asideBox && asideBox.width >= 300, `Expected visible desktop sidebar, got ${JSON.stringify(asideBox)}`);
+    assert.ok(mainBox && mainBox.width >= 700, `Expected visible desktop detail pane, got ${JSON.stringify(mainBox)}`);
+    assert.ok(
+      asideBox.x + asideBox.width <= mainBox.x + 2,
+      `Expected sidebar and detail pane side-by-side, got aside=${JSON.stringify(asideBox)} main=${JSON.stringify(mainBox)}`,
+    );
+
+    // Local active initially
+    await page.locator('aside [role="button"] h3', { hasText: 'Local API' }).waitFor({ state: 'visible' });
+    await page.locator('main header h2', { hasText: 'Local API' }).waitFor({ state: 'visible' });
+    await page.locator('main', { hasText: 'LOCAL_API_LIVE_OUTPUT' }).waitFor({ state: 'visible' });
+
+    // Switch machine pill to gpu-box (identical pane_id 'w1:p1')
+    const machineTabs = page.locator('[role="tablist"][aria-label="Machines"] [role="tab"]');
+    await machineTabs.filter({ hasText: 'gpu-box' }).click();
+
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        const header = await page.locator('main header h2').textContent();
+        const body = await page.locator('main').textContent();
+        return (
+          titles.length === 1 &&
+          titles[0] === 'GPU Trainer' &&
+          header?.trim() === 'GPU Trainer' &&
+          body?.includes('GPU_TRAINER_EPOCH_42') &&
+          !body?.includes('LOCAL_API_LIVE_OUTPUT')
+        );
+      },
+      { label: 'clean switch to gpu-box with zero local leakage' },
+    );
+
+    // Switch back to Local
+    await machineTabs.filter({ hasText: 'Local' }).click();
+    await waitFor(
+      async () => {
+        const titles = await getCardTitles(page);
+        const header = await page.locator('main header h2').textContent();
+        const body = await page.locator('main').textContent();
+        return (
+          titles.length === 1 &&
+          titles[0] === 'Local API' &&
+          header?.trim() === 'Local API' &&
+          body?.includes('LOCAL_API_LIVE_OUTPUT') &&
+          !body?.includes('GPU_TRAINER_EPOCH_42')
+        );
+      },
+      { label: 'clean switch back to Local with zero gpu-box leakage' },
+    );
+
+    await assertNoHorizontalOverflow(page, DESKTOP_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+const SUITES = [
+  {
+    name: 'Default Recent ranking, Workspace tabs, Recent/Grouped toggle, & Search (390x844)',
+    run: runSuite1,
+  },
+  {
+    name: 'Archive, Undo toast, idle->blocked auto-restore, blocked stays archived, Rename, & 2-tap Close (390x844)',
+    run: runSuite2,
+  },
+  {
+    name: 'Dynamic Herdr Agents, More agents search & Custom CLI, Folder stability (>3s), & 450px iOS Keyboard (390x844)',
+    run: runSuite3,
+  },
+  {
+    name: '0ms Branded Welcome Canvas (zero PowerShell flash) & Universal Markdown Fallback (390x844)',
+    run: runSuite4,
+  },
+  {
+    name: 'Full CommonMark + GFM Markdown + Inline Image Lightbox (390x844)',
+    run: runSuite5,
+  },
+  {
+    name: 'Structured Transcripts for Claude, Codex (cwd fallback), & Copilot (events.jsonl) (390x844)',
+    run: runSuite6,
+  },
+  {
+    name: 'Mobile Shell Typing (Chat, Term Live mode + Backspace, & TUI Shell ConPTY) (390x844)',
+    run: runSuite7,
+  },
+  {
+    name: 'Push Notifications Modal, iOS Home Screen Banner, & 3-Channel Deep-Link Navigation (390x844)',
+    run: runSuite8,
+  },
+  {
+    name: 'iOS Standalone PWA 58px Safe-Top Clearance & Frosted Header Modes (390x844)',
+    run: runSuite9,
+  },
+  {
+    name: 'Multi-Machine (Local <-> gpu-box identical pane_id w1:p1) & Desktop Master-Detail (1280x800)',
+    run: runSuite10,
+  },
+];
+
+async function main() {
+  const playwright = resolvePlaywright();
+  const executablePath = resolveChromiumExecutable(playwright);
+
+  let browser = null;
+  let passed = 0;
+  let failed = 0;
+  const startedAt = Date.now();
+
+  try {
+    browser = await playwright.chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+
+    for (let i = 0; i < SUITES.length; i++) {
+      const suite = SUITES[i];
+      const idx = i + 1;
+      const t0 = Date.now();
+      try {
+        await suite.run(browser);
+        passed += 1;
+        console.log(`✔ [${idx}/${SUITES.length}] ${suite.name} (${Date.now() - t0}ms)`);
+      } catch (err) {
+        failed += 1;
+        console.error(`✖ [${idx}/${SUITES.length}] ${suite.name} (${Date.now() - t0}ms)`);
+        console.error(`  ${err instanceof Error ? err.stack || err.message : String(err)}`);
+      }
+    }
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
+  console.log(`\nE2E summary: ${passed} passed, ${failed} failed (${elapsed}s)`);
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.stack || err.message : String(err));
+  process.exit(1);
+});

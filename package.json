@@ -58,6 +58,7 @@
     "start": "node server/dist/index.js",
     "start:tunnel": "node server/dist/index.js --tunnel",
     "tunnel": "node scripts/tunnel.mjs",
-    "test": "npm --workspace server run test && npm --workspace web run typecheck"
+    "test": "npm --workspace server run test && npm --workspace web run typecheck",
+    "test:e2e": "node scripts/e2e.mjs"
   }
 }

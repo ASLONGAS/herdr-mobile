@@ -111,6 +111,25 @@ export interface AgentStartOptions {
   args?: string[];
 }
 
+export interface AgentManifestEntry {
+  agent: string;
+  source?: string;
+  source_kind?: string;
+  active_version?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentDescriptor {
+  id: string;
+  label: string;
+  description: string;
+  command: string;
+  installed: boolean;
+  runningCount: number;
+  hasTranscriptAdapter: boolean;
+  source: 'manifest' | 'builtin';
+}
+
 export interface HerdrEvent {
   type?: string;
   event?: string;
@@ -142,6 +161,7 @@ export interface IHerdrClient {
     raw?: unknown;
   }>;
   startAgent(opts: AgentStartOptions): Promise<void>;
+  listAgentManifests?(): Promise<AgentManifestEntry[]>;
   startEventStream(): void;
   stopEventStream(): void;
   on(event: 'event', listener: (ev: HerdrEvent) => void): this;

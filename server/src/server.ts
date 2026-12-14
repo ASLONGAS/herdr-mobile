@@ -4,6 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
+import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
 import { ArchiveManager } from './archive-manager.js';
 import { AuthManager } from './auth.js';
 import { HerdrClient, HerdrRpcError } from './herdr-client.js';
@@ -1952,6 +1953,28 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/agents') {
+        const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url));
+        const mState = getMachineState(machine.id);
+        let snap = mState.cachedSnapshot;
+        if (!snap) {
+          try {
+            snap = await client.getSnapshot();
+            mState.cachedSnapshot = snap;
+          } catch {
+            snap = null;
+          }
+        }
+        const agents = await discoverMachineAgents({
+          machineId: machine.id,
+          isLocal: machine.isLocal,
+          client,
+          snapshot: snap,
+        });
+        sendJson(res, 200, { machineId: machine.id, agents });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/folders') {
         const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url));
         const mState = getMachineState(machine.id);
@@ -1986,14 +2009,21 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const direction: 'right' | 'down' = body.direction === 'down' ? 'down' : 'right';
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
         const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : undefined;
-        const rawAgentKind = typeof body.agentKind === 'string' ? body.agentKind.trim().toLowerCase() : '';
-        const agentKind: 'claude' | 'codex' | 'copilot' | 'shell' | undefined =
-          rawAgentKind === 'claude' ||
-          rawAgentKind === 'codex' ||
-          rawAgentKind === 'copilot' ||
-          rawAgentKind === 'shell'
-            ? rawAgentKind
-            : undefined;
+        let agentKind: string | undefined;
+        if (body.agentKind !== undefined && body.agentKind !== null && body.agentKind !== '') {
+          if (typeof body.agentKind !== 'string') {
+            sendJson(res, 400, { error: 'Invalid agentKind' });
+            return;
+          }
+          const rawAgentKind = body.agentKind.trim().toLowerCase();
+          if (rawAgentKind) {
+            if (!isSafeAgentKind(rawAgentKind)) {
+              sendJson(res, 400, { error: 'Invalid agentKind' });
+              return;
+            }
+            agentKind = rawAgentKind;
+          }
+        }
         const args = Array.isArray(body.args)
           ? body.args.filter((a): a is string => typeof a === 'string')
           : undefined;
@@ -2036,10 +2066,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         }
 
         let agentStarted = false;
-        if (
-          paneId &&
-          (agentKind === 'claude' || agentKind === 'codex' || agentKind === 'copilot')
-        ) {
+        if (paneId && agentKind && agentKind !== 'shell') {
           const uniqueName = `${agentKind}-${Date.now().toString(36).slice(-5)}`;
           if (agentStartDelayMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, agentStartDelayMs));

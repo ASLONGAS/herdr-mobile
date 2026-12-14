@@ -34,6 +34,10 @@ export interface PaneInfo {
   cwd?: string;
   agent?: string;
   display_agent?: string;
+  agent_session?: {
+    agent?: string;
+    [key: string]: unknown;
+  };
   terminal_title?: string;
   terminal_title_stripped?: string;
   agent_status?: AgentStatus;
@@ -184,7 +188,7 @@ export interface ChatMessage {
 }
 
 export interface ChatTranscript {
-  source: 'claude' | 'codex' | 'copilot';
+  source: string;
   sessionId: string;
   messages: ChatMessage[];
   lastPreview: string;
@@ -201,7 +205,23 @@ export interface FoldersResponse {
   folders: FolderEntry[];
 }
 
-export type CreateSessionAgentKind = 'claude' | 'codex' | 'copilot' | 'shell';
+export interface AgentDescriptor {
+  id: string;
+  label: string;
+  description: string;
+  command: string;
+  installed: boolean;
+  runningCount: number;
+  hasTranscriptAdapter: boolean;
+  source: 'manifest' | 'builtin';
+}
+
+export interface AgentsResponse {
+  machineId: string;
+  agents: AgentDescriptor[];
+}
+
+export type CreateSessionAgentKind = string;
 
 export interface CreateSessionRequest {
   machine?: string;

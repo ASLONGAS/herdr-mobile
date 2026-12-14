@@ -5,6 +5,7 @@ import {
   Folder,
   Loader2,
   Rows2,
+  Search,
   Server,
   Sparkles,
   Terminal,
@@ -12,12 +13,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  AgentDescriptor,
   CreateSessionAgentKind,
   FolderEntry,
   PaneInfo,
   WorkspaceInfo,
 } from '../types';
-import { basenamePath } from '../utils/format';
+import { basenamePath, getAgentTheme } from '../utils/format';
 
 interface NewSessionModalProps {
   open: boolean;
@@ -32,42 +34,89 @@ interface NewSessionModalProps {
 
 type PlacementMode = 'tab' | 'workspace' | 'split';
 
-const AGENT_CARDS: {
-  kind: CreateSessionAgentKind;
-  label: string;
-  desc: string;
-  activeClass: string;
-  dotClass: string;
-}[] = [
+const FALLBACK_AGENTS: AgentDescriptor[] = [
   {
-    kind: 'claude',
+    id: 'claude',
     label: 'Claude Code',
-    desc: 'Anthropic agent',
-    activeClass: 'border-violet-500/45 bg-violet-500/14 text-violet-100 shadow-[0_0_0_1px_rgba(139,92,246,0.2)]',
-    dotClass: 'bg-violet-400',
+    description: 'Anthropic agent',
+    command: 'claude',
+    installed: true,
+    runningCount: 0,
+    hasTranscriptAdapter: true,
+    source: 'builtin',
   },
   {
-    kind: 'codex',
+    id: 'codex',
     label: 'Codex CLI',
-    desc: 'OpenAI agent',
-    activeClass: 'border-emerald-500/45 bg-emerald-500/14 text-emerald-100 shadow-[0_0_0_1px_rgba(16,185,129,0.2)]',
-    dotClass: 'bg-emerald-400',
+    description: 'OpenAI agent',
+    command: 'codex',
+    installed: true,
+    runningCount: 0,
+    hasTranscriptAdapter: true,
+    source: 'builtin',
   },
   {
-    kind: 'copilot',
+    id: 'copilot',
     label: 'Copilot CLI',
-    desc: 'GitHub agent',
-    activeClass: 'border-sky-500/45 bg-sky-500/14 text-sky-100 shadow-[0_0_0_1px_rgba(14,165,233,0.2)]',
-    dotClass: 'bg-sky-400',
-  },
-  {
-    kind: 'shell',
-    label: 'Shell',
-    desc: 'Plain terminal',
-    activeClass: 'border-zinc-400/40 bg-zinc-500/15 text-zinc-100 shadow-[0_0_0_1px_rgba(161,161,170,0.2)]',
-    dotClass: 'bg-zinc-400',
+    description: 'GitHub agent',
+    command: 'copilot',
+    installed: true,
+    runningCount: 0,
+    hasTranscriptAdapter: true,
+    source: 'builtin',
   },
 ];
+
+const CORE_AGENT_IDS = ['claude', 'codex', 'copilot'] as const;
+const MAX_PRIMARY_AI_AGENTS = 5;
+const MIN_PRIMARY_AI_AGENTS = 3;
+
+function partitionAgents(allAgents: AgentDescriptor[]): {
+  primaryAgents: AgentDescriptor[];
+  extraAgents: AgentDescriptor[];
+} {
+  const aiAgents = allAgents.filter((a) => a.id.trim().toLowerCase() !== 'shell');
+  const primary: AgentDescriptor[] = [];
+  const seen = new Set<string>();
+
+  const add = (agent: AgentDescriptor | undefined) => {
+    if (!agent) return;
+    const key = agent.id.toLowerCase();
+    if (seen.has(key) || primary.length >= MAX_PRIMARY_AI_AGENTS) return;
+    seen.add(key);
+    primary.push(agent);
+  };
+
+  const corePresent = CORE_AGENT_IDS.map((id) =>
+    aiAgents.find((a) => a.id.toLowerCase() === id)
+  ).filter((a): a is AgentDescriptor => Boolean(a));
+
+  const installedOrActive = aiAgents.filter((a) => a.installed || a.runningCount > 0);
+  const installedCore = corePresent.filter((a) => a.installed || a.runningCount > 0);
+  const otherInstalled = installedOrActive.filter(
+    (a) => !CORE_AGENT_IDS.includes(a.id.toLowerCase() as (typeof CORE_AGENT_IDS)[number])
+  );
+
+  for (const agent of installedCore) add(agent);
+  for (const agent of otherInstalled) {
+    const remainingCoreCount = corePresent.filter((c) => !seen.has(c.id.toLowerCase())).length;
+    if (primary.length + remainingCoreCount >= MAX_PRIMARY_AI_AGENTS) break;
+    add(agent);
+  }
+
+  for (const agent of corePresent) add(agent);
+  for (const agent of otherInstalled) add(agent);
+
+  if (primary.length < MIN_PRIMARY_AI_AGENTS) {
+    for (const agent of aiAgents) {
+      if (primary.length >= MIN_PRIMARY_AI_AGENTS) break;
+      add(agent);
+    }
+  }
+
+  const extra = aiAgents.filter((a) => !seen.has(a.id.toLowerCase()));
+  return { primaryAgents: primary, extraAgents: extra };
+}
 
 export function NewSessionModal({
   open,
@@ -80,6 +129,11 @@ export function NewSessionModal({
   onCreated,
 }: NewSessionModalProps) {
   const [agentKind, setAgentKind] = useState<CreateSessionAgentKind>('claude');
+  const [useCustomAgent, setUseCustomAgent] = useState(false);
+  const [customCommand, setCustomCommand] = useState('');
+  const [moreAgentsOpen, setMoreAgentsOpen] = useState(false);
+  const [agentFilter, setAgentFilter] = useState('');
+
   const [mode, setMode] = useState<PlacementMode>('tab');
   const [splitDirection, setSplitDirection] = useState<'right' | 'down'>('right');
   const [workspaceId, setWorkspaceId] = useState<string>('');
@@ -88,6 +142,8 @@ export function NewSessionModal({
   const [agentArgs, setAgentArgs] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
+  const [agents, setAgents] = useState<AgentDescriptor[]>(FALLBACK_AGENTS);
+  const [loadingAgents, setLoadingAgents] = useState(false);
   const [folders, setFolders] = useState<FolderEntry[]>([]);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -113,12 +169,18 @@ export function NewSessionModal({
     setLabel('');
     setAgentArgs('');
     setShowAdvanced(false);
+    setMoreAgentsOpen(false);
+    setAgentFilter('');
+    setUseCustomAgent(false);
+    setCustomCommand('');
     setWorkspaceId(
       initialWorkspaceId || currentPane?.workspace_id || currentWorkspaces[0]?.workspace_id || ''
     );
 
     let cancelled = false;
     setLoadingFolders(true);
+    setLoadingAgents(true);
+
     api
       .getFolders(machineId)
       .then((res) => {
@@ -137,6 +199,20 @@ export function NewSessionModal({
         if (!cancelled) setLoadingFolders(false);
       });
 
+    api
+      .getAgents(machineId)
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res?.agents) ? res.agents.filter((a) => a && a.id) : [];
+        setAgents(list.length > 0 ? list : FALLBACK_AGENTS);
+      })
+      .catch(() => {
+        if (!cancelled) setAgents(FALLBACK_AGENTS);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAgents(false);
+      });
+
     return () => {
       cancelled = true;
     };
@@ -150,6 +226,20 @@ export function NewSessionModal({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  const { primaryAgents, extraAgents } = useMemo(() => partitionAgents(agents), [agents]);
+
+  const filteredExtraAgents = useMemo(() => {
+    const q = agentFilter.trim().toLowerCase();
+    if (!q) return extraAgents;
+    return extraAgents.filter(
+      (a) =>
+        a.id.toLowerCase().includes(q) ||
+        a.label.toLowerCase().includes(q) ||
+        a.command.toLowerCase().includes(q) ||
+        a.description.toLowerCase().includes(q)
+    );
+  }, [extraAgents, agentFilter]);
 
   const folderChips = useMemo(() => {
     const seen = new Set<string>();
@@ -172,17 +262,42 @@ export function NewSessionModal({
 
   if (!open) return null;
 
-  const selectedCard = AGENT_CARDS.find((c) => c.kind === agentKind) ?? AGENT_CARDS[0];
+  const trimmedCustom = customCommand.trim();
+  const effectiveAgentKind = useCustomAgent ? trimmedCustom : agentKind;
+  const isShellSelected = !useCustomAgent && effectiveAgentKind === 'shell';
+
+  const selectedDescriptor = !useCustomAgent
+    ? agents.find((a) => a.id.toLowerCase() === effectiveAgentKind.toLowerCase())
+    : undefined;
+  const selectedTheme = getAgentTheme(effectiveAgentKind || 'shell');
+  const selectedDisplayName = isShellSelected
+    ? 'Shell'
+    : useCustomAgent
+      ? trimmedCustom
+        ? selectedTheme.displayName
+        : 'Custom CLI'
+      : selectedDescriptor?.label || selectedTheme.displayName;
+
+  const selectedExtraAgent = !useCustomAgent
+    ? extraAgents.find((a) => a.id.toLowerCase() === agentKind.toLowerCase())
+    : undefined;
+  const hasDrawerSelection = Boolean(selectedExtraAgent || (useCustomAgent && trimmedCustom));
+  const shellTheme = getAgentTheme('shell');
+
+  const handleSelectAgent = (id: string) => {
+    setUseCustomAgent(false);
+    setAgentKind(id);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || !effectiveAgentKind) return;
     setSubmitting(true);
     setError(null);
 
     try {
       const parsedArgs =
-        agentKind !== 'shell'
+        effectiveAgentKind !== 'shell'
           ? agentArgs
               .trim()
               .split(/\s+/)
@@ -197,11 +312,11 @@ export function NewSessionModal({
         direction: mode === 'split' ? splitDirection : undefined,
         cwd: cwd.trim() || undefined,
         label: label.trim() || undefined,
-        agentKind,
+        agentKind: effectiveAgentKind,
         args: parsedArgs.length > 0 ? parsedArgs : undefined,
       });
 
-      onCreated(res.paneId, agentKind);
+      onCreated(res.paneId, effectiveAgentKind);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create session');
@@ -259,37 +374,237 @@ export function NewSessionModal({
           onSubmit={(e) => void handleSubmit(e)}
           className="flex-1 space-y-5 overflow-y-auto px-5 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
         >
-          {/* Step 1: Choose Agent (2x2 tactile grid) */}
-          <div className="space-y-2">
-            <label className="block text-[11.5px] font-semibold tracking-wide text-zinc-400 uppercase">
-              Agent
-            </label>
+          {/* Step 1: Choose Agent (Primary 2-column grid + expandable More Agents drawer) */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <label className="block text-[11.5px] font-semibold tracking-wide text-zinc-400 uppercase">
+                Agent
+              </label>
+              {loadingAgents && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Detecting…
+                </span>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 gap-2">
-              {AGENT_CARDS.map((card) => {
-                const selected = agentKind === card.kind;
+              {primaryAgents.map((agent) => {
+                const theme = getAgentTheme(agent.id);
+                const selected =
+                  !useCustomAgent && agentKind.toLowerCase() === agent.id.toLowerCase();
                 return (
                   <button
-                    key={card.kind}
+                    key={agent.id}
                     type="button"
-                    onClick={() => setAgentKind(card.kind)}
-                    className={`flex flex-col items-start gap-1 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] ${
+                    onClick={() => handleSelectAgent(agent.id)}
+                    className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] ${
                       selected
-                        ? card.activeClass
+                        ? theme.activeCardClass
                         : 'border-white/[0.08] bg-[#0c0c10] text-zinc-300 hover:border-white/15 hover:bg-[#131319]'
                     }`}
                   >
                     <div className="flex w-full items-center justify-between gap-2">
-                      <span className="text-[13.5px] font-semibold">{card.label}</span>
+                      <span className="truncate text-[13.5px] font-semibold">
+                        {agent.label || theme.displayName}
+                      </span>
                       <span
-                        className={`h-2 w-2 rounded-full ${
-                          selected ? card.dotClass : 'bg-zinc-700'
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          selected
+                            ? theme.dotClass
+                            : agent.installed
+                              ? 'bg-emerald-400/75'
+                              : 'bg-zinc-700'
                         }`}
                       />
                     </div>
-                    <span className="text-[11.5px] opacity-70">{card.desc}</span>
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <span className="min-w-0 truncate text-[11.5px] opacity-70">
+                        {agent.description || `${agent.command} CLI`}
+                      </span>
+                      {agent.installed && (
+                        <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
+                          {agent.runningCount > 0 ? `${agent.runningCount} active` : 'Installed'}
+                        </span>
+                      )}
+                    </div>
                   </button>
                 );
               })}
+
+              {/* Dedicated Shell Card */}
+              <button
+                type="button"
+                onClick={() => handleSelectAgent('shell')}
+                className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] ${
+                  isShellSelected
+                    ? shellTheme.activeCardClass
+                    : 'border-white/[0.08] bg-[#0c0c10] text-zinc-300 hover:border-white/15 hover:bg-[#131319]'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="truncate text-[13.5px] font-semibold">Shell</span>
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      isShellSelected ? shellTheme.dotClass : 'bg-zinc-700'
+                    }`}
+                  />
+                </div>
+                <span className="truncate text-[11.5px] opacity-70">Plain terminal</span>
+              </button>
+            </div>
+
+            {/* Expandable More Agents + Custom CLI Drawer */}
+            <div className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0c0c10]">
+              <button
+                type="button"
+                onClick={() => setMoreAgentsOpen((v) => !v)}
+                aria-expanded={moreAgentsOpen}
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.03] hover:text-zinc-100"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${
+                      moreAgentsOpen ? 'rotate-180' : '-rotate-90'
+                    }`}
+                  />
+                  <span>
+                    {extraAgents.length > 0
+                      ? `More agents (${extraAgents.length})`
+                      : 'Custom CLI command'}
+                  </span>
+                </span>
+                {hasDrawerSelection && (
+                  <span
+                    className={`inline-flex max-w-[160px] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${selectedTheme.badgeClass}`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${selectedTheme.dotClass}`} />
+                    <span className="truncate">{selectedDisplayName}</span>
+                  </span>
+                )}
+              </button>
+
+              {moreAgentsOpen && (
+                <div className="space-y-2.5 border-t border-white/[0.06] px-3 py-3">
+                  {extraAgents.length > 6 && (
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                      <input
+                        type="text"
+                        value={agentFilter}
+                        onChange={(e) => setAgentFilter(e.target.value)}
+                        onFocus={(e) => scrollFieldIntoView(e.currentTarget)}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        placeholder="Filter agents…"
+                        className="h-10 w-full rounded-xl border border-white/[0.08] bg-[#111116] pr-8 pl-8 text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none sm:h-9 sm:text-[12.5px]"
+                      />
+                      {agentFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setAgentFilter('')}
+                          aria-label="Clear filter"
+                          className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-zinc-500 hover:text-zinc-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {extraAgents.length > 0 && (
+                    <div className="max-h-52 overflow-y-auto pr-0.5">
+                      {filteredExtraAgents.length === 0 ? (
+                        <p className="py-3 text-center text-[11.5px] text-zinc-500">
+                          No matching agents
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {filteredExtraAgents.map((agent) => {
+                            const theme = getAgentTheme(agent.id);
+                            const selected =
+                              !useCustomAgent &&
+                              agentKind.toLowerCase() === agent.id.toLowerCase();
+                            return (
+                              <button
+                                key={agent.id}
+                                type="button"
+                                onClick={() => handleSelectAgent(agent.id)}
+                                title={agent.description || agent.command}
+                                className={`flex min-w-0 items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-all active:scale-[0.98] ${
+                                  selected
+                                    ? theme.activeCardClass
+                                    : 'border-white/[0.07] bg-[#111116] text-zinc-300 hover:border-white/15 hover:bg-[#16161d]'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    className={`h-2 w-2 shrink-0 rounded-full ${
+                                      selected ? theme.dotClass : 'bg-zinc-600'
+                                    }`}
+                                  />
+                                  <span className="truncate text-[12px] font-medium">
+                                    {agent.label || theme.displayName}
+                                  </span>
+                                </span>
+                                {agent.installed && (
+                                  <span
+                                    title="Installed"
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                                  />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Custom CLI Command */}
+                  <div
+                    className={`space-y-1.5 ${
+                      extraAgents.length > 0 ? 'border-t border-white/[0.06] pt-2.5' : ''
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-zinc-400">
+                        Custom CLI command
+                      </span>
+                      {useCustomAgent && trimmedCustom && (
+                        <span className="text-[10.5px] font-semibold text-emerald-300">
+                          Selected
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={customCommand}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCustomCommand(val);
+                        setUseCustomAgent(val.trim().length > 0);
+                      }}
+                      onFocus={(e) => {
+                        if (customCommand.trim().length > 0) {
+                          setUseCustomAgent(true);
+                        }
+                        scrollFieldIntoView(e.currentTarget);
+                      }}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      placeholder="e.g. aider or goose"
+                      className={`h-10 w-full rounded-xl border bg-[#111116] px-3 font-mono text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none sm:h-9 sm:text-[12.5px] ${
+                        useCustomAgent && trimmedCustom
+                          ? 'border-emerald-500/45 ring-1 ring-emerald-500/20'
+                          : 'border-white/[0.08] focus:border-white/25'
+                      }`}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -443,7 +758,7 @@ export function NewSessionModal({
                 className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#0c0c10] px-3.5 text-[16px] text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none sm:h-10 sm:text-[13px]"
               />
 
-              {agentKind !== 'shell' && (
+              {!isShellSelected && (
                 <div>
                   <button
                     type="button"
@@ -484,18 +799,18 @@ export function NewSessionModal({
           {/* Primary Launch CTA */}
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !effectiveAgentKind}
             className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-zinc-100 text-[15px] font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-[0.99] disabled:opacity-50"
           >
             {submitting ? (
               <Loader2 className="h-4.5 w-4.5 animate-spin" />
-            ) : agentKind === 'shell' ? (
+            ) : isShellSelected ? (
               <Terminal className="h-4 w-4" />
             ) : (
               <Sparkles className="h-4 w-4" />
             )}
-            <span>
-              {submitting ? 'Launching…' : `Launch ${selectedCard.label}`}
+            <span className="truncate">
+              {submitting ? 'Launching…' : `Launch ${selectedDisplayName}`}
             </span>
           </button>
         </form>

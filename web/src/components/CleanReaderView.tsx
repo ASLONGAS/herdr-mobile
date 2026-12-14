@@ -16,7 +16,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, ChatTranscript, DetectedImage, PaneInfo } from '../types';
-import { basenamePath, formatRelativeTime, getAgentMeta, type AgentBrand } from '../utils/format';
+import {
+  basenamePath,
+  formatRelativeTime,
+  getAgentMeta,
+  getAgentTheme,
+  inferAgentBrandFromText,
+  type AgentBrand,
+} from '../utils/format';
 import { formatBytes } from '../utils/images';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -52,8 +59,7 @@ const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
 const DIFF_HEADER_RE = /^(?:diff --git |@@\s+[-+0-9,\s]+\s+@@|\+\+\+\s|---\s)/;
 const TOOL_LINE_RE = /^([●⏺✓✔✗✘▪▸▹◆◇•*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])\s+(.+)$/;
-const SHELL_LAUNCH_RE =
-  /^[❯›>$]\s*(?:claude|codex|copilot)(?:\s+(?:--?\S+|resume|continue))*\s*$/i;
+const JSONL_ADAPTER_BRANDS = new Set(['claude', 'codex', 'copilot']);
 
 const STARTER_PROMPTS = [
   {
@@ -74,7 +80,14 @@ const STARTER_PROMPTS = [
   },
 ] as const;
 
-function isShellBootstrapLine(line: string): boolean {
+function buildAgentLaunchPattern(brand: string): string {
+  const escaped = brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `(?:claude|codex|copilot|gemini|opencode|cursor|cursor-agent|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi${
+    escaped ? `|${escaped}` : ''
+  })`;
+}
+
+function isShellBootstrapLine(line: string, brand: string): boolean {
   if (
     /^Windows PowerShell\b/i.test(line) ||
     /^PowerShell\s+7\b/i.test(line) ||
@@ -85,17 +98,25 @@ function isShellBootstrapLine(line: string): boolean {
   ) {
     return true;
   }
-  if (/^(?:\([^)]+\)\s*)?PS\s+[^>]+>\s*(?:(?:claude|codex|copilot)(?:\s+.*)?)?$/i.test(line)) {
+  const agentPat = buildAgentLaunchPattern(brand);
+  if (
+    new RegExp(`^(?:\\([^)]+\\)\\s*)?PS\\s+[^>]+>\\s*(?:${agentPat}(?:\\s+.*)?)?$`, 'i').test(line)
+  ) {
     return true;
   }
-  if (/^\(base\)\s+PS(?:\s+[^>]*>)?\s*(?:(?:claude|codex|copilot)(?:\s+.*)?)?$/i.test(line)) {
+  if (
+    new RegExp(`^\\(base\\)\\s+PS(?:\\s+[^>]*>)?\\s*(?:${agentPat}(?:\\s+.*)?)?$`, 'i').test(line)
+  ) {
     return true;
   }
-  return SHELL_LAUNCH_RE.test(line);
+  return new RegExp(
+    `^[❯›>$]\\s*${agentPat}(?:\\s+(?:--?\\S+|resume|continue))*\\s*$`,
+    'i'
+  ).test(line);
 }
 
 function isStartingUp(raw: string, brand: string): boolean {
-  if (brand !== 'claude' && brand !== 'codex' && brand !== 'copilot') return false;
+  if (!brand || brand === 'shell') return false;
   if (!raw.trim()) return true;
 
   const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
@@ -108,7 +129,7 @@ function isStartingUp(raw: string, brand: string): boolean {
 
     const cleanLine = normalizeTuiLine(rawLine).trim();
     if (!cleanLine || PURE_BORDER_RE.test(cleanLine)) continue;
-    if (isShellBootstrapLine(cleanLine)) continue;
+    if (isShellBootstrapLine(cleanLine, brand)) continue;
     if (/^[$>]\s*$/.test(cleanLine)) continue;
 
     return false;
@@ -737,53 +758,45 @@ export function CleanReaderView({
   }, []);
 
   const agentMeta = getAgentMeta(pane);
-  const inferredTabBrand: AgentBrand | null = useMemo(() => {
-    const t = (tabLabel || '').trim().toLowerCase();
-    if (!t) return null;
-    if (t === 'claude' || t.startsWith('claude ')) return 'claude';
-    if (t === 'codex' || t.startsWith('codex ')) return 'codex';
-    if (t === 'copilot' || t.startsWith('copilot ')) return 'copilot';
-    return null;
-  }, [tabLabel]);
+  const inferredTabBrand: AgentBrand | null = useMemo(
+    () => inferAgentBrandFromText(tabLabel),
+    [tabLabel]
+  );
 
   const effectiveBrand: AgentBrand =
-    chat?.source === 'claude' || chat?.source === 'codex' || chat?.source === 'copilot'
-      ? chat.source
-      : agentMeta.brand !== 'shell'
+    chat?.source && chat.source !== 'shell'
+      ? getAgentTheme(chat.source).brand
+      : agentMeta.isAiAgent
         ? agentMeta.brand
         : expectedBrand && expectedBrand !== 'shell'
-          ? expectedBrand
+          ? getAgentTheme(expectedBrand).brand
           : inferredTabBrand ?? 'shell';
 
-  const isClaude = effectiveBrand === 'claude';
-  const isCodex = effectiveBrand === 'codex';
-  const isCopilot = effectiveBrand === 'copilot';
-  const isAiAgent = isClaude || isCodex || isCopilot;
-  const assistantLabel = isClaude
-    ? 'Claude'
-    : isCodex
-      ? 'Codex'
-      : isCopilot
-        ? 'Copilot'
-        : agentMeta.label;
+  const activeTheme = getAgentTheme(effectiveBrand);
+  const isAiAgent = activeTheme.isAiAgent;
+  const hasJsonlAdapter = JSONL_ADAPTER_BRANDS.has(effectiveBrand);
+  const assistantLabel = activeTheme.label;
   const isWorking = pane.agent_status === 'working';
   const isBlocked = pane.agent_status === 'blocked';
+  const cleanIsBooting = useMemo(
+    () => isStartingUp(clean, effectiveBrand),
+    [clean, effectiveBrand]
+  );
   const showWelcomeCanvas =
-    !hasChat && isAiAgent && !isBlocked && detectedImages.length === 0;
+    !hasChat &&
+    isAiAgent &&
+    !isBlocked &&
+    detectedImages.length === 0 &&
+    (hasJsonlAdapter || blocks.length === 0 || cleanIsBooting);
   const startingUp = useMemo(() => {
     if (!showWelcomeCanvas || isWorking) return false;
     // Still booting if Herdr hasn't detected the agent yet OR terminal only shows shell bootstrap
-    if (agentMeta.brand === 'shell') return true;
-    return isStartingUp(clean, effectiveBrand);
-  }, [showWelcomeCanvas, isWorking, agentMeta.brand, clean, effectiveBrand]);
-  const welcomeTitle =
-    isClaude ? 'Claude Code' : isCodex ? 'Codex CLI' : 'Copilot CLI';
+    if (!agentMeta.isAiAgent) return true;
+    return cleanIsBooting;
+  }, [showWelcomeCanvas, isWorking, agentMeta.isAiAgent, cleanIsBooting]);
+  const welcomeTitle = activeTheme.displayName;
   const folderName = basenamePath(pane.cwd);
-  const workingDotClass = isClaude
-    ? 'bg-violet-400'
-    : isCopilot
-      ? 'bg-sky-400'
-      : 'bg-emerald-400';
+  const workingDotClass = activeTheme.dotClass;
   const readerFontPx = Math.max(13, Math.min(19, fontSize + 2));
 
   return (
@@ -837,17 +850,9 @@ export function CleanReaderView({
                   {/* Subtle Agent Header */}
                   <div className="flex items-center gap-2">
                     <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
-                        isClaude
-                          ? 'border-violet-500/35 bg-violet-500/15 text-violet-300'
-                          : isCodex
-                            ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                            : isCopilot
-                              ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
-                              : 'border-white/15 bg-zinc-800 text-zinc-300'
-                      }`}
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${activeTheme.avatarClass}`}
                     >
-                      {isClaude || isCopilot ? (
+                      {activeTheme.iconKind === 'sparkles' ? (
                         <Sparkles className="h-3 w-3" />
                       ) : (
                         <Terminal className="h-3 w-3" />
@@ -962,15 +967,9 @@ export function CleanReaderView({
         ) : showWelcomeCanvas ? (
           <div className="flex min-h-full flex-col items-center justify-center px-5 pt-[calc(var(--safe-top-effective,0px)+4.5rem)] pb-8 text-center">
             <div
-              className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border ${
-                isClaude
-                  ? 'border-violet-500/35 bg-violet-500/15 text-violet-300 shadow-[0_0_32px_rgba(139,92,246,0.22)]'
-                  : isCodex
-                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_32px_rgba(16,185,129,0.22)]'
-                    : 'border-sky-500/35 bg-sky-500/15 text-sky-300 shadow-[0_0_32px_rgba(14,165,233,0.22)]'
-              }`}
+              className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border ${activeTheme.avatarClass} ${activeTheme.glowClass}`}
             >
-              {isClaude || isCopilot ? (
+              {activeTheme.iconKind === 'sparkles' ? (
                 <Sparkles className="h-6 w-6" />
               ) : (
                 <Terminal className="h-6 w-6" />
@@ -1155,36 +1154,15 @@ export function CleanReaderView({
               }
 
               if (block.type === 'code') {
-                const isCopied = copiedBlockIndex === idx;
+                const backtickRuns = block.content.match(/`+/g);
+                const maxTicks = backtickRuns
+                  ? Math.max(...backtickRuns.map((r) => r.length))
+                  : 0;
+                const fence = '`'.repeat(Math.max(3, maxTicks + 1));
+                const fencedMarkdown = `${fence}${block.lang ?? ''}\n${block.content}\n${fence}`;
                 return (
-                  <div key={idx}>
-                    <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0e0e13]">
-                      <div className="flex items-center justify-between border-b border-white/[0.06] bg-white/[0.02] px-3 py-1.5">
-                        <span className="font-mono text-[11px] text-zinc-400">
-                          {block.lang || 'code'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void copyBlock(block.content, idx)}
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200"
-                        >
-                          {isCopied ? (
-                            <>
-                              <Check className="h-3 w-3 text-emerald-400" />
-                              <span className="text-emerald-300">Copied</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3 w-3" />
-                              <span>Copy</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-relaxed whitespace-pre text-zinc-200">
-                        {block.content}
-                      </pre>
-                    </div>
+                  <div key={idx} className="min-w-0">
+                    <MarkdownContent content={fencedMarkdown} className="text-[1em]" />
                     {attachedBlockImages && (
                       <ImageCardRow images={attachedBlockImages} onOpenImage={onOpenImage} />
                     )}
@@ -1192,23 +1170,23 @@ export function CleanReaderView({
                 );
               }
 
+              const blockLineImages: DetectedImage[] = [];
+              for (let lIdx = 0; lIdx < block.lines.length; lIdx++) {
+                const imgs = lineImageMap.get(`${idx}:${lIdx}`);
+                if (imgs) blockLineImages.push(...imgs);
+              }
+              const markdownText = block.lines.join('\n');
+              if (!markdownText.trim() && blockLineImages.length === 0) {
+                return null;
+              }
               return (
-                <div key={idx} className="space-y-1 px-0.5 leading-relaxed text-zinc-300">
-                  {block.lines.map((line, lIdx) => {
-                    const lineImages = lineImageMap.get(`${idx}:${lIdx}`);
-                    return line === '' ? (
-                      <div key={lIdx} className="h-2" />
-                    ) : (
-                      <div key={lIdx}>
-                        <p className="break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
-                          {line}
-                        </p>
-                        {lineImages && (
-                          <ImageCardRow images={lineImages} onOpenImage={onOpenImage} />
-                        )}
-                      </div>
-                    );
-                  })}
+                <div key={idx} className="min-w-0 px-0.5">
+                  {markdownText.trim() && (
+                    <MarkdownContent content={markdownText} className="text-[1em]" />
+                  )}
+                  {blockLineImages.length > 0 && (
+                    <ImageCardRow images={blockLineImages} onOpenImage={onOpenImage} />
+                  )}
                 </div>
               );
             })}

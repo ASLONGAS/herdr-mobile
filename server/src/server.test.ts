@@ -17,10 +17,14 @@ import { createAppServer, type AppServerInstance, type AppServerOptions } from '
 import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
+  hasTranscriptAdapterFor,
+  listTranscriptAdapterIds,
   parseClaudeJsonlContent,
   readClaudeTranscript,
   readCodexTranscript,
   readPaneTranscript,
+  registerTranscriptAdapter,
+  unregisterTranscriptAdapter,
 } from './transcript-reader.js';
 import {
   TunnelManager,
@@ -29,6 +33,8 @@ import {
   type TunnelReconnectingEvent,
 } from './tunnel-manager.js';
 import type {
+  AgentDescriptor,
+  AgentManifestEntry,
   AgentStartOptions,
   HerdrSnapshot,
   IHerdrClient,
@@ -51,6 +57,8 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
   failAgentPromptWith: Error | null = null;
   failStartAgentWith: Error | null = null;
   failRenameTabWith: Error | null = null;
+  failListAgentManifestsWith: Error | null = null;
+  agentManifests: AgentManifestEntry[] | null = null;
 
   snapshot: HerdrSnapshot = {
     version: '0.9.1',
@@ -171,6 +179,21 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
     if (this.failStartAgentWith) {
       throw this.failStartAgentWith;
     }
+  }
+
+  async listAgentManifests(): Promise<AgentManifestEntry[]> {
+    this.calls.push({ method: 'listAgentManifests', args: [] });
+    if (this.failListAgentManifestsWith) {
+      throw this.failListAgentManifestsWith;
+    }
+    if (this.agentManifests !== null) {
+      return structuredClone(this.agentManifests);
+    }
+    return [
+      { agent: 'claude', source: 'builtin' },
+      { agent: 'codex', source: 'builtin' },
+      { agent: 'copilot', source: 'builtin' },
+    ];
   }
 
   startEventStream(): void {
@@ -3128,5 +3151,201 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       await app.close();
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+});
+
+describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter registry', () => {
+  it('returns manifests including unknown agents, accurate hasTranscriptAdapter flags, runningCount, and fallback', async () => {
+    const mock = new MockHerdrClient();
+    mock.agentManifests = [
+      { agent: 'claude', source: 'builtin', active_version: '1.0' },
+      { agent: 'codex', source: 'builtin' },
+      { agent: 'copilot', source: 'builtin' },
+      { agent: 'gemini', source: 'manifest' },
+      { agent: 'nova-coder', source: 'manifest' },
+    ];
+    mock.snapshot.panes = [
+      { pane_id: 'pane-1', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'claude', title: 'Claude' },
+      { pane_id: 'pane-2', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'claude', title: 'Claude 2' },
+      { pane_id: 'pane-3', workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Codex' },
+      { pane_id: 'pane-4', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'nova-coder', title: 'Nova' },
+      { pane_id: 'pane-5', workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Shell' },
+    ];
+    mock.snapshot.agents = [
+      { id: 'ag-1', pane_id: 'pane-1', kind: 'claude', status: 'idle' },
+      { id: 'ag-2', pane_id: 'pane-2', kind: 'claude', status: 'working' },
+      { id: 'ag-3', pane_id: 'pane-3', kind: 'codex', status: 'blocked' },
+      { id: 'ag-4', pane_id: 'pane-4', kind: 'nova-coder', status: 'idle' },
+    ];
+
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const res = await fetch(`${baseUrl}/api/agents`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { machineId: string; agents: AgentDescriptor[] };
+      assert.equal(body.machineId, 'local');
+
+      const byId = new Map(body.agents.map((a) => [a.id, a]));
+      assert.ok(byId.has('claude'));
+      assert.ok(byId.has('codex'));
+      assert.ok(byId.has('copilot'));
+      assert.ok(byId.has('gemini'));
+      assert.ok(byId.has('nova-coder'));
+
+      assert.equal(byId.get('claude')?.hasTranscriptAdapter, true);
+      assert.equal(byId.get('codex')?.hasTranscriptAdapter, true);
+      assert.equal(byId.get('copilot')?.hasTranscriptAdapter, true);
+      assert.equal(byId.get('gemini')?.hasTranscriptAdapter, false);
+      assert.equal(byId.get('nova-coder')?.hasTranscriptAdapter, false);
+
+      assert.equal(byId.get('claude')?.runningCount, 2);
+      assert.equal(byId.get('codex')?.runningCount, 1);
+      assert.equal(byId.get('copilot')?.runningCount, 0);
+      assert.equal(byId.get('gemini')?.runningCount, 0);
+      assert.equal(byId.get('nova-coder')?.runningCount, 1);
+      assert.equal(byId.get('nova-coder')?.installed, true);
+      assert.equal(byId.get('nova-coder')?.label, 'Nova Coder');
+      assert.equal(byId.get('nova-coder')?.description, 'Herdr agent');
+      assert.equal(byId.get('nova-coder')?.command, 'nova-coder');
+      assert.equal(byId.get('nova-coder')?.source, 'manifest');
+
+      // Fallback to built-in defaults if server.agent_manifests fails
+      mock.failListAgentManifestsWith = new HerdrRpcError('method_not_found', 'unsupported');
+      const fallbackRes = await fetch(`${baseUrl}/api/agents`);
+      mock.failListAgentManifestsWith = null;
+      assert.equal(fallbackRes.status, 200);
+      const fallbackBody = (await fallbackRes.json()) as {
+        machineId: string;
+        agents: AgentDescriptor[];
+      };
+      const fallbackById = new Map(fallbackBody.agents.map((a) => [a.id, a]));
+      assert.equal(fallbackById.get('claude')?.source, 'builtin');
+      assert.equal(fallbackById.get('codex')?.source, 'builtin');
+      assert.equal(fallbackById.get('copilot')?.source, 'builtin');
+      // Still includes running agent merged from snapshot
+      assert.equal(fallbackById.get('nova-coder')?.runningCount, 1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('accepts dynamic safe agent kinds in POST /api/session/create and rejects unsafe kinds with 400', async () => {
+    const mock = new MockHerdrClient();
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      agentStartDelayMs: 10,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Accepts 'gemini'
+      mock.calls = [];
+      const geminiRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'tab',
+          workspaceId: 'ws-1',
+          agentKind: 'gemini',
+        }),
+      });
+      assert.equal(geminiRes.status, 200);
+      const geminiBody = (await geminiRes.json()) as Record<string, unknown>;
+      assert.equal(geminiBody.ok, true);
+      assert.equal(geminiBody.agentStarted, true);
+      const geminiStart = mock.calls.find((c) => c.method === 'startAgent');
+      assert.ok(geminiStart);
+      assert.equal((geminiStart.args[0] as AgentStartOptions).kind, 'gemini');
+
+      // 2. Accepts 'opencode'
+      mock.calls = [];
+      const opencodeRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'tab',
+          workspaceId: 'ws-1',
+          agentKind: 'opencode',
+        }),
+      });
+      assert.equal(opencodeRes.status, 200);
+      const opencodeStart = mock.calls.find((c) => c.method === 'startAgent');
+      assert.ok(opencodeStart);
+      assert.equal((opencodeStart.args[0] as AgentStartOptions).kind, 'opencode');
+
+      // 3. Rejects unsafe agentKind with 400 and performs no RPC calls
+      mock.calls = [];
+      const unsafeRes = await fetch(`${baseUrl}/api/session/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'tab',
+          workspaceId: 'ws-1',
+          agentKind: 'claude; rm -rf /',
+        }),
+      });
+      assert.equal(unsafeRes.status, 400);
+      assert.equal(mock.calls.length, 0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('supports registering and unregistering custom TranscriptAdapters via readPaneTranscript', async () => {
+    const adapterId = 'nova-coder-custom';
+    assert.deepEqual(listTranscriptAdapterIds().slice(0, 3), ['claude', 'codex', 'copilot']);
+    assert.equal(hasTranscriptAdapterFor('nova-coder'), false);
+
+    registerTranscriptAdapter({
+      id: adapterId,
+      match: (agentName) => agentName === 'nova-coder',
+      read: async (pane) => ({
+        source: 'nova-coder',
+        sessionId: pane.agent_session?.value ?? 'nova-sess-1',
+        messages: [
+          { id: 'u-1', role: 'user', text: 'Hello Nova' },
+          { id: 'a-1', role: 'assistant', text: 'Ready to code!' },
+        ],
+        lastPreview: 'Ready to code!',
+        updatedAt: 1700000000000,
+      }),
+    });
+
+    try {
+      assert.equal(hasTranscriptAdapterFor('nova-coder'), true);
+      assert.ok(listTranscriptAdapterIds().includes(adapterId));
+
+      const transcript = await readPaneTranscript({
+        pane_id: 'pane-nova',
+        agent: 'nova-coder',
+        agent_session: { agent: 'nova-coder', kind: 'id', value: 'nova-42' },
+      });
+      assert.ok(transcript);
+      assert.equal(transcript.source, 'nova-coder');
+      assert.equal(transcript.sessionId, 'nova-42');
+      assert.equal(transcript.messages.length, 2);
+      assert.equal(transcript.lastPreview, 'Ready to code!');
+    } finally {
+      const removed = unregisterTranscriptAdapter(adapterId);
+      assert.equal(removed, true);
+    }
+
+    assert.equal(hasTranscriptAdapterFor('nova-coder'), false);
+    assert.equal(unregisterTranscriptAdapter(adapterId), false);
+    const afterUnregister = await readPaneTranscript({
+      pane_id: 'pane-nova',
+      agent: 'nova-coder',
+    });
+    assert.equal(afterUnregister, null);
   });
 });

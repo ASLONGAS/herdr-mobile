@@ -32,7 +32,13 @@ import { useHerdrSocket } from './hooks/useHerdrSocket';
 import { useDetectedImages } from './hooks/useDetectedImages';
 import { usePushNotifications } from './hooks/usePushNotifications';
 import { useVisualViewport } from './hooks/useVisualViewport';
-import { basenamePath, getAgentMeta, getPaneTitle, getStatusMeta } from './utils/format';
+import {
+  basenamePath,
+  getAgentMeta,
+  getAgentTheme,
+  getPaneTitle,
+  getStatusMeta,
+} from './utils/format';
 import { SessionList } from './components/SessionList';
 import { CleanReaderView } from './components/CleanReaderView';
 import { PaneTerminalView } from './components/PaneTerminalView';
@@ -104,8 +110,7 @@ function serializeChatForImageScan(chat: ChatTranscript | null | undefined): str
 
 function formatTranscriptForCopy(chat: ChatTranscript | null | undefined, cleanText: string): string {
   if (chat && chat.messages.length > 0) {
-    const label =
-      chat.source === 'claude' ? 'Claude' : chat.source === 'codex' ? 'Codex' : 'Copilot';
+    const label = getAgentTheme(chat.source).label;
     return chat.messages
       .map((m) => {
         const speaker = m.role === 'user' ? 'You' : label;
@@ -938,6 +943,13 @@ export function App() {
   const activeTitle = activePane ? getPaneTitle(activePane, activeTab) : 'Herdr TUI';
   const activeStatus = activePane ? getStatusMeta(activePane.agent_status) : null;
   const activeFolder = activePane ? basenamePath(activePane.cwd) : '';
+  const pendingLaunchedKind = selectedPaneId
+    ? launchedAgents[`${activeMachineId}:${selectedPaneId}`]
+    : undefined;
+  const pendingLaunchedTheme =
+    pendingLaunchedKind && pendingLaunchedKind !== 'shell'
+      ? getAgentTheme(pendingLaunchedKind)
+      : null;
 
   return (
     <div className="app-shell flex bg-[#09090b] text-zinc-100">
@@ -1270,19 +1282,19 @@ export function App() {
                 onMobileTap={handleMobileTerminalTap}
               />
             )
-          ) : selectedPaneId && launchedAgents[`${activeMachineId}:${selectedPaneId}`] && launchedAgents[`${activeMachineId}:${selectedPaneId}`] !== 'shell' ? (
+          ) : pendingLaunchedTheme ? (
             <div className="flex h-full flex-col items-center justify-center px-6 pt-[calc(var(--safe-top-effective,0px)+3rem)] text-center">
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111115] text-zinc-200 shadow-lg">
-                <Sparkles className="h-6 w-6 animate-pulse text-violet-300" />
+              <div
+                className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border ${pendingLaunchedTheme.avatarClass} ${pendingLaunchedTheme.glowClass}`}
+              >
+                {pendingLaunchedTheme.iconKind === 'sparkles' ? (
+                  <Sparkles className="h-6 w-6 animate-pulse" />
+                ) : (
+                  <Terminal className="h-6 w-6 animate-pulse" />
+                )}
               </div>
               <h3 className="text-base font-semibold text-zinc-100">
-                Starting{' '}
-                {launchedAgents[`${activeMachineId}:${selectedPaneId}`] === 'claude'
-                  ? 'Claude Code'
-                  : launchedAgents[`${activeMachineId}:${selectedPaneId}`] === 'codex'
-                    ? 'Codex CLI'
-                    : 'Copilot CLI'}
-                …
+                Starting {pendingLaunchedTheme.displayName}…
               </h3>
               <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-500">
                 Setting up your terminal workspace
