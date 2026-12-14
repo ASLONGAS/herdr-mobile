@@ -198,4 +198,10 @@ export interface TunnelStatus {
   error: string | null;
   tunnelId?: string | null;
   persistent?: boolean;
+  installing?: boolean;
+  installMessage?: string | null;
+  authRequired?: boolean;
+  loginCommand?: string | null;
+  loginCommandGithub?: string | null;
+  cliSource?: 'env' | 'path' | 'managed' | null;
 }

@@ -58,6 +58,22 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  useEffect(() => {
+    if (!open || !mutating) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getTunnel()
+        .then((next) => {
+          setStatus(next);
+          onStatusChange?.(next);
+        })
+        .catch(() => {
+          // Ignore transient poll errors while starting/downloading
+        });
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [open, mutating, onStatusChange]);
+
   if (!open) return null;
 
   const handleStart = async () => {
@@ -226,8 +242,68 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
                 </div>
               </div>
 
+              {/* Live CLI download / installation progress */}
+              {status?.installing && (
+                <div className="flex items-center gap-2.5 rounded-2xl border border-violet-500/30 bg-violet-500/[0.09] px-3.5 py-2.5 text-xs text-violet-100">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-violet-100">Installing DevTunnels CLI (first-time setup)</p>
+                    <p className="mt-0.5 truncate text-[11px] text-violet-200/80">
+                      {status.installMessage || 'Downloading official Microsoft Dev Tunnels CLI...'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* One-time DevTunnel sign-in guidance */}
+              {status?.authRequired && (
+                <div className="space-y-2 rounded-2xl border border-amber-500/35 bg-amber-500/[0.08] p-3.5 text-xs text-amber-100">
+                  <p className="font-semibold text-amber-200">One-time DevTunnel sign-in required</p>
+                  <p className="text-[11px] leading-relaxed text-amber-100/80">
+                    The DevTunnels CLI is ready. Sign in once in your terminal (or restart with{' '}
+                    <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[10.5px]">
+                      npx herdr-mobile --tunnel
+                    </code>
+                    ), then tap Start again:
+                  </p>
+                  {[
+                    { label: 'Microsoft', cmd: status.loginCommand || 'devtunnel user login' },
+                    { label: 'GitHub', cmd: status.loginCommandGithub || 'devtunnel user login -g' },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5"
+                    >
+                      <span className="w-16 shrink-0 text-[10.5px] font-semibold text-amber-200/90">
+                        {item.label}
+                      </span>
+                      <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-100">
+                        {item.cmd}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(item.cmd)}
+                        className="flex h-7 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-zinc-900/90 px-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                      >
+                        {copiedUrl === item.cmd ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Error banner */}
-              {(error || status?.error) && (
+              {(error || status?.error) && !status?.authRequired && (
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                   {error || status?.error}
                 </div>
@@ -299,7 +375,7 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
               {!anonymous && !status?.running && (
                 <div className="flex items-center gap-1.5 px-1 text-[11px] text-zinc-500">
                   <Shield className="h-3.5 w-3.5 shrink-0 text-emerald-500/80" />
-                  <span>Private DevTunnels require signing in with your Microsoft account.</span>
+                  <span>Private DevTunnels require signing in with your Microsoft or GitHub account.</span>
                 </div>
               )}
             </>

@@ -2,8 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareHerdrForCli } from './herdr-installer.js';
 import { createAppServer } from './server.js';
-import { renderTerminalQr, type TunnelReconnectingEvent } from './tunnel-manager.js';
+import {
+  prepareDevtunnelForCli,
+  renderTerminalQr,
+  type TunnelReconnectingEvent,
+} from './tunnel-manager.js';
 
 interface CliArgs {
   port: number;
@@ -165,6 +170,10 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (!cli.socketPath) {
+    await prepareHerdrForCli();
+  }
+
   const app = createAppServer({
     host: cli.host,
     port: cli.port,
@@ -203,28 +212,31 @@ async function main(): Promise<void> {
 
   if (cli.tunnel) {
     console.log(
-      `Starting devtunnel (${cli.publicTunnel ? 'anonymous / --allow-anonymous' : 'Microsoft auth'})...`,
+      `Starting devtunnel (${cli.publicTunnel ? 'anonymous / --allow-anonymous' : 'Microsoft/GitHub auth'})...`,
     );
-    const status = await app.tunnelManager.start(cli.publicTunnel);
-    if (status.url) {
-      const targetUrl =
-        cli.token && cli.publicTunnel
-          ? `${status.url}?token=${encodeURIComponent(cli.token)}`
-          : status.url;
-      console.log(`  Tunnel:  ${status.url}`);
-      if (status.tunnelId) {
-        console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
+    const cliReady = await prepareDevtunnelForCli(app.tunnelManager);
+    if (cliReady) {
+      const status = await app.tunnelManager.start(cli.publicTunnel);
+      if (status.url) {
+        const targetUrl =
+          cli.token && cli.publicTunnel
+            ? `${status.url}?token=${encodeURIComponent(cli.token)}`
+            : status.url;
+        console.log(`  Tunnel:  ${status.url}`);
+        if (status.tunnelId) {
+          console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
+        }
+        console.log(`  Mode:    ${status.authMode}`);
+        console.log('');
+        try {
+          const asciiQr = await renderTerminalQr(targetUrl);
+          console.log(asciiQr);
+        } catch {
+          // Ignore QR render errors
+        }
+      } else {
+        console.error(`  Tunnel failed: ${status.error ?? 'Unknown error'}`);
       }
-      console.log(`  Mode:    ${status.authMode}`);
-      console.log('');
-      try {
-        const asciiQr = await renderTerminalQr(targetUrl);
-        console.log(asciiQr);
-      } catch {
-        // Ignore QR render errors
-      }
-    } else {
-      console.error(`  Tunnel failed: ${status.error ?? 'Unknown error'}`);
     }
   }
 

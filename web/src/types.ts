@@ -105,7 +105,15 @@ export interface TunnelStatus {
   qrDataUrl: string | null;
   authMode: 'private' | 'anonymous' | string;
   localUrl: string;
-  error?: string;
+  error?: string | null;
+  tunnelId?: string | null;
+  persistent?: boolean;
+  installing?: boolean;
+  installMessage?: string | null;
+  authRequired?: boolean;
+  loginCommand?: string | null;
+  loginCommandGithub?: string | null;
+  cliSource?: 'env' | 'path' | 'managed' | null;
 }
 
 export interface PushPreferences {

@@ -1,4 +1,8 @@
-import { TunnelManager, renderTerminalQr } from '../server/dist/tunnel-manager.js';
+import {
+  TunnelManager,
+  prepareDevtunnelForCli,
+  renderTerminalQr,
+} from '../server/dist/tunnel-manager.js';
 
 const args = process.argv.slice(2);
 const portIdx = args.findIndex((a) => a === '--port' || a === '-p');
@@ -12,7 +16,11 @@ const tunnelId = idIdx !== -1 ? args[idIdx + 1] : process.env.HERDR_TUNNEL_ID;
 
 const manager = new TunnelManager({ port, tunnelId, persistent: true });
 
-console.log(`Starting persistent devtunnel for port ${port} (${anonymous ? 'public' : 'private Microsoft auth'})...`);
+console.log(`Starting persistent devtunnel for port ${port} (${anonymous ? 'public' : 'private auth'})...`);
+const cliReady = await prepareDevtunnelForCli(manager);
+if (!cliReady) {
+  process.exit(1);
+}
 const status = await manager.start(anonymous);
 
 if (!status.url) {

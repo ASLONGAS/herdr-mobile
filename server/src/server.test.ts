@@ -8,7 +8,21 @@ import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { ArchiveManager } from './archive-manager.js';
+import {
+  ensureDevtunnelBinary,
+  formatDevtunnelLoginCommand,
+  getDevtunnelDownloadSpec,
+  isDevtunnelAuthErrorText,
+  parseDevtunnelAuthOutput,
+  resolveExistingDevtunnel,
+  type DevtunnelInstallProgress,
+} from './devtunnel-installer.js';
 import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
+import {
+  getHerdrTuiInstallSpec,
+  prepareHerdrForCli,
+  resolveExistingHerdr,
+} from './herdr-installer.js';
 import { extractInlineTerminalImages } from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
@@ -712,6 +726,50 @@ describe('herdr-web /ws/herdr live streaming & diff push', () => {
   });
 });
 
+function createFakeChildProcess(urlToEmit: string): ChildProcess & {
+  simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+  killCalls: Array<NodeJS.Signals | number | undefined>;
+} {
+  const proc = new EventEmitter() as ChildProcess & {
+    simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+    killCalls: Array<NodeJS.Signals | number | undefined>;
+  };
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  Object.assign(proc, {
+    stdout,
+    stderr,
+    stdin: null,
+    pid: 99999,
+    exitCode: null,
+    killed: false,
+    killCalls: [] as Array<NodeJS.Signals | number | undefined>,
+    kill(signal?: NodeJS.Signals | number) {
+      proc.killCalls.push(signal);
+      if (proc.exitCode === null) {
+        (proc as { killed: boolean }).killed = true;
+        (proc as { exitCode: number | null }).exitCode = 0;
+        queueMicrotask(() => {
+          proc.emit('exit', 0, typeof signal === 'string' ? signal : 'SIGTERM');
+        });
+      }
+      return true;
+    },
+    simulateExit(code: number | null, signal: NodeJS.Signals | null = null) {
+      if (proc.exitCode === null) {
+        (proc as { exitCode: number | null }).exitCode = code;
+        proc.emit('exit', code, signal);
+      }
+    },
+  });
+
+  queueMicrotask(() => {
+    stdout.write(`Connect via browser: ${urlToEmit}\n`);
+  });
+
+  return proc;
+}
+
 describe('devtunnel URL extraction helper', () => {
   it('prefers Connect via browser URL and strips ANSI and trailing punctuation', () => {
     const sample = [
@@ -742,50 +800,6 @@ describe('devtunnel URL extraction helper', () => {
       null,
     );
   });
-
-  function createFakeChildProcess(urlToEmit: string): ChildProcess & {
-    simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
-    killCalls: Array<NodeJS.Signals | number | undefined>;
-  } {
-    const proc = new EventEmitter() as ChildProcess & {
-      simulateExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
-      killCalls: Array<NodeJS.Signals | number | undefined>;
-    };
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    Object.assign(proc, {
-      stdout,
-      stderr,
-      stdin: null,
-      pid: 99999,
-      exitCode: null,
-      killed: false,
-      killCalls: [] as Array<NodeJS.Signals | number | undefined>,
-      kill(signal?: NodeJS.Signals | number) {
-        proc.killCalls.push(signal);
-        if (proc.exitCode === null) {
-          (proc as { killed: boolean }).killed = true;
-          (proc as { exitCode: number | null }).exitCode = 0;
-          queueMicrotask(() => {
-            proc.emit('exit', 0, typeof signal === 'string' ? signal : 'SIGTERM');
-          });
-        }
-        return true;
-      },
-      simulateExit(code: number | null, signal: NodeJS.Signals | null = null) {
-        if (proc.exitCode === null) {
-          (proc as { exitCode: number | null }).exitCode = code;
-          proc.emit('exit', code, signal);
-        }
-      },
-    });
-
-    queueMicrotask(() => {
-      stdout.write(`Connect via browser: ${urlToEmit}\n`);
-    });
-
-    return proc;
-  }
 
   async function waitUntil(fn: () => boolean, timeoutMs = 3000): Promise<void> {
     const start = Date.now();
@@ -906,6 +920,386 @@ describe('devtunnel URL extraction helper', () => {
       assert.equal(manager.getStatus().running, false);
     } finally {
       await manager.stop();
+    }
+  });
+});
+
+describe('devtunnel auto-installer and auth onboarding', () => {
+  it('selects official download specs across Windows, macOS, and Linux architectures', () => {
+    const winX64 = getDevtunnelDownloadSpec('win32', 'x64');
+    assert.equal(winX64?.url, 'https://aka.ms/TunnelsCliDownload/win-x64');
+    assert.equal(winX64?.binaryName, 'devtunnel.exe');
+    assert.equal(winX64?.archive, 'none');
+
+    // Windows ARM64 falls back cleanly to win-x64 emulation binary
+    const winArm = getDevtunnelDownloadSpec('win32', 'arm64');
+    assert.equal(winArm?.url, 'https://aka.ms/TunnelsCliDownload/win-x64');
+    assert.equal(winArm?.binaryName, 'devtunnel.exe');
+
+    const macArm = getDevtunnelDownloadSpec('darwin', 'arm64');
+    assert.equal(macArm?.url, 'https://aka.ms/TunnelsCliDownload/osx-arm64-zip');
+    assert.equal(macArm?.archive, 'zip');
+
+    const macX64 = getDevtunnelDownloadSpec('darwin', 'x64');
+    assert.equal(macX64?.url, 'https://aka.ms/TunnelsCliDownload/osx-x64-zip');
+    assert.equal(macX64?.archive, 'zip');
+
+    const linuxX64 = getDevtunnelDownloadSpec('linux', 'x64');
+    assert.equal(linuxX64?.url, 'https://aka.ms/TunnelsCliDownload/linux-x64');
+    assert.equal(linuxX64?.archive, 'none');
+
+    const linuxArm = getDevtunnelDownloadSpec('linux', 'arm64');
+    assert.equal(linuxArm?.url, 'https://aka.ms/TunnelsCliDownload/linux-arm64');
+    assert.equal(linuxArm?.archive, 'none');
+
+    assert.equal(getDevtunnelDownloadSpec('linux', 'ppc64'), null);
+  });
+
+  it('resolves existing devtunnel binary in priority order: explicit > PATH > managed', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-devtunnel-resolve-'));
+    try {
+      const binName = process.platform === 'win32' ? 'devtunnel.exe' : 'devtunnel';
+      const explicitDir = path.join(tmp, 'explicit');
+      const pathDir = path.join(tmp, 'syspath');
+      const managedDir = path.join(tmp, 'managed');
+      for (const dir of [explicitDir, pathDir, managedDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, binName);
+        fs.writeFileSync(file, 'fake-binary');
+        if (process.platform !== 'win32') fs.chmodSync(file, 0o755);
+      }
+
+      const fromExplicit = resolveExistingDevtunnel({
+        explicitBin: path.join(explicitDir, binName),
+        pathEnv: pathDir,
+        binDir: managedDir,
+      });
+      assert.equal(fromExplicit?.source, 'env');
+      assert.equal(fromExplicit?.binPath, path.join(explicitDir, binName));
+
+      const fromPath = resolveExistingDevtunnel({
+        explicitBin: '',
+        pathEnv: pathDir,
+        binDir: managedDir,
+      });
+      assert.equal(fromPath?.source, 'path');
+      assert.equal(fromPath?.binPath, path.join(pathDir, binName));
+
+      const fromManaged = resolveExistingDevtunnel({
+        explicitBin: '',
+        pathEnv: '',
+        binDir: managedDir,
+      });
+      assert.equal(fromManaged?.source, 'managed');
+      assert.equal(fromManaged?.binPath, path.join(managedDir, binName));
+
+      const missing = resolveExistingDevtunnel({
+        explicitBin: '',
+        pathEnv: '',
+        binDir: path.join(tmp, 'empty'),
+      });
+      assert.equal(missing, null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-downloads devtunnel to managed binDir with fallback URL retry and progress reporting', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-devtunnel-dl-'));
+    try {
+      const managedDir = path.join(tmp, 'bin');
+      const payload = Buffer.alloc(4096, 0x4d);
+      const requestedUrls: string[] = [];
+      const progressEvents: DevtunnelInstallProgress[] = [];
+
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(url);
+        // Simulate primary aka.ms redirect failure, then succeed on fallback blob URL
+        if (requestedUrls.length === 1) {
+          return new Response('<html>404</html>', {
+            status: 404,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': String(payload.length),
+          },
+        });
+      }) as typeof fetch;
+
+      const resolved = await ensureDevtunnelBinary({
+        explicitBin: '',
+        pathEnv: '',
+        binDir: managedDir,
+        platform: 'linux',
+        arch: 'x64',
+        fetchFn: mockFetch,
+        minBytes: 1024,
+        onProgress: (ev) => progressEvents.push(ev),
+      });
+
+      assert.equal(resolved.source, 'managed');
+      assert.equal(resolved.installed, true);
+      assert.equal(resolved.binPath, path.join(managedDir, 'devtunnel'));
+      assert.equal(fs.readFileSync(resolved.binPath).length, payload.length);
+      assert.equal(requestedUrls.length, 2);
+      assert.equal(requestedUrls[0], 'https://aka.ms/TunnelsCliDownload/linux-x64');
+      assert.equal(requestedUrls[1], 'https://tunnelsassetsprod.blob.core.windows.net/cli/linux-x64-devtunnel');
+      assert.ok(progressEvents.some((e) => e.phase === 'downloading'));
+      assert.ok(progressEvents.some((e) => e.phase === 'ready'));
+
+      // Second call reuses the installed binary without calling fetch again
+      const cached = await ensureDevtunnelBinary({
+        explicitBin: '',
+        pathEnv: '',
+        binDir: managedDir,
+        platform: 'linux',
+        arch: 'x64',
+        fetchFn: mockFetch,
+        minBytes: 1024,
+      });
+      assert.equal(cached.installed, false);
+      assert.equal(cached.source, 'managed');
+      assert.equal(requestedUrls.length, 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('parses devtunnel user show JSON and plain-text auth states accurately', () => {
+    const loggedIn = parseDevtunnelAuthOutput(
+      '\x1b[32m{"status":"Logged in","provider":"microsoft","username":"dev@example.com"}\x1b[0m',
+    );
+    assert.equal(loggedIn.loggedIn, true);
+    assert.equal(loggedIn.provider, 'microsoft');
+    assert.equal(loggedIn.username, 'dev@example.com');
+
+    const loggedOut = parseDevtunnelAuthOutput('{"status":"Not logged in"}');
+    assert.equal(loggedOut.loggedIn, false);
+
+    const plainOut = parseDevtunnelAuthOutput('Not logged in. Run "devtunnel user login".');
+    assert.equal(plainOut.loggedIn, false);
+
+    assert.equal(isDevtunnelAuthErrorText('Error: User is not logged in. Run devtunnel user login.'), true);
+    assert.equal(isDevtunnelAuthErrorText('Port 7681 is already in use'), false);
+
+    assert.equal(
+      formatDevtunnelLoginCommand('C:\\Users\\Alice Smith\\.herdr-web\\bin\\devtunnel.exe', 'managed', 'github'),
+      '"C:\\Users\\Alice Smith\\.herdr-web\\bin\\devtunnel.exe" user login -g',
+    );
+    assert.equal(
+      formatDevtunnelLoginCommand('/usr/local/bin/devtunnel', 'path', 'microsoft'),
+      'devtunnel user login',
+    );
+  });
+
+  it('surfaces authRequired and login commands without entering a reconnect loop when logged out', async () => {
+    let spawnCount = 0;
+    const mockSpawn = (() => {
+      spawnCount += 1;
+      return createFakeChildProcess('https://should-not-spawn.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: false,
+      watchdogIntervalMs: 0,
+      spawnFn: mockSpawn,
+      ensureBinaryFn: async () => ({
+        binPath: '/tmp/managed/devtunnel',
+        source: 'managed',
+        installed: true,
+      }),
+      checkAuthFn: async () => ({ loggedIn: false }),
+    });
+
+    const status = await manager.start(false, 2000);
+    assert.equal(spawnCount, 0);
+    assert.equal(status.running, false);
+    assert.equal(status.authRequired, true);
+    assert.equal(status.cliSource, 'managed');
+    assert.equal(status.loginCommand, '/tmp/managed/devtunnel user login');
+    assert.equal(status.loginCommandGithub, '/tmp/managed/devtunnel user login -g');
+    assert.match(status.error ?? '', /sign-in required/i);
+  });
+
+  it('spawns the resolved managed binary path when ensureBinaryFn provides a custom location', async () => {
+    const spawnedCmds: string[] = [];
+    const mockSpawn = ((cmd: string) => {
+      spawnedCmds.push(cmd);
+      return createFakeChildProcess('https://managed-7681.euw.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: false,
+      watchdogIntervalMs: 0,
+      spawnFn: mockSpawn,
+      ensureBinaryFn: async (onProgress) => {
+        onProgress?.({ phase: 'downloading', message: 'Downloading...', percent: 50 });
+        onProgress?.({ phase: 'ready', message: 'Installed', binPath: '/home/user/.herdr-web/bin/devtunnel' });
+        return {
+          binPath: '/home/user/.herdr-web/bin/devtunnel',
+          source: 'managed',
+          installed: true,
+        };
+      },
+      checkAuthFn: async () => ({ loggedIn: true, provider: 'github' }),
+    });
+
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.url, 'https://managed-7681.euw.devtunnels.ms');
+      assert.equal(status.cliSource, 'managed');
+      assert.equal(status.installing, false);
+      assert.equal(status.authRequired, false);
+      assert.deepEqual(spawnedCmds, ['/home/user/.herdr-web/bin/devtunnel']);
+    } finally {
+      await manager.stop();
+    }
+  });
+});
+
+describe('Herdr TUI auto-detection and [Y/n] onboarding', () => {
+  it('uses official Herdr TUI install scripts (never the Desktop app installer)', () => {
+    const win = getHerdrTuiInstallSpec('win32');
+    assert.equal(win?.scriptUrl, 'https://herdr.dev/install.ps1');
+    assert.equal(win?.displayCommand, 'irm https://herdr.dev/install.ps1 | iex');
+    assert.ok(!win?.scriptUrl.includes('/app/'));
+
+    const mac = getHerdrTuiInstallSpec('darwin');
+    assert.equal(mac?.scriptUrl, 'https://herdr.dev/install.sh');
+    assert.equal(mac?.displayCommand, 'curl -fsSL https://herdr.dev/install.sh | sh');
+    assert.ok(!mac?.scriptUrl.includes('/app/'));
+
+    const linux = getHerdrTuiInstallSpec('linux');
+    assert.equal(linux?.scriptUrl, 'https://herdr.dev/install.sh');
+    assert.equal(linux?.displayCommand, 'curl -fsSL https://herdr.dev/install.sh | sh');
+
+    assert.equal(getHerdrTuiInstallSpec('freebsd'), null);
+  });
+
+  it('resolves existing Herdr TUI in priority order: explicit > PATH > known standalone dir', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tui-resolve-'));
+    try {
+      const binName = process.platform === 'win32' ? 'herdr.exe' : 'herdr';
+      const explicitDir = path.join(tmp, 'explicit');
+      const pathDir = path.join(tmp, 'syspath');
+      const homeDir = path.join(tmp, 'home');
+      const standaloneDir = path.join(homeDir, '.herdr', 'packages', 'standalone', 'current');
+      for (const dir of [explicitDir, pathDir, standaloneDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+        const f = path.join(dir, binName);
+        fs.writeFileSync(f, 'fake-herdr-tui');
+        if (process.platform !== 'win32') fs.chmodSync(f, 0o755);
+      }
+
+      const fromExplicit = resolveExistingHerdr({
+        explicitBin: path.join(explicitDir, binName),
+        pathEnv: pathDir,
+        homeDir,
+      });
+      assert.equal(fromExplicit?.source, 'env');
+
+      const fromPath = resolveExistingHerdr({
+        explicitBin: '',
+        pathEnv: pathDir,
+        homeDir,
+      });
+      assert.equal(fromPath?.source, 'path');
+
+      const fromKnown = resolveExistingHerdr({
+        explicitBin: '',
+        pathEnv: '',
+        homeDir,
+      });
+      assert.equal(fromKnown?.source, 'known-dir');
+      assert.equal(fromKnown?.binPath, path.join(standaloneDir, binName));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('prompts [Y/n] in TTY when Herdr TUI is missing, runs installer on Y, and skips on n', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tui-cli-'));
+    try {
+      const homeDir = path.join(tmp, 'home');
+      const binName = process.platform === 'win32' ? 'herdr.exe' : 'herdr';
+      const logs: string[] = [];
+
+      // Case 1: User declines ("n") -> installer is NOT executed
+      let installerCalls = 0;
+      const declined = await prepareHerdrForCli({
+        explicitBin: '',
+        pathEnv: '',
+        homeDir,
+        localAppData: path.join(tmp, 'appdata'),
+        isTty: true,
+        promptFn: async () => 'n',
+        runInstallerFn: async () => {
+          installerCalls += 1;
+          return 0;
+        },
+        logFn: (l) => logs.push(l),
+      });
+      assert.equal(installerCalls, 0);
+      assert.equal(declined.installed, false);
+      assert.equal(declined.justInstalled, false);
+
+      // Case 2: User accepts (empty Enter = default Y) -> installer runs and creates binary
+      const accepted = await prepareHerdrForCli({
+        explicitBin: '',
+        pathEnv: '',
+        homeDir,
+        localAppData: path.join(tmp, 'appdata'),
+        isTty: true,
+        promptFn: async () => '',
+        runInstallerFn: async (spec) => {
+          installerCalls += 1;
+          assert.ok(!spec.scriptUrl.includes('/app/'), 'Must install TUI, not Desktop app');
+          const dir = path.join(homeDir, '.herdr', 'packages', 'standalone', 'current');
+          fs.mkdirSync(dir, { recursive: true });
+          const target = path.join(dir, binName);
+          fs.writeFileSync(target, 'installed-herdr-tui');
+          if (process.platform !== 'win32') fs.chmodSync(target, 0o755);
+          return 0;
+        },
+        logFn: (l) => logs.push(l),
+      });
+      assert.equal(installerCalls, 1);
+      assert.equal(accepted.installed, true);
+      assert.equal(accepted.justInstalled, true);
+      assert.ok(accepted.binPath?.endsWith(binName));
+
+      // Case 3: Already installed -> never prompts or runs installer
+      let promptedAgain = false;
+      const alreadyThere = await prepareHerdrForCli({
+        explicitBin: '',
+        pathEnv: '',
+        homeDir,
+        localAppData: path.join(tmp, 'appdata'),
+        isTty: true,
+        promptFn: async () => {
+          promptedAgain = true;
+          return 'y';
+        },
+        runInstallerFn: async () => {
+          installerCalls += 1;
+          return 0;
+        },
+        logFn: (l) => logs.push(l),
+      });
+      assert.equal(promptedAgain, false);
+      assert.equal(installerCalls, 1);
+      assert.equal(alreadyThere.installed, true);
+      assert.equal(alreadyThere.justInstalled, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

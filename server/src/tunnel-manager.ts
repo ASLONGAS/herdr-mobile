@@ -5,6 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import QRCode from 'qrcode';
+import {
+  checkDevtunnelAuth,
+  ensureDevtunnelBinary,
+  formatDevtunnelLoginCommand,
+  isDevtunnelAuthErrorText,
+  runInteractiveDevtunnelLogin,
+  type DevtunnelAuthStatus,
+  type DevtunnelBinarySource,
+  type DevtunnelInstallProgress,
+  type DevtunnelResolution,
+} from './devtunnel-installer.js';
 import type { TunnelStatus } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -40,9 +51,12 @@ function savePersistedConfig(configPath: string, data: PersistedTunnelConfig): v
   }
 }
 
-async function runDevtunnelJson(args: string[]): Promise<Record<string, unknown> | null> {
+async function runDevtunnelJson(
+  binPath: string,
+  args: string[],
+): Promise<Record<string, unknown> | null> {
   try {
-    const { stdout } = await execFileAsync('devtunnel', args, {
+    const { stdout } = await execFileAsync(binPath, args, {
       timeout: 15_000,
       windowsHide: true,
     });
@@ -159,6 +173,10 @@ export interface TunnelManagerOptions {
   reconnectBaseDelayMs?: number;
   checkHostConnections?: (tunnelId: string) => Promise<number | null>;
   spawnFn?: typeof spawn;
+  ensureBinaryFn?: (
+    onProgress?: (event: DevtunnelInstallProgress) => void,
+  ) => Promise<DevtunnelResolution>;
+  checkAuthFn?: (binPath: string) => Promise<DevtunnelAuthStatus>;
 }
 
 export class TunnelManager extends EventEmitter {
@@ -172,6 +190,17 @@ export class TunnelManager extends EventEmitter {
   private reconnectBaseDelayMs: number;
   private checkHostConnectionsFn: (tunnelId: string) => Promise<number | null>;
   private spawnFn: typeof spawn;
+  private ensureBinaryFn: (
+    onProgress?: (event: DevtunnelInstallProgress) => void,
+  ) => Promise<DevtunnelResolution>;
+  private checkAuthFn: (binPath: string) => Promise<DevtunnelAuthStatus>;
+  private resolvedBinPath: string | null = null;
+  private cliSource: DevtunnelBinarySource | null = null;
+  private installing = false;
+  private installMessage: string | null = null;
+  private authRequired = false;
+  private loginCommand: string | null = null;
+  private loginCommandGithub: string | null = null;
   private activeTunnelId: string | null = null;
   private child: ChildProcess | null = null;
   private running = false;
@@ -202,11 +231,22 @@ export class TunnelManager extends EventEmitter {
     this.watchdogIntervalMs = options.watchdogIntervalMs ?? 120_000;
     this.zeroConfirmDelayMs = options.zeroConfirmDelayMs ?? 10_000;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 5_000;
+    this.spawnFn = options.spawnFn ?? spawn;
+    const isMockSpawn = this.spawnFn !== spawn;
+    this.ensureBinaryFn =
+      options.ensureBinaryFn ??
+      (isMockSpawn
+        ? async () => ({ binPath: 'devtunnel', source: 'path', installed: false })
+        : (onProgress) => ensureDevtunnelBinary({ onProgress }));
+    this.checkAuthFn =
+      options.checkAuthFn ??
+      (isMockSpawn ? async () => ({ loggedIn: true }) : (binPath) => checkDevtunnelAuth(binPath));
     this.checkHostConnectionsFn =
       options.checkHostConnections ??
       (async (tunnelId: string) =>
-        extractHostConnectionsFromJson(await runDevtunnelJson(['show', tunnelId, '--json'])));
-    this.spawnFn = options.spawnFn ?? spawn;
+        extractHostConnectionsFromJson(
+          await runDevtunnelJson(this.resolvedBinPath ?? 'devtunnel', ['show', tunnelId, '--json']),
+        ));
   }
 
   setPort(port: number, localUrl?: string): void {
@@ -224,7 +264,45 @@ export class TunnelManager extends EventEmitter {
       error: this.error,
       tunnelId: this.activeTunnelId,
       persistent: this.persistent,
+      installing: this.installing,
+      installMessage: this.installMessage,
+      authRequired: this.authRequired,
+      loginCommand: this.loginCommand,
+      loginCommandGithub: this.loginCommandGithub,
+      cliSource: this.cliSource,
     };
+  }
+
+  async ensureCliReady(
+    onProgress?: (event: DevtunnelInstallProgress) => void,
+  ): Promise<DevtunnelResolution> {
+    this.installing = true;
+    this.installMessage = null;
+    let emittedProgress = false;
+    try {
+      const resolution = await this.ensureBinaryFn((event) => {
+        emittedProgress = true;
+        this.installing = event.phase !== 'ready';
+        this.installMessage = event.message;
+        this.emit('install_progress', event);
+        this.emitStatus();
+        onProgress?.(event);
+      });
+      this.resolvedBinPath = resolution.binPath;
+      this.cliSource = resolution.source;
+      return resolution;
+    } finally {
+      this.installing = false;
+      this.installMessage = null;
+      if (emittedProgress) {
+        this.emitStatus();
+      }
+    }
+  }
+
+  async checkCliAuth(binPath?: string): Promise<DevtunnelAuthStatus> {
+    const target = binPath ?? this.resolvedBinPath ?? 'devtunnel';
+    return this.checkAuthFn(target);
   }
 
   private emitStatus(): void {
@@ -405,7 +483,7 @@ export class TunnelManager extends EventEmitter {
     }
   }
 
-  private async ensurePersistentTunnel(anonymous: boolean): Promise<string | null> {
+  private async ensurePersistentTunnel(binPath: string, anonymous: boolean): Promise<string | null> {
     if (!this.persistent) return null;
 
     if (this.spawnFn !== spawn && this.configuredTunnelId) {
@@ -418,7 +496,7 @@ export class TunnelManager extends EventEmitter {
     let existingInfo: Record<string, unknown> | null = null;
 
     if (tunnelId) {
-      existingInfo = await runDevtunnelJson(['show', tunnelId, '--json']);
+      existingInfo = await runDevtunnelJson(binPath, ['show', tunnelId, '--json']);
       if (!existingInfo) {
         // Tunnel expired or was deleted; recreate unless explicitly pinned by user
         if (!this.configuredTunnelId) {
@@ -441,7 +519,7 @@ export class TunnelManager extends EventEmitter {
       if (anonymous) {
         createArgs.push('--allow-anonymous');
       }
-      const created = await runDevtunnelJson(createArgs);
+      const created = await runDevtunnelJson(binPath, createArgs);
       tunnelId = extractTunnelIdFromJson(created);
       if (tunnelId) {
         saved[savedKey] = tunnelId;
@@ -456,7 +534,7 @@ export class TunnelManager extends EventEmitter {
 
     // Ensure the requested port exists on this persistent tunnel
     if (!hasPortInTunnelJson(existingInfo, this.port)) {
-      await runDevtunnelJson([
+      await runDevtunnelJson(binPath, [
         'port',
         'create',
         tunnelId,
@@ -469,6 +547,18 @@ export class TunnelManager extends EventEmitter {
     }
 
     return tunnelId;
+  }
+
+  private setAuthRequiredError(binPath: string, source: DevtunnelBinarySource): void {
+    const msCmd = formatDevtunnelLoginCommand(binPath, source, 'microsoft');
+    const ghCmd = formatDevtunnelLoginCommand(binPath, source, 'github');
+    this.authRequired = true;
+    this.loginCommand = msCmd;
+    this.loginCommandGithub = ghCmd;
+    this.running = false;
+    this.desiredRunning = false;
+    this.clearTimers();
+    this.error = `DevTunnel sign-in required. Run "${msCmd}" (Microsoft) or "${ghCmd}" (GitHub), then retry.`;
   }
 
   async start(anonymous = false, waitTimeoutMs = 25_000): Promise<TunnelStatus> {
@@ -500,13 +590,49 @@ export class TunnelManager extends EventEmitter {
     this.hasBrowserUrl = false;
     this.qrDataUrl = null;
     this.error = null;
+    this.authRequired = false;
+    this.loginCommand = null;
+    this.loginCommandGithub = null;
     this.recentOutput = [];
     this.emitStatus();
+
+    let resolution: DevtunnelResolution;
+    try {
+      resolution = await this.ensureCliReady();
+    } catch (err) {
+      this.running = false;
+      this.desiredRunning = false;
+      this.clearTimers();
+      this.error =
+        err instanceof Error
+          ? err.message
+          : `Failed to install Microsoft Dev Tunnels CLI: ${String(err)}`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    if (!this.running || !this.desiredRunning) {
+      return this.getStatus();
+    }
+
+    const binPath = resolution.binPath;
+    const cliSource = resolution.source;
+
+    // Verify user is logged in before attempting to create/host a tunnel
+    const auth = await this.checkCliAuth(binPath);
+    if (!this.running || !this.desiredRunning) {
+      return this.getStatus();
+    }
+    if (auth.loggedIn === false) {
+      this.setAuthRequiredError(binPath, cliSource);
+      this.emitStatus();
+      return this.getStatus();
+    }
 
     let persistentId: string | null = reuseTunnelId ? this.activeTunnelId : null;
     if (!persistentId) {
       try {
-        persistentId = await this.ensurePersistentTunnel(anonymous);
+        persistentId = await this.ensurePersistentTunnel(binPath, anonymous);
       } catch {
         persistentId = null;
       }
@@ -524,7 +650,7 @@ export class TunnelManager extends EventEmitter {
 
     let child: ChildProcess;
     try {
-      child = this.spawnFn('devtunnel', args, {
+      child = this.spawnFn(binPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -532,7 +658,7 @@ export class TunnelManager extends EventEmitter {
       const isEnoent = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
       this.running = false;
       this.error = isEnoent
-        ? 'devtunnel CLI not found in PATH. Install Microsoft Dev Tunnels CLI.'
+        ? 'devtunnel CLI could not be executed. Check ~/.herdr-web/bin or install Microsoft Dev Tunnels CLI.'
         : err instanceof Error
           ? err.message
           : String(err);
@@ -582,6 +708,7 @@ export class TunnelManager extends EventEmitter {
         this.url = nextUrl;
         if (isBrowser) this.hasBrowserUrl = true;
         this.error = null;
+        this.authRequired = false;
         try {
           this.qrDataUrl = await QRCode.toDataURL(nextUrl, { width: 280, margin: 2 });
         } catch {
@@ -635,7 +762,7 @@ export class TunnelManager extends EventEmitter {
           this.hasBrowserUrl = false;
           this.qrDataUrl = null;
           this.error = isEnoent
-            ? 'devtunnel CLI not found in PATH. Install Microsoft Dev Tunnels CLI.'
+            ? 'devtunnel CLI could not be executed. Check ~/.herdr-web/bin or install Microsoft Dev Tunnels CLI.'
             : err.message;
           if (isEnoent) {
             this.desiredRunning = false;
@@ -653,8 +780,11 @@ export class TunnelManager extends EventEmitter {
         if (this.child === child) {
           this.child = null;
           this.running = false;
-          if (!this.error && code !== 0 && code !== null) {
-            const tail = this.recentOutput.slice(-3).join(' | ');
+          const tail = this.recentOutput.slice(-3).join(' | ');
+          const isAuthFailure = code !== 0 && code !== null && isDevtunnelAuthErrorText(tail);
+          if (isAuthFailure) {
+            this.setAuthRequiredError(binPath, cliSource);
+          } else if (!this.error && code !== 0 && code !== null) {
             this.error = tail
               ? `devtunnel exited (${code}): ${tail}`
               : `devtunnel exited with code ${code}`;
@@ -665,7 +795,7 @@ export class TunnelManager extends EventEmitter {
           this.hasBrowserUrl = false;
           this.qrDataUrl = null;
           this.emitStatus();
-          if (this.desiredRunning && !this.restarting) {
+          if (!isAuthFailure && this.desiredRunning && !this.restarting) {
             this.scheduleReconnect('process_exit', { code, signal });
           }
         }
@@ -725,6 +855,9 @@ export class TunnelManager extends EventEmitter {
     this.hasBrowserUrl = false;
     this.qrDataUrl = null;
     this.error = null;
+    this.authRequired = false;
+    this.loginCommand = null;
+    this.loginCommandGithub = null;
     this.reconnectAttempt = 0;
 
     await this.killChildProcess(child);
@@ -732,4 +865,73 @@ export class TunnelManager extends EventEmitter {
     this.emitStatus();
     return this.getStatus();
   }
+}
+
+/**
+ * CLI-friendly preflight helper for `--tunnel`:
+ *  1. Auto-downloads the official Microsoft Dev Tunnels CLI to `~/.herdr-web/bin/` if missing,
+ *     printing inline progress to stdout.
+ *  2. Checks sign-in state and runs an interactive one-time sign-in prompt if in a TTY.
+ */
+export async function prepareDevtunnelForCli(manager: TunnelManager): Promise<boolean> {
+  let printedInline = false;
+  const isTty = Boolean(process.stdout.isTTY);
+
+  let resolution: DevtunnelResolution;
+  try {
+    resolution = await manager.ensureCliReady((event) => {
+      if (event.phase === 'downloading') {
+        if (isTty) {
+          process.stdout.write(`\r  ${event.message}   `);
+          printedInline = true;
+        } else if (event.downloadedBytes === 0) {
+          console.log(`  ${event.message}`);
+        }
+      } else if (event.phase === 'extracting' || event.phase === 'verifying') {
+        if (printedInline) {
+          process.stdout.write('\n');
+          printedInline = false;
+        }
+        console.log(`  ${event.message}`);
+      } else if (event.phase === 'ready') {
+        if (printedInline) {
+          process.stdout.write('\n');
+          printedInline = false;
+        }
+        console.log(`  ${event.message}`);
+      }
+    });
+  } catch (err) {
+    if (printedInline) {
+      process.stdout.write('\n');
+    }
+    console.error(
+      `  Tunnel setup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+
+  const auth = await manager.checkCliAuth(resolution.binPath);
+  if (auth.loggedIn === false) {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      const signedIn = await runInteractiveDevtunnelLogin(resolution.binPath, resolution.source);
+      if (!signedIn) {
+        const msCmd = formatDevtunnelLoginCommand(resolution.binPath, resolution.source, 'microsoft');
+        const ghCmd = formatDevtunnelLoginCommand(resolution.binPath, resolution.source, 'github');
+        console.error('  DevTunnel sign-in was not completed.');
+        console.error(`  Run "${msCmd}" (Microsoft) or "${ghCmd}" (GitHub), then retry.`);
+        return false;
+      }
+      console.log('  Signed in to DevTunnel successfully.');
+    } else {
+      const msCmd = formatDevtunnelLoginCommand(resolution.binPath, resolution.source, 'microsoft');
+      const ghCmd = formatDevtunnelLoginCommand(resolution.binPath, resolution.source, 'github');
+      console.error('  DevTunnel sign-in required (one-time setup):');
+      console.error(`    Microsoft: ${msCmd}`);
+      console.error(`    GitHub:    ${ghCmd}`);
+      return false;
+    }
+  }
+
+  return true;
 }

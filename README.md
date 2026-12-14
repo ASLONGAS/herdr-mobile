@@ -99,8 +99,8 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 
 ### Prerequisites
 - **[Node.js 20+](https://nodejs.org/)**
-- **[Herdr](https://herdr.dev/)** running locally
-- **[Microsoft Dev Tunnels CLI](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started)** *(only needed for `--tunnel` remote access — sign in once with `devtunnel user login` or `devtunnel user login -g` for GitHub)*
+- **[Herdr TUI](https://herdr.dev/tui/)** *(TUI / CLI edition, not the Desktop app)* — if missing, `npx herdr-mobile` offers a **1-tap `[Y/n]` install** using the official TUI script (`irm https://herdr.dev/install.ps1 | iex` on Windows, `curl -fsSL https://herdr.dev/install.sh | sh` on macOS/Linux).
+- **Zero tunnel setup required**: on your first `--tunnel` run, `herdr-mobile` **automatically downloads** the official Microsoft Dev Tunnels CLI to `~/.herdr-web/bin/` (Windows, macOS, Linux) and walks you through a one-time Microsoft or GitHub sign-in if needed. *(If `devtunnel` is already in your `PATH`, it uses yours automatically.)*
 
 ### 1. Launch with one command
 
