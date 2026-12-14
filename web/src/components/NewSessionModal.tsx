@@ -27,7 +27,7 @@ interface NewSessionModalProps {
   workspaces: WorkspaceInfo[];
   defaultWorkspaceId?: string | null;
   onClose: () => void;
-  onCreated: (paneId?: string) => void;
+  onCreated: (paneId?: string, agentKind?: CreateSessionAgentKind) => void;
 }
 
 type PlacementMode = 'tab' | 'workspace' | 'split';
@@ -201,7 +201,7 @@ export function NewSessionModal({
         args: parsedArgs.length > 0 ? parsedArgs : undefined,
       });
 
-      onCreated(res.paneId);
+      onCreated(res.paneId, agentKind);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create session');

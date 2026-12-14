@@ -16,7 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, ChatTranscript, DetectedImage, PaneInfo } from '../types';
-import { basenamePath, formatRelativeTime, getAgentMeta } from '../utils/format';
+import { basenamePath, formatRelativeTime, getAgentMeta, type AgentBrand } from '../utils/format';
 import { formatBytes } from '../utils/images';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -24,6 +24,8 @@ interface CleanReaderViewProps {
   clean: string;
   chat?: ChatTranscript | null;
   pane: PaneInfo;
+  expectedBrand?: AgentBrand;
+  tabLabel?: string;
   fontSize: number;
   updatedAt?: number;
   detectedImages: DetectedImage[];
@@ -50,61 +52,8 @@ const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
 const DIFF_HEADER_RE = /^(?:diff --git |@@\s+[-+0-9,\s]+\s+@@|\+\+\+\s|---\s)/;
 const TOOL_LINE_RE = /^([●⏺✓✔✗✘▪▸▹◆◇•*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])\s+(.+)$/;
-const BARE_EMPTY_PROMPT_RE = /^[❯›>$]\s*$/;
-const USER_PROMPT_LINE_RE = /^[❯›>]\s+\S/;
 const SHELL_LAUNCH_RE =
   /^[❯›>$]\s*(?:claude|codex|copilot)(?:\s+(?:--?\S+|resume|continue))*\s*$/i;
-
-const CODEX_BANNER_FRAGMENTS = [
-  'update available',
-  'run powershell',
-  'see full release notes',
-  'https://github.com/openai/codex',
-  'openai codex',
-  'model:',
-  'directory:',
-  'for shortcuts',
-  '? for shortcuts',
-  'context left',
-  'hook failed',
-  'hook exited',
-  'tip:',
-];
-
-const COPILOT_BANNER_FRAGMENTS = [
-  'current   sessions',
-  'getting started',
-  'copilot v',
-  'uses ai',
-  'check for mistakes',
-  '/experimental',
-  '/model',
-  'use the tabs above',
-  'detected azure devops',
-  'detected git',
-  'failed to load',
-  'administrator-managed setting',
-  'run /skills',
-  'shift+tab',
-  'ctrl+',
-];
-
-const CLAUDE_BANNER_FRAGMENTS = [
-  'claude code',
-  'welcome back',
-  'tips for getting started',
-  'recent activity',
-  'no recent activity',
-  'run /init',
-  'try "',
-  '? for shortcuts',
-  'shift+tab',
-  'bypass permissions',
-  'plan mode',
-  'opus',
-  'sonnet',
-  'haiku',
-];
 
 const STARTER_PROMPTS = [
   {
@@ -143,66 +92,6 @@ function isShellBootstrapLine(line: string): boolean {
     return true;
   }
   return SHELL_LAUNCH_RE.test(line);
-}
-
-function isCwdPathLine(line: string, cwd?: string): boolean {
-  const normalizedCwd = cwd?.trim().toLowerCase();
-  const lower = line.toLowerCase();
-  if (normalizedCwd && lower === normalizedCwd) return true;
-  if (/\s/.test(line) || /^https?:\/\//i.test(line)) return false;
-  if (!/[\\/]/.test(line)) return false;
-  if (/^[a-zA-Z]:[\\/]/.test(line) || line.startsWith('/') || line.startsWith('~/') || line.startsWith('~\\')) {
-    return true;
-  }
-  if (normalizedCwd && normalizedCwd.endsWith(lower)) return true;
-  return false;
-}
-
-function isKnownBannerLine(line: string, brand: string): boolean {
-  const lower = line.toLowerCase();
-  if (brand === 'codex') {
-    return CODEX_BANNER_FRAGMENTS.some((frag) => lower.includes(frag));
-  }
-  if (brand === 'copilot') {
-    return (
-      COPILOT_TAB_BAR_RE.test(line) ||
-      COPILOT_BANNER_FRAGMENTS.some((frag) => lower.includes(frag))
-    );
-  }
-  if (brand === 'claude') {
-    return CLAUDE_BANNER_FRAGMENTS.some((frag) => lower.includes(frag));
-  }
-  return false;
-}
-
-function isStartupBannerOnly(raw: string, brand: string, cwd?: string): boolean {
-  if (brand !== 'claude' && brand !== 'codex' && brand !== 'copilot') return false;
-  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
-  const lines = sanitized.split('\n');
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || PURE_BORDER_RE.test(trimmed)) continue;
-
-    const cleanLine = normalizeTuiLine(rawLine).trim();
-    if (!cleanLine || PURE_BORDER_RE.test(cleanLine)) continue;
-    if (BARE_EMPTY_PROMPT_RE.test(cleanLine)) continue;
-    if (isShellBootstrapLine(cleanLine)) continue;
-
-    if (USER_PROMPT_LINE_RE.test(cleanLine)) {
-      const lower = cleanLine.toLowerCase();
-      if (brand === 'codex' && lower.includes('openai codex')) continue;
-      if (brand === 'claude' && lower.includes('try "')) continue;
-      return false;
-    }
-
-    if (isKnownBannerLine(cleanLine, brand)) continue;
-    if (isCwdPathLine(cleanLine, cwd)) continue;
-
-    return false;
-  }
-
-  return true;
 }
 
 function isStartingUp(raw: string, brand: string): boolean {
@@ -672,6 +561,8 @@ export function CleanReaderView({
   clean,
   chat,
   pane,
+  expectedBrand,
+  tabLabel,
   fontSize,
   detectedImages,
   onOpenImage,
@@ -846,39 +737,47 @@ export function CleanReaderView({
   }, []);
 
   const agentMeta = getAgentMeta(pane);
-  const assistantLabel =
-    chat?.source === 'claude'
-      ? 'Claude'
-      : chat?.source === 'codex'
-        ? 'Codex'
-        : chat?.source === 'copilot'
-          ? 'Copilot'
-          : agentMeta.label;
-  const isClaude = chat?.source === 'claude' || agentMeta.brand === 'claude';
-  const isCodex = chat?.source === 'codex' || agentMeta.brand === 'codex';
-  const isCopilot = chat?.source === 'copilot' || agentMeta.brand === 'copilot';
-  const isAiAgent =
-    agentMeta.brand === 'claude' ||
-    agentMeta.brand === 'codex' ||
-    agentMeta.brand === 'copilot';
-  const showWelcomeCanvas = useMemo(
-    () =>
-      !hasChat &&
-      isAiAgent &&
-      detectedImages.length === 0 &&
-      (blocks.length === 0 || isStartupBannerOnly(clean, agentMeta.brand, pane.cwd)),
-    [hasChat, isAiAgent, detectedImages.length, blocks.length, clean, agentMeta.brand, pane.cwd]
-  );
-  const startingUp = useMemo(
-    () => (showWelcomeCanvas ? isStartingUp(clean, agentMeta.brand) : false),
-    [showWelcomeCanvas, clean, agentMeta.brand]
-  );
+  const inferredTabBrand: AgentBrand | null = useMemo(() => {
+    const t = (tabLabel || '').trim().toLowerCase();
+    if (!t) return null;
+    if (t === 'claude' || t.startsWith('claude ')) return 'claude';
+    if (t === 'codex' || t.startsWith('codex ')) return 'codex';
+    if (t === 'copilot' || t.startsWith('copilot ')) return 'copilot';
+    return null;
+  }, [tabLabel]);
+
+  const effectiveBrand: AgentBrand =
+    chat?.source === 'claude' || chat?.source === 'codex' || chat?.source === 'copilot'
+      ? chat.source
+      : agentMeta.brand !== 'shell'
+        ? agentMeta.brand
+        : expectedBrand && expectedBrand !== 'shell'
+          ? expectedBrand
+          : inferredTabBrand ?? 'shell';
+
+  const isClaude = effectiveBrand === 'claude';
+  const isCodex = effectiveBrand === 'codex';
+  const isCopilot = effectiveBrand === 'copilot';
+  const isAiAgent = isClaude || isCodex || isCopilot;
+  const assistantLabel = isClaude
+    ? 'Claude'
+    : isCodex
+      ? 'Codex'
+      : isCopilot
+        ? 'Copilot'
+        : agentMeta.label;
+  const isWorking = pane.agent_status === 'working';
+  const isBlocked = pane.agent_status === 'blocked';
+  const showWelcomeCanvas =
+    !hasChat && isAiAgent && !isBlocked && detectedImages.length === 0;
+  const startingUp = useMemo(() => {
+    if (!showWelcomeCanvas || isWorking) return false;
+    // Still booting if Herdr hasn't detected the agent yet OR terminal only shows shell bootstrap
+    if (agentMeta.brand === 'shell') return true;
+    return isStartingUp(clean, effectiveBrand);
+  }, [showWelcomeCanvas, isWorking, agentMeta.brand, clean, effectiveBrand]);
   const welcomeTitle =
-    agentMeta.brand === 'claude'
-      ? 'Claude Code'
-      : agentMeta.brand === 'codex'
-        ? 'Codex CLI'
-        : 'Copilot CLI';
+    isClaude ? 'Claude Code' : isCodex ? 'Codex CLI' : 'Copilot CLI';
   const folderName = basenamePath(pane.cwd);
   const workingDotClass = isClaude
     ? 'bg-violet-400'
@@ -886,8 +785,6 @@ export function CleanReaderView({
       ? 'bg-sky-400'
       : 'bg-emerald-400';
   const readerFontPx = Math.max(13, Math.min(19, fontSize + 2));
-  const isWorking = pane.agent_status === 'working';
-  const isBlocked = pane.agent_status === 'blocked';
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#09090b]">
@@ -1091,10 +988,20 @@ export function CleanReaderView({
                   <span className="truncate">{folderName}</span>
                 </span>
               )}
-              {startingUp ? (
+              {isWorking ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#14141a] px-2.5 py-1 text-[11.5px] font-medium text-zinc-200">
+                  <span className="relative flex h-2 w-2 shrink-0">
+                    <span
+                      className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${workingDotClass}`}
+                    />
+                    <span className={`relative inline-flex h-2 w-2 rounded-full ${workingDotClass}`} />
+                  </span>
+                  <span>{assistantLabel} is working…</span>
+                </span>
+              ) : startingUp ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111115] px-2.5 py-1 text-[11.5px] font-medium text-zinc-400">
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin text-zinc-400" />
-                  <span>Starting {agentMeta.label}…</span>
+                  <span>Starting {assistantLabel}…</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[11.5px] font-medium text-emerald-300">
@@ -1105,7 +1012,9 @@ export function CleanReaderView({
             </div>
 
             <p className="mt-3 max-w-sm text-[13px] leading-relaxed text-zinc-500">
-              Ask anything about this codebase or pick a quick start below.
+              {startingUp
+                ? `Launching ${welcomeTitle} in ${folderName || 'your workspace'}…`
+                : 'Ask anything about this codebase or pick a quick start below.'}
             </p>
 
             <div className="mt-6 grid w-full max-w-md grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1113,8 +1022,9 @@ export function CleanReaderView({
                 <button
                   key={item.title}
                   type="button"
+                  disabled={startingUp || isWorking}
                   onClick={() => onQuickPrompt?.(item.prompt)}
-                  className="rounded-2xl border border-white/[0.08] bg-[#111115] px-3.5 py-3 text-left transition-all hover:border-white/18 hover:bg-[#16161c] active:scale-[0.99]"
+                  className="rounded-2xl border border-white/[0.08] bg-[#111115] px-3.5 py-3 text-left transition-all hover:border-white/18 hover:bg-[#16161c] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <div className="text-[13px] font-medium text-zinc-100">{item.title}</div>
                   <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-zinc-500">

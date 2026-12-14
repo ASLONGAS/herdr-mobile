@@ -21,6 +21,7 @@ import { api, setUnauthorizedHandler } from './api';
 import type {
   AgentStatus,
   ChatTranscript,
+  CreateSessionAgentKind,
   DetectedImage,
   PaneInfo,
   TabInfo,
@@ -119,6 +120,7 @@ export function App() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [launchedAgents, setLaunchedAgents] = useState<Record<string, CreateSessionAgentKind>>({});
 
   const push = usePushNotifications(healthChecked && !authRequired);
 
@@ -1148,6 +1150,8 @@ export function App() {
                 clean={activeCleanText}
                 chat={activeChat}
                 pane={activePane}
+                expectedBrand={launchedAgents[`${activeMachineId}:${activePane.pane_id}`]}
+                tabLabel={activeTab?.label}
                 fontSize={fontSize}
                 updatedAt={activeOutput?.ts}
                 detectedImages={detectedImages}
@@ -1168,6 +1172,24 @@ export function App() {
                 onMobileTap={handleMobileTerminalTap}
               />
             )
+          ) : selectedPaneId && launchedAgents[`${activeMachineId}:${selectedPaneId}`] && launchedAgents[`${activeMachineId}:${selectedPaneId}`] !== 'shell' ? (
+            <div className="flex h-full flex-col items-center justify-center px-6 pt-[calc(var(--safe-top-effective,0px)+3rem)] text-center">
+              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111115] text-zinc-200 shadow-lg">
+                <Sparkles className="h-6 w-6 animate-pulse text-violet-300" />
+              </div>
+              <h3 className="text-base font-semibold text-zinc-100">
+                Starting{' '}
+                {launchedAgents[`${activeMachineId}:${selectedPaneId}`] === 'claude'
+                  ? 'Claude Code'
+                  : launchedAgents[`${activeMachineId}:${selectedPaneId}`] === 'codex'
+                    ? 'Codex CLI'
+                    : 'Copilot CLI'}
+                …
+              </h3>
+              <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-500">
+                Setting up your terminal workspace
+              </p>
+            </div>
           ) : (
             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-[#111114] text-zinc-400">
@@ -1237,8 +1259,12 @@ export function App() {
           setNewModalOpen(false);
           setNewModalWorkspaceId(null);
         }}
-        onCreated={(paneId) => {
+        onCreated={(paneId, agentKind) => {
           if (paneId) {
+            if (agentKind && agentKind !== 'shell') {
+              const key = `${activeMachineId}:${paneId}`;
+              setLaunchedAgents((prev) => ({ ...prev, [key]: agentKind }));
+            }
             pendingPaneRef.current = { paneId, expiresAt: Date.now() + 8000 };
             setSelectedPaneId(paneId);
             setMobileScreen('session');
