@@ -2,7 +2,7 @@ export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 
 export type ViewMode = 'clean' | 'terminal' | 'tui';
 
-export type SessionFilter = 'all' | 'active' | 'blocked' | 'done';
+export type SessionFilter = 'all' | 'active' | 'blocked' | 'done' | 'archived';
 
 export interface WorkspaceInfo {
   workspace_id: string;
@@ -87,6 +87,9 @@ export interface MachinesResponse {
 export interface SnapshotResponse {
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
+  machineId?: string;
+  archivedPaneIds?: string[];
+  autoRestoredPaneIds?: string[];
 }
 
 export interface TunnelStatus {
@@ -238,6 +241,14 @@ export type HerdrServerMessage =
       snapshot: HerdrSnapshot | null;
       previews: Record<string, string>;
       connected: boolean;
+      archivedPaneIds?: string[];
+      autoRestoredPaneIds?: string[];
+    }
+  | {
+      type: 'archived_changed';
+      machineId?: string;
+      archivedPaneIds: string[];
+      autoRestoredPaneIds?: string[];
     }
   | {
       type: 'pane_output';

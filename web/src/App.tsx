@@ -22,6 +22,7 @@ import type {
   AgentStatus,
   ChatTranscript,
   DetectedImage,
+  PaneInfo,
   TabInfo,
   TunnelStatus,
   ViewMode,
@@ -42,6 +43,12 @@ import { NotificationsModal } from './components/NotificationsModal';
 import { AuthGate } from './components/AuthGate';
 import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { ImageLightbox } from './components/ImageLightbox';
+
+interface ToastState {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
 
 const VIEW_MODES: { id: ViewMode; label: string }[] = [
   { id: 'clean', label: 'Chat' },
@@ -104,12 +111,13 @@ export function App() {
 
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [newModalWorkspaceId, setNewModalWorkspaceId] = useState<string | null>(null);
   const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
 
   const push = usePushNotifications(healthChecked && !authRequired);
 
@@ -120,10 +128,29 @@ export function App() {
   const pendingPaneRef = useRef<{ paneId: string; expiresAt: number } | null>(null);
   const deepLinkConsumedRef = useRef(false);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
+  const showToast = useCallback(
+    (
+      message: string,
+      opts?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
+    ) => {
+      setToast({
+        message,
+        actionLabel: opts?.actionLabel,
+        onAction: opts?.onAction,
+      });
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      const duration = opts?.durationMs ?? (opts?.actionLabel ? 4000 : 2200);
+      toastTimerRef.current = window.setTimeout(() => setToast(null), duration);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   // Auth & health check
@@ -172,6 +199,9 @@ export function App() {
     snapshot,
     previews,
     paneOutputs,
+    archivedPaneIds,
+    setArchivedPaneIds,
+    lastAutoRestored,
     tunnelUrl,
     lastError,
     selectMachine,
@@ -196,6 +226,38 @@ export function App() {
     for (const tab of snapshot?.tabs ?? []) map.set(tab.tab_id, tab);
     return map;
   }, [snapshot]);
+
+  const activeMachineIdRef = useRef(activeMachineId);
+  activeMachineIdRef.current = activeMachineId;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const tabsByIdRef = useRef(tabsById);
+  tabsByIdRef.current = tabsById;
+
+  // Notify user when an archived pane is auto-restored because it became blocked
+  useEffect(() => {
+    if (!lastAutoRestored || lastAutoRestored.paneIds.length === 0) return;
+    const panes = snapshotRef.current?.panes ?? [];
+    const tabs = tabsByIdRef.current;
+    const ids = lastAutoRestored.paneIds;
+    if (ids.length === 1) {
+      const pane = panes.find((p) => p.pane_id === ids[0]);
+      const title = pane ? getPaneTitle(pane, tabs.get(pane.tab_id)) : 'Session';
+      showToast(`"${title}" needs input — restored from Archive`, {
+        actionLabel: 'Open',
+        durationMs: 4500,
+        onAction: () => {
+          setSelectedPaneId(ids[0]);
+          setMobileScreen('session');
+          setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
+        },
+      });
+    } else {
+      showToast(`${ids.length} sessions need input — restored from Archive`, {
+        durationMs: 4500,
+      });
+    }
+  }, [lastAutoRestored, showToast]);
 
   // Auto-select focused pane on initial snapshot (desktop) or keep selection valid
   useEffect(() => {
@@ -567,6 +629,91 @@ export function App() {
     setMobileScreen('session');
   }, []);
 
+  const handleOpenNewModal = useCallback((workspaceId?: string) => {
+    setNewModalWorkspaceId(workspaceId ?? null);
+    setNewModalOpen(true);
+  }, []);
+
+  const handleArchivePaneRef = useRef<(pane: PaneInfo, archived: boolean) => Promise<void>>(
+    async () => {}
+  );
+
+  const handleArchivePane = useCallback(
+    async (pane: PaneInfo, archived: boolean) => {
+      const title = getPaneTitle(pane, tabsByIdRef.current.get(pane.tab_id));
+      const targetMachineId = activeMachineIdRef.current;
+
+      setArchivedPaneIds((prev) =>
+        archived
+          ? prev.includes(pane.pane_id)
+            ? prev
+            : [...prev, pane.pane_id]
+          : prev.filter((id) => id !== pane.pane_id)
+      );
+
+      showToast(archived ? `Archived "${title}"` : `Restored "${title}"`, {
+        actionLabel: 'Undo',
+        durationMs: 4000,
+        onAction: () => {
+          void handleArchivePaneRef.current(pane, !archived);
+        },
+      });
+
+      try {
+        const res = await api.setPaneArchived(pane.pane_id, archived, targetMachineId);
+        if (activeMachineIdRef.current === targetMachineId && Array.isArray(res.archivedPaneIds)) {
+          setArchivedPaneIds(res.archivedPaneIds);
+        }
+      } catch {
+        if (activeMachineIdRef.current === targetMachineId) {
+          setArchivedPaneIds((prev) =>
+            archived
+              ? prev.filter((id) => id !== pane.pane_id)
+              : prev.includes(pane.pane_id)
+                ? prev
+                : [...prev, pane.pane_id]
+          );
+        }
+        showToast('Failed to update archive');
+      }
+    },
+    [setArchivedPaneIds, showToast]
+  );
+  handleArchivePaneRef.current = handleArchivePane;
+
+  const handleRenamePane = useCallback(
+    async (pane: PaneInfo, label: string) => {
+      await api.renamePane(pane.pane_id, label, pane.tab_id, activeMachineId);
+      refreshSnapshot();
+      showToast('Renamed');
+    },
+    [activeMachineId, refreshSnapshot, showToast]
+  );
+
+  const handleFocusPaneDesktop = useCallback(
+    async (pane: PaneInfo) => {
+      await api.focusPane(pane.pane_id, activeMachineId);
+      showToast(
+        activeMachineId !== 'local' ? `Focused on ${activeMachineLabel}` : 'Focused on desktop'
+      );
+    },
+    [activeMachineId, activeMachineLabel, showToast]
+  );
+
+  const handleCloseSpecificPane = useCallback(
+    async (pane: PaneInfo) => {
+      await api.closePane(pane.pane_id, activeMachineId);
+      setArchivedPaneIds((prev) => prev.filter((id) => id !== pane.pane_id));
+      if (selectedPaneId === pane.pane_id) {
+        setSelectedPaneId(null);
+        setMobileScreen('list');
+      }
+      refreshSnapshot();
+      showToast('Session closed');
+    },
+    [activeMachineId, selectedPaneId, refreshSnapshot, setArchivedPaneIds, showToast]
+  );
+
   const handleCopyTranscript = useCallback(async () => {
     setMenuOpen(false);
     const content = formatTranscriptForCopy(activeChat, activeCleanText).trim();
@@ -706,6 +853,7 @@ export function App() {
           snapshot={snapshot}
           previews={previews}
           selectedPaneId={selectedPaneId}
+          archivedPaneIds={archivedPaneIds}
           socketState={socketState}
           herdrConnected={herdrConnected}
           machines={machines}
@@ -716,8 +864,12 @@ export function App() {
           notificationsEnabled={push.isActive}
           onSelectMachine={handleSelectMachine}
           onSelectPane={handleSelectPane}
+          onArchivePane={handleArchivePane}
+          onRenamePane={handleRenamePane}
+          onFocusPaneDesktop={handleFocusPaneDesktop}
+          onClosePane={handleCloseSpecificPane}
           onOpenTunnel={() => setTunnelModalOpen(true)}
-          onOpenNewModal={() => setNewModalOpen(true)}
+          onOpenNewModal={handleOpenNewModal}
           onOpenNotifications={() => setNotificationsModalOpen(true)}
           onOpenRawTui={handleOpenRawTui}
         />
@@ -870,7 +1022,7 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setMenuOpen(false);
-                        setNewModalOpen(true);
+                        handleOpenNewModal();
                       }}
                       className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.07]"
                     >
@@ -1025,7 +1177,7 @@ export function App() {
               <div className="mt-5 flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setNewModalOpen(true)}
+                  onClick={() => handleOpenNewModal()}
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-zinc-100 px-4 text-xs font-semibold text-zinc-950 hover:bg-white"
                 >
                   <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
@@ -1039,21 +1191,6 @@ export function App() {
                   <Terminal className="h-3.5 w-3.5" />
                   <span>Raw TUI</span>
                 </button>
-              </div>
-            </div>
-          )}
-
-          {/* Subtle floating toast */}
-          {toast && (
-            <div
-              className={`pointer-events-none absolute right-0 left-0 z-30 flex justify-center px-4 ${
-                viewMode === 'clean' && activePane
-                  ? 'top-[calc(var(--safe-top-effective,0px)+3.5rem)] sm:top-15'
-                  : 'top-3'
-              }`}
-            >
-              <div className="surface-glass rounded-full border border-white/15 px-3.5 py-1.5 text-xs font-medium text-zinc-100 shadow-lg">
-                {toast}
               </div>
             </div>
           )}
@@ -1092,7 +1229,11 @@ export function App() {
         machineLabel={activeMachineLabel}
         activePane={activePane}
         workspaces={snapshot?.workspaces ?? []}
-        onClose={() => setNewModalOpen(false)}
+        defaultWorkspaceId={newModalWorkspaceId}
+        onClose={() => {
+          setNewModalOpen(false);
+          setNewModalWorkspaceId(null);
+        }}
         onCreated={(paneId) => {
           if (paneId) {
             pendingPaneRef.current = { paneId, expiresAt: Date.now() + 8000 };
@@ -1119,6 +1260,36 @@ export function App() {
         onClose={() => setLightboxIndex(null)}
         onSelectIndex={setLightboxIndex}
       />
+
+      {/* Floating Toast (global so it is visible on both Home List and Session views) */}
+      {toast && (
+        <div className="pointer-events-none fixed inset-x-0 top-[calc(var(--safe-top-effective,0px)+3.5rem)] z-50 flex justify-center px-4 sm:top-15">
+          <div
+            className={`surface-glass flex max-w-full items-center gap-2.5 rounded-full border border-white/15 py-1.5 text-xs font-medium text-zinc-100 shadow-2xl ${
+              toast.actionLabel ? 'pointer-events-auto pr-2 pl-3.5' : 'px-3.5'
+            }`}
+          >
+            <span className="truncate">{toast.message}</span>
+            {toast.actionLabel && toast.onAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = toast.onAction;
+                  setToast(null);
+                  if (toastTimerRef.current !== null) {
+                    window.clearTimeout(toastTimerRef.current);
+                    toastTimerRef.current = null;
+                  }
+                  fn?.();
+                }}
+                className="shrink-0 rounded-full bg-violet-500/25 px-2.5 py-0.5 text-[11.5px] font-semibold text-violet-200 transition-colors hover:bg-violet-500/35 active:scale-95"
+              >
+                {toast.actionLabel}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
+import { ArchiveManager } from './archive-manager.js';
 import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
 import { extractInlineTerminalImages } from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
@@ -48,6 +49,7 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
   calls: RecordedCall[] = [];
   failAgentPromptWith: Error | null = null;
   failStartAgentWith: Error | null = null;
+  failRenameTabWith: Error | null = null;
 
   snapshot: HerdrSnapshot = {
     version: '0.9.1',
@@ -136,6 +138,17 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
 
   async closePane(paneId: string): Promise<void> {
     this.calls.push({ method: 'closePane', args: [paneId] });
+  }
+
+  async renameTab(tabId: string, label: string): Promise<void> {
+    this.calls.push({ method: 'renameTab', args: [tabId, label] });
+    if (this.failRenameTabWith) {
+      throw this.failRenameTabWith;
+    }
+  }
+
+  async renamePane(paneId: string, label: string): Promise<void> {
+    this.calls.push({ method: 'renamePane', args: [paneId, label] });
   }
 
   async createTab(opts?: TabCreateOptions): Promise<{ tabId: string | null; paneId: string | null }> {
@@ -2327,6 +2340,215 @@ describe('Web Push (VAPID) notifications & user preferences', () => {
       assert.deepEqual(await unsubRes.json(), { ok: true });
       assert.equal(pushManager.getSubscriptionCount(), 0);
     } finally {
+      await app.close();
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe('session archive, auto-restore on blocked, and rename APIs', () => {
+  it('persists archive/unarchive, broadcasts archived_changed, auto-restores blocked panes, prunes closed panes, and renames tabs/panes', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-archive-test-'));
+    const archiveConfigPath = path.join(tmpDir, 'archived.json');
+
+    const mock = new MockHerdrClient();
+    const app = createAppServer({
+      port: 0,
+      herdrClient: mock,
+      archiveConfigPath,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let ws: WebSocket | null = null;
+
+    try {
+      // Connect WS client and wait for initial snapshot (includes archivedPaneIds)
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const initialSnapPromise = waitForWsMessage(ws, (m) => m.type === 'snapshot');
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      const initialSnap = await initialSnapPromise;
+      assert.deepEqual(initialSnap.archivedPaneIds, []);
+
+      // 1. Archive pane-shell -> persists to archived.json, broadcasts archived_changed, reflects in GET /api/archived & GET /api/snapshot
+      const archivedChangedPromise = waitForWsMessage(
+        ws,
+        (m) => m.type === 'archived_changed' && Array.isArray(m.archivedPaneIds),
+      );
+      const archiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      });
+      assert.equal(archiveRes.status, 200);
+      assert.deepEqual(await archiveRes.json(), {
+        ok: true,
+        machineId: 'local',
+        archivedPaneIds: ['pane-shell'],
+      });
+
+      const archivedChangedMsg = await archivedChangedPromise;
+      assert.equal(archivedChangedMsg.machineId, 'local');
+      assert.deepEqual(archivedChangedMsg.archivedPaneIds, ['pane-shell']);
+
+      // Verify persistence on disk and reload via ArchiveManager
+      const rawDisk = JSON.parse(
+        await fs.promises.readFile(archiveConfigPath, 'utf8'),
+      ) as { archived: Record<string, string[]> };
+      assert.deepEqual(rawDisk.archived.local, ['pane-shell']);
+      const reloaded = new ArchiveManager({ configPath: archiveConfigPath });
+      assert.deepEqual(reloaded.getArchived('local'), ['pane-shell']);
+
+      // GET /api/archived returns archived list
+      const getArchivedRes = await fetch(`${baseUrl}/api/archived`);
+      assert.equal(getArchivedRes.status, 200);
+      assert.deepEqual(await getArchivedRes.json(), {
+        machineId: 'local',
+        archivedPaneIds: ['pane-shell'],
+      });
+
+      // GET /api/snapshot includes archivedPaneIds
+      const snapRes1 = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(snapRes1.status, 200);
+      const snapBody1 = (await snapRes1.json()) as {
+        archivedPaneIds: string[];
+        autoRestoredPaneIds: string[];
+      };
+      assert.deepEqual(snapBody1.archivedPaneIds, ['pane-shell']);
+      assert.deepEqual(snapBody1.autoRestoredPaneIds, []);
+
+      // Unarchive pane-shell -> updates file & broadcasts archived_changed
+      const unarchiveWsPromise = waitForWsMessage(
+        ws,
+        (m) => m.type === 'archived_changed' && (m.archivedPaneIds as string[]).length === 0,
+      );
+      const unarchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      });
+      assert.equal(unarchiveRes.status, 200);
+      assert.deepEqual(await unarchiveRes.json(), {
+        ok: true,
+        machineId: 'local',
+        archivedPaneIds: [],
+      });
+      const unarchiveWsMsg = await unarchiveWsPromise;
+      assert.deepEqual(unarchiveWsMsg.archivedPaneIds, []);
+
+      // Reject non-boolean archived value with 400
+      const badArchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: 'yes' }),
+      });
+      assert.equal(badArchiveRes.status, 400);
+
+      // 2. Auto-restore when an archived pane transitions to agent_status: 'blocked' (via GET /api/snapshot)
+      const archiveAgentRes = await fetch(`${baseUrl}/api/panes/pane-agent/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(archiveAgentRes.status, 200);
+      assert.deepEqual((await archiveAgentRes.json()).archivedPaneIds, ['pane-agent']);
+
+      mock.snapshot.panes[0].agent_status = 'blocked';
+      mock.snapshot.agents[0].status = 'blocked';
+      const blockedSnapRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(blockedSnapRes.status, 200);
+      const blockedSnapBody = (await blockedSnapRes.json()) as {
+        archivedPaneIds: string[];
+        autoRestoredPaneIds: string[];
+      };
+      assert.deepEqual(blockedSnapBody.autoRestoredPaneIds, ['pane-agent']);
+      assert.deepEqual(blockedSnapBody.archivedPaneIds, []);
+
+      // Also verify auto-restore via broadcastSnapshot (WS snapshot payload includes autoRestoredPaneIds)
+      mock.snapshot.panes[0].agent_status = 'idle';
+      mock.snapshot.agents[0].status = 'idle';
+      await fetch(`${baseUrl}/api/panes/pane-agent/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      });
+      const wsAutoRestorePromise = waitForWsMessage(
+        ws,
+        (m) =>
+          m.type === 'snapshot' &&
+          Array.isArray(m.autoRestoredPaneIds) &&
+          (m.autoRestoredPaneIds as string[]).includes('pane-agent'),
+      );
+      mock.snapshot.panes[0].agent_status = 'blocked';
+      mock.snapshot.agents[0].status = 'blocked';
+      mock.emit('event', { type: 'pane.updated' });
+      const wsAutoRestoreMsg = await wsAutoRestorePromise;
+      assert.deepEqual(wsAutoRestoreMsg.autoRestoredPaneIds, ['pane-agent']);
+      assert.deepEqual(wsAutoRestoreMsg.archivedPaneIds, []);
+
+      // 3. Closed panes missing from snapshot.panes are pruned from archivedPaneIds (not auto-restored)
+      await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      });
+      mock.snapshot.panes = mock.snapshot.panes.filter((p) => (p.pane_id ?? p.id) !== 'pane-shell');
+      const prunedSnapRes = await fetch(`${baseUrl}/api/snapshot`);
+      assert.equal(prunedSnapRes.status, 200);
+      const prunedSnapBody = (await prunedSnapRes.json()) as {
+        archivedPaneIds: string[];
+        autoRestoredPaneIds: string[];
+      };
+      assert.deepEqual(prunedSnapBody.archivedPaneIds, []);
+      assert.deepEqual(prunedSnapBody.autoRestoredPaneIds, []);
+
+      // 4. POST /api/panes/pane-agent/rename calls renameTab with the pane's tab_id
+      mock.calls = [];
+      const renameRes = await fetch(`${baseUrl}/api/panes/pane-agent/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: '  Backend Auth  ' }),
+      });
+      assert.equal(renameRes.status, 200);
+      assert.deepEqual(await renameRes.json(), { ok: true, label: 'Backend Auth' });
+      assert.deepEqual(
+        mock.calls.filter((c) => c.method === 'renameTab' || c.method === 'renamePane'),
+        [{ method: 'renameTab', args: ['tab-1', 'Backend Auth'] }],
+      );
+
+      // Fallback to renamePane when renameTab fails
+      mock.calls = [];
+      mock.failRenameTabWith = new HerdrRpcError('method_not_found', 'tab.rename unsupported');
+      const renameFallbackRes = await fetch(`${baseUrl}/api/panes/pane-agent/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: 'Fallback Label' }),
+      });
+      mock.failRenameTabWith = null;
+      assert.equal(renameFallbackRes.status, 200);
+      assert.deepEqual(await renameFallbackRes.json(), { ok: true, label: 'Fallback Label' });
+      assert.deepEqual(
+        mock.calls.filter((c) => c.method === 'renameTab' || c.method === 'renamePane'),
+        [
+          { method: 'renameTab', args: ['tab-1', 'Fallback Label'] },
+          { method: 'renamePane', args: ['pane-agent', 'Fallback Label'] },
+        ],
+      );
+
+      // Reject empty / whitespace-only label with 400
+      const emptyLabelRes = await fetch(`${baseUrl}/api/panes/pane-agent/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: '   ' }),
+      });
+      assert.equal(emptyLabelRes.status, 400);
+    } finally {
+      ws?.close();
       await app.close();
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

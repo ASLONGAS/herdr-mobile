@@ -132,6 +132,8 @@ export interface IHerdrClient {
   focusPane(paneId: string): Promise<void>;
   splitPane(paneId: string, opts?: PaneSplitOptions): Promise<{ paneId: string | null; raw?: unknown }>;
   closePane(paneId: string): Promise<void>;
+  renameTab?(tabId: string, label: string): Promise<void>;
+  renamePane?(paneId: string, label: string): Promise<void>;
   createTab(opts?: TabCreateOptions): Promise<{ tabId: string | null; paneId: string | null; raw?: unknown }>;
   createWorkspace(opts?: WorkspaceCreateOptions): Promise<{
     workspaceId: string | null;

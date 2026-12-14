@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import { api, getWsUrl } from '../api';
 import type {
   ChatTranscript,
@@ -53,6 +60,9 @@ export interface UseHerdrSocketResult {
   snapshot: HerdrSnapshot | null;
   previews: Record<string, string>;
   paneOutputs: Record<string, PaneOutput>;
+  archivedPaneIds: string[];
+  setArchivedPaneIds: Dispatch<SetStateAction<string[]>>;
+  lastAutoRestored: { paneIds: string[]; seq: number } | null;
   tunnelUrl: string | null;
   lastError: string | null;
   selectMachine: (machineId: string) => void;
@@ -73,18 +83,31 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
   const [snapshot, setSnapshot] = useState<HerdrSnapshot | null>(null);
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [paneOutputs, setPaneOutputs] = useState<Record<string, PaneOutput>>({});
+  const [archivedPaneIds, setArchivedPaneIds] = useState<string[]>([]);
+  const [lastAutoRestored, setLastAutoRestored] = useState<{
+    paneIds: string[];
+    seq: number;
+  } | null>(null);
   const [tunnelUrl, setTunnelUrl] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
+  const autoRestoredSeqRef = useRef(0);
   const activeMachineIdRef = useRef<string>('local');
   const machinesRef = useRef<MachineSummary[]>([]);
   const subscribedRef = useRef<{ paneId: string | null; lines?: number }>({
     paneId: null,
     lines: 400,
   });
+
+  const recordAutoRestored = useCallback((paneIds?: string[]) => {
+    if (Array.isArray(paneIds) && paneIds.length > 0) {
+      autoRestoredSeqRef.current += 1;
+      setLastAutoRestored({ paneIds, seq: autoRestoredSeqRef.current });
+    }
+  }, []);
 
   const sendRaw = useCallback((msg: HerdrClientMessage): boolean => {
     const ws = wsRef.current;
@@ -185,6 +208,10 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           if (msgMachineId !== activeMachineIdRef.current) return;
           setSnapshot(msg.snapshot);
           setPreviews(msg.previews ?? {});
+          if (Array.isArray(msg.archivedPaneIds)) {
+            setArchivedPaneIds(msg.archivedPaneIds);
+          }
+          recordAutoRestored(msg.autoRestoredPaneIds);
           setHerdrConnected(Boolean(msg.connected));
           if (msg.connected || msg.snapshot) {
             setMachineConnecting(false);
@@ -193,6 +220,13 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
             setLastError(null);
             setMachineError(null);
           }
+          break;
+        }
+        case 'archived_changed': {
+          const msgMachineId = msg.machineId ?? 'local';
+          if (msgMachineId !== activeMachineIdRef.current) return;
+          setArchivedPaneIds(Array.isArray(msg.archivedPaneIds) ? msg.archivedPaneIds : []);
+          recordAutoRestored(msg.autoRestoredPaneIds);
           break;
         }
         case 'pane_output': {
@@ -280,7 +314,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
         connect();
       }, delay);
     };
-  }, [enabled, fetchMachinesFallback]);
+  }, [enabled, fetchMachinesFallback, recordAutoRestored]);
 
   useEffect(() => {
     if (!enabled) {
@@ -302,6 +336,10 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           setSnapshot((prev) => prev ?? res.snapshot);
           setPreviews((prev) => (Object.keys(prev).length > 0 ? prev : res.previews ?? {}));
         }
+        if (Array.isArray(res.archivedPaneIds)) {
+          setArchivedPaneIds((prev) => (prev.length > 0 ? prev : res.archivedPaneIds ?? []));
+        }
+        recordAutoRestored(res.autoRestoredPaneIds);
       })
       .catch(() => {
         // WS will retry
@@ -341,7 +379,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [enabled, connect, fetchMachinesFallback]);
+  }, [enabled, connect, fetchMachinesFallback, recordAutoRestored]);
 
   const selectMachine = useCallback(
     (machineId: string) => {
@@ -358,6 +396,8 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
         setSnapshot(null);
         setPreviews({});
         setPaneOutputs({});
+        setArchivedPaneIds([]);
+        setLastAutoRestored(null);
         subscribedRef.current = { paneId: null, lines: 400 };
       }
 
@@ -371,6 +411,10 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
             if (activeMachineIdRef.current !== machineId) return;
             setSnapshot(res.snapshot);
             setPreviews(res.previews ?? {});
+            if (Array.isArray(res.archivedPaneIds)) {
+              setArchivedPaneIds(res.archivedPaneIds);
+            }
+            recordAutoRestored(res.autoRestoredPaneIds);
             setMachineConnecting(false);
           })
           .catch((err) => {
@@ -383,7 +427,7 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           });
       }
     },
-    [sendRaw]
+    [sendRaw, recordAutoRestored]
   );
 
   const subscribePane = useCallback(
@@ -408,10 +452,14 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
           if (activeMachineIdRef.current !== mid) return;
           setSnapshot(res.snapshot);
           setPreviews(res.previews ?? {});
+          if (Array.isArray(res.archivedPaneIds)) {
+            setArchivedPaneIds(res.archivedPaneIds);
+          }
+          recordAutoRestored(res.autoRestoredPaneIds);
         })
         .catch(() => {});
     }
-  }, [sendRaw]);
+  }, [sendRaw, recordAutoRestored]);
 
   const sendKeys = useCallback(
     async (paneId: string, keys: string[]) => {
@@ -453,6 +501,9 @@ export function useHerdrSocket(enabled: boolean): UseHerdrSocketResult {
     snapshot,
     previews,
     paneOutputs,
+    archivedPaneIds,
+    setArchivedPaneIds,
+    lastAutoRestored,
     tunnelUrl,
     lastError,
     selectMachine,

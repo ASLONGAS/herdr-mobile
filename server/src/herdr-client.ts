@@ -430,6 +430,14 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
     await this.rpc('pane.close', { pane_id: paneId });
   }
 
+  async renameTab(tabId: string, label: string): Promise<void> {
+    await this.rpc('tab.rename', { tab_id: tabId, label });
+  }
+
+  async renamePane(paneId: string, label: string): Promise<void> {
+    await this.rpc('pane.rename', { pane_id: paneId, label });
+  }
+
   async createTab(
     opts: TabCreateOptions = {},
   ): Promise<{ tabId: string | null; paneId: string | null; raw?: unknown }> {

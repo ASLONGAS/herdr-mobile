@@ -4,6 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
+import { ArchiveManager } from './archive-manager.js';
 import { AuthManager } from './auth.js';
 import { HerdrClient, HerdrRpcError } from './herdr-client.js';
 import {
@@ -91,6 +92,8 @@ export interface AppServerOptions {
   tunnelManager?: TunnelManager;
   pushManager?: PushManager;
   pushConfigPath?: string;
+  archiveManager?: ArchiveManager;
+  archiveConfigPath?: string;
   staticDir?: string;
   autoConnectHerdr?: boolean;
   pollFastMs?: number;
@@ -109,6 +112,7 @@ export interface AppServerInstance {
   ptyManager: PtyManager;
   tunnelManager: TunnelManager;
   pushManager: PushManager;
+  archiveManager: ArchiveManager;
   authManager: AuthManager;
   start(): Promise<{ host: string; port: number }>;
   close(): Promise<void>;
@@ -484,6 +488,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     });
   const pushManager =
     options.pushManager ?? new PushManager({ configPath: options.pushConfigPath });
+  const archiveManager =
+    options.archiveManager ?? new ArchiveManager({ configPath: options.archiveConfigPath });
 
   const staticDir = options.staticDir ?? path.resolve(__dirname, '../../web/dist');
   const autoConnectHerdr = options.autoConnectHerdr ?? true;
@@ -744,12 +750,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const client = machine?.client;
     if (!machine || !client) return;
     const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, forcePreviews);
+    const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+      machineId,
+      snapshot,
+    );
     broadcastToMachine(machineId, {
       type: 'snapshot',
       machineId,
       snapshot,
       previews,
       connected: client.isConnected(),
+      archivedPaneIds,
+      ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
     });
   }
 
@@ -1129,12 +1141,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         ? { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews }
         : await fetchSnapshotAndPreviews(localMachine, localMachine.client, false);
       if (meta.machineId !== 'local' || ws.readyState !== WebSocket.OPEN) return;
+      const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+        'local',
+        snapshot,
+      );
       sendWsJson(ws, {
         type: 'snapshot',
         machineId: 'local',
         snapshot,
         previews,
         connected: localMachine.client.isConnected(),
+        archivedPaneIds,
+        ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
       });
       sendWsJson(ws, buildStatusPayload('local'));
     })();
@@ -1191,6 +1209,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
             const { snapshot, previews } = await fetchSnapshotAndPreviews(targetMachine, client, false);
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+              targetMachine.id,
+              snapshot,
+            );
 
             sendWsJson(ws, {
               type: 'machines',
@@ -1202,6 +1224,8 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               snapshot,
               previews,
               connected: client.isConnected(),
+              archivedPaneIds,
+              ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
             sendWsJson(ws, {
               type: 'status',
@@ -1249,12 +1273,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             const { machine, client } = await resolveMachineClient(currentMachineId);
             const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, true);
             if (meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
+            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+              machine.id,
+              snapshot,
+            );
             sendWsJson(ws, {
               type: 'snapshot',
               machineId: machine.id,
               snapshot,
               previews,
               connected: client.isConnected(),
+              archivedPaneIds,
+              ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
           } catch (err) {
             sendWsJson(ws, {
@@ -1594,7 +1624,26 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         getMachineState(machine.id).cachedSnapshot = snapshot;
         const previews = await refreshPreviews(machine, client, snapshot, false);
         checkPushTransitions(machine.id, snapshot, previews);
-        sendJson(res, 200, { snapshot, previews, machineId: machine.id });
+        const { archivedPaneIds, autoRestoredPaneIds } = archiveManager.reconcileSnapshot(
+          machine.id,
+          snapshot,
+        );
+        sendJson(res, 200, {
+          snapshot,
+          previews,
+          machineId: machine.id,
+          archivedPaneIds,
+          autoRestoredPaneIds,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/archived') {
+        const machine = await resolveMachineEntry(extractRequestedMachineId(url));
+        sendJson(res, 200, {
+          machineId: machine.id,
+          archivedPaneIds: archiveManager.getArchived(machine.id),
+        });
         return;
       }
 
@@ -2091,6 +2140,81 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         }
       }
 
+      // /api/panes/:paneId/:action
+      const panesMatch = /^\/api\/panes\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (panesMatch) {
+        const paneId = decodeURIComponent(panesMatch[1]);
+        const action = panesMatch[2];
+
+        if (method === 'POST' && action === 'archive') {
+          const body = await readJsonBody(req);
+          if (body.archived !== undefined && typeof body.archived !== 'boolean') {
+            sendJson(res, 400, { error: 'archived must be a boolean' });
+            return;
+          }
+          const archived = body.archived === undefined ? true : body.archived;
+          const machine = await resolveMachineEntry(extractRequestedMachineId(url, body));
+          const mid = machine.id;
+          const { archivedPaneIds } = archiveManager.setArchived(mid, paneId, archived);
+          broadcastToMachine(mid, {
+            type: 'archived_changed',
+            machineId: mid,
+            archivedPaneIds,
+          });
+          sendJson(res, 200, { ok: true, machineId: mid, archivedPaneIds });
+          return;
+        }
+
+        if (method === 'POST' && action === 'rename') {
+          const body = await readJsonBody(req);
+          const trimmedLabel = typeof body.label === 'string' ? body.label.trim() : '';
+          if (!trimmedLabel) {
+            sendJson(res, 400, { error: 'label (non-empty string) is required' });
+            return;
+          }
+          const { machine, client } = await resolveMachineClient(
+            extractRequestedMachineId(url, body),
+          );
+          let tabId =
+            typeof body.tabId === 'string' && body.tabId.trim() ? body.tabId.trim() : undefined;
+          if (!tabId) {
+            let pane = findPaneInSnapshot(machine.id, paneId);
+            if (!pane && !getMachineState(machine.id).cachedSnapshot) {
+              try {
+                getMachineState(machine.id).cachedSnapshot = await client.getSnapshot();
+                pane = findPaneInSnapshot(machine.id, paneId);
+              } catch {
+                // Ignore snapshot refresh failure
+              }
+            }
+            if (typeof pane?.tab_id === 'string' && pane.tab_id.trim()) {
+              tabId = pane.tab_id.trim();
+            }
+          }
+
+          if (tabId && typeof client.renameTab === 'function') {
+            try {
+              await client.renameTab(tabId, trimmedLabel);
+            } catch (err) {
+              if (typeof client.renamePane === 'function') {
+                await client.renamePane(paneId, trimmedLabel);
+              } else {
+                throw err;
+              }
+            }
+          } else if (typeof client.renamePane === 'function') {
+            await client.renamePane(paneId, trimmedLabel);
+          } else {
+            sendJson(res, 501, { error: 'Rename is not supported by Herdr client' });
+            return;
+          }
+
+          scheduleSnapshotBroadcast(machine.id);
+          sendJson(res, 200, { ok: true, label: trimmedLabel });
+          return;
+        }
+      }
+
       sendJson(res, 404, { error: 'API route not found' });
     } catch (err) {
       if (err instanceof PushError) {
@@ -2218,6 +2342,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             snapshot: mState.cachedSnapshot,
             previews,
             connected: client.isConnected(),
+            archivedPaneIds: archiveManager.getArchived(machineId),
           });
         });
       }
@@ -2237,12 +2362,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         if (!machine || !client || client.isConnected()) continue;
         void fetchSnapshotAndPreviews(machine, client, false).then(({ snapshot, previews }) => {
           if (snapshot) {
+            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+              machineId,
+              snapshot,
+            );
             broadcastToMachine(machineId, {
               type: 'snapshot',
               machineId,
               snapshot,
               previews,
               connected: client.isConnected(),
+              archivedPaneIds,
+              ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
           }
         });
@@ -2264,7 +2395,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const machine = machineManager.getMachine(machineId);
         const client = machine?.client;
         if (!machine || !client) continue;
-        void fetchSnapshotAndPreviews(machine, client, false);
+        void fetchSnapshotAndPreviews(machine, client, false).then(({ snapshot }) => {
+          const { changed, autoRestoredPaneIds, archivedPaneIds } =
+            archiveManager.reconcileSnapshot(machineId, snapshot);
+          if (changed) {
+            broadcastToMachine(machineId, {
+              type: 'archived_changed',
+              machineId,
+              archivedPaneIds,
+              autoRestoredPaneIds,
+            });
+          }
+        });
       }
     }, 4000);
     pushWatchTimer.unref();
@@ -2360,6 +2502,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     ptyManager,
     tunnelManager,
     pushManager,
+    archiveManager,
     authManager,
     start,
     close,

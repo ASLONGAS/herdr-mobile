@@ -25,6 +25,7 @@ interface NewSessionModalProps {
   machineLabel: string;
   activePane: PaneInfo | null;
   workspaces: WorkspaceInfo[];
+  defaultWorkspaceId?: string | null;
   onClose: () => void;
   onCreated: (paneId?: string) => void;
 }
@@ -74,6 +75,7 @@ export function NewSessionModal({
   machineLabel,
   activePane,
   workspaces,
+  defaultWorkspaceId,
   onClose,
   onCreated,
 }: NewSessionModalProps) {
@@ -93,12 +95,16 @@ export function NewSessionModal({
 
   // Keep latest activePane/workspaces in a ref so periodic live snapshot refreshes
   // never reset the user's selected folder, label, or form inputs while the modal is open.
-  const latestRef = useRef({ activePane, workspaces });
-  latestRef.current = { activePane, workspaces };
+  const latestRef = useRef({ activePane, workspaces, defaultWorkspaceId });
+  latestRef.current = { activePane, workspaces, defaultWorkspaceId };
 
   useEffect(() => {
     if (!open) return;
-    const { activePane: currentPane, workspaces: currentWorkspaces } = latestRef.current;
+    const {
+      activePane: currentPane,
+      workspaces: currentWorkspaces,
+      defaultWorkspaceId: initialWorkspaceId,
+    } = latestRef.current;
     const initialCwd = currentPane?.cwd ?? '';
 
     setError(null);
@@ -107,7 +113,9 @@ export function NewSessionModal({
     setLabel('');
     setAgentArgs('');
     setShowAdvanced(false);
-    setWorkspaceId(currentPane?.workspace_id ?? currentWorkspaces[0]?.workspace_id ?? '');
+    setWorkspaceId(
+      initialWorkspaceId || currentPane?.workspace_id || currentWorkspaces[0]?.workspace_id || ''
+    );
 
     let cancelled = false;
     setLoadingFolders(true);

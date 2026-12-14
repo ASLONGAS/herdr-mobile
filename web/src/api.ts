@@ -136,6 +136,22 @@ export const api = {
         body: JSON.stringify({}),
       }
     ),
+  setPaneArchived: (paneId: string, archived: boolean, machine?: string) =>
+    request<{ ok: boolean; machineId: string; archivedPaneIds: string[] }>(
+      `/api/panes/${encodeURIComponent(paneId)}/archive`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ machine, archived }),
+      }
+    ),
+  renamePane: (paneId: string, label: string, tabId?: string, machine?: string) =>
+    request<{ ok: boolean; label: string }>(
+      `/api/panes/${encodeURIComponent(paneId)}/rename`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ machine, label, tabId }),
+      }
+    ),
   createTab: (opts?: {
     workspaceId?: string;
     cwd?: string;
