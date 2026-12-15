@@ -2408,11 +2408,21 @@ async function runSuite11(browser) {
     client.promptAgent = async (paneId, text) => {
       await origPromptAgent(paneId, text);
       if (text.trim() === '/model') {
+        // Include old scrollback + status bar chrome to verify clean slicing & Codex/Pi clickable rows
         const menuText = [
-          'Select model (↑/↓ to navigate, Enter to select, Esc to cancel)',
-          '→ gpt-5.4 [github-copilot] ✓',
-          '  claude-sonnet-4-5 [anthropic]',
-          '  Model Name: GPT-5.4',
+          '› old previous message that MUST NOT appear in the /model card',
+          '• Old assistant prose that MUST NOT leak into the menu',
+          '────────────────────────────────────────────────────────',
+          '  Select Model and Effort',
+          '↑',
+          '  2. GPT-6.2-Sol            Fast, go-to model for coding.',
+          '  3. GPT-6.1-Sol (current)  Previous generation model.',
+          '› 4. GPT-5.6-Sol            Legacy model.',
+          '↓',
+          '  enter select · esc back',
+          '────────────────────────────────────────────────────────',
+          '  Gemini 4 Neon | Context 1M (42%)',
+          '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
         ].join('\n');
         client.paneContent[paneId] = { ansi: menuText, clean: menuText };
       }
@@ -2443,28 +2453,46 @@ async function runSuite11(browser) {
     await runModelBtn.waitFor({ state: 'visible' });
     await runModelBtn.click();
 
-    // Verify InteractiveCommandCard surfaces live /model picker right inside Chat View
+    // Verify InteractiveCommandCard surfaces ONLY the clean /model menu (no old scrollback or status bar!)
     const panel = page.locator('[data-testid="interactive-command-panel"]');
     await panel.waitFor({ state: 'visible', timeout: 8000 });
     await waitFor(
       async () => {
         const t = await panel.innerText();
-        return t.includes('gpt-5.4') && t.includes('claude-sonnet-4-5');
+        return t.includes('GPT-6.2-Sol') && t.includes('GPT-5.6-Sol');
       },
       { label: 'Interactive /model panel shows live model list' },
     );
+    const panelText = await panel.innerText();
+    assert.ok(!panelText.includes('MUST NOT appear'), 'Old scrollback leaked into /model card');
+    assert.ok(!panelText.includes('bypass permissions'), 'Status bar footer leaked into /model card');
 
-    // Tap Down -> Select -> Esc touch controls inside the interactive card
-    await panel.locator('button[aria-label="Move selection down"]').click();
-    await panel.getByRole('button', { name: 'Select', exact: true }).click();
+    // Click option 0 ("2. GPT-6.2-Sol") directly while option 2 ("› 4. GPT-5.6-Sol") is selected -> sends ['Up', 'Up']!
+    const options = panel.locator('[data-testid="interactive-menu-option"]');
+    assert.equal(await options.count(), 3);
+    assert.equal(await options.nth(2).getAttribute('data-selected'), 'true');
+    await options.nth(0).click();
+
+    await waitFor(
+      async () => {
+        const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
+        return keyCalls.some((ks) => ks.length === 2 && ks[0] === 'Up' && ks[1] === 'Up');
+      },
+      { label: 'Clicking unselected option sent exact 2x Up jump' },
+    );
+
+    // Clicking the already-selected option sends Enter, and Esc dismisses cleanly
+    await page.waitForTimeout(200);
+    await options.nth(2).click();
+    await page.waitForTimeout(200);
     await panel.getByRole('button', { name: 'Esc', exact: true }).click();
 
     await waitFor(
       async () => {
         const sent = client.calls.filter((c) => c.method === 'sendKeys').flatMap((c) => c.args[1]);
-        return sent.includes('Down') && sent.includes('Enter') && sent.includes('Escape');
+        return sent.includes('Up') && sent.includes('Enter') && sent.includes('Escape');
       },
-      { label: 'Interactive card sent Down, Enter, and Escape keys' },
+      { label: 'Interactive card sent Up, Enter, and Escape keys' },
     );
 
     // Test $ skill autocomplete hint popup and selection insertion

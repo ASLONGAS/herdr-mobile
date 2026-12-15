@@ -4292,14 +4292,28 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
           timestamp: '2026-12-15T06:00:02Z',
           error: { message: 'Overloaded (529)' },
         }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'cmd-1',
+          timestamp: '2026-12-15T06:00:03Z',
+          message: { content: '<command-name>/model</command-name>\n<command-message>model</command-message>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'cmd-2',
+          timestamp: '2026-12-15T06:00:04Z',
+          message: { content: '<local-command-stdout>Kept model as `Claude Opus 5.5`</local-command-stdout>' },
+        }),
       ].join('\n'),
       'cl-err-1',
-      1797314402000,
+      1797314404000,
     );
-    assert.equal(claudeChat.messages.length, 3);
+    assert.equal(claudeChat.messages.length, 4);
     assert.equal(claudeChat.messages[1].isError, true);
     assert.equal(claudeChat.messages[2].isError, true);
     assert.match(claudeChat.messages[2].text, /Overloaded \(529\)/);
+    assert.equal(claudeChat.messages[3].role, 'assistant');
+    assert.equal(claudeChat.messages[3].text, 'Kept model as `Claude Opus 5.5`');
 
     // 4. Codex: event_msg error & stream_error
     const codexChat = parseCodexJsonlContent(

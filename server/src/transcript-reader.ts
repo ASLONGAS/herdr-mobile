@@ -629,6 +629,14 @@ function stripClaudeUserNoise(raw: string): string {
   return text.trim();
 }
 
+function extractClaudeLocalCommandStdout(raw: string): string | null {
+  const match = raw.match(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/i);
+  if (!match) return null;
+  // eslint-disable-next-line no-control-regex
+  const cleaned = match[1].replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '').trim();
+  return cleaned || null;
+}
+
 function isClaudeSkippedCommandText(raw: string): boolean {
   const trimmed = raw.trim();
   return (
@@ -839,6 +847,17 @@ export function parseClaudeJsonlContent(
     if (type === 'user') {
       const content = messageObj.content;
       if (typeof content === 'string') {
+        const localStdout = extractClaudeLocalCommandStdout(content);
+        if (localStdout) {
+          const id = typeof entry.uuid === 'string' ? entry.uuid : `cmd-${++seq}`;
+          messages.push({
+            id,
+            role: 'assistant',
+            text: localStdout,
+            ...(timestamp ? { timestamp } : {}),
+          });
+          continue;
+        }
         if (isClaudeSkippedCommandText(content)) continue;
         const cleaned = stripClaudeUserNoise(content);
         if (!cleaned) continue;
@@ -865,6 +884,17 @@ export function parseClaudeJsonlContent(
               target.status = rec.is_error === true ? 'error' : 'done';
             }
           } else if (rec.type === 'text' && typeof rec.text === 'string') {
+            const localStdout = extractClaudeLocalCommandStdout(rec.text);
+            if (localStdout) {
+              const id = typeof entry.uuid === 'string' ? `${entry.uuid}-cmd-${++seq}` : `cmd-${++seq}`;
+              messages.push({
+                id,
+                role: 'assistant',
+                text: localStdout,
+                ...(timestamp ? { timestamp } : {}),
+              });
+              continue;
+            }
             if (isClaudeSkippedCommandText(rec.text)) continue;
             const cleaned = stripClaudeUserNoise(rec.text);
             if (cleaned) {

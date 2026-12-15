@@ -445,41 +445,296 @@ function ErrorAlertCard({
   );
 }
 
+type InteractivePanelItem =
+  | { kind: 'header'; text: string }
+  | { kind: 'subtitle'; text: string }
+  | {
+      kind: 'option';
+      optionIndex: number;
+      label: string;
+      description?: string;
+      isSelected: boolean;
+      isCurrent: boolean;
+      raw: string;
+    }
+  | { kind: 'scroll'; direction: 'up' | 'down' }
+  | { kind: 'hint'; text: string }
+  | { kind: 'text'; text: string };
+
 interface InteractivePanelData {
   title: string;
   lines: string[];
+  items: InteractivePanelItem[];
+  selectedOptionIndex: number;
+  isInteractive: boolean;
   waiting: boolean;
   isAutoDetected: boolean;
   signature: string;
 }
 
+const INTERACTIVE_HEADER_RE =
+  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help$|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b/i;
+
+const INTERACTIVE_HINT_RE =
+  /\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b/i;
+
 const INTERACTIVE_MENU_SIGNAL_RE =
-  /^(?:→|❯|▸)\s+\S+(?:.*✓|\s+\[[^\]]+\]|\s+\d+\.)|^Model Name:\s*\S+|\b(?:Select|Choose|Pick)\s+(?:a\s+)?(?:model|provider|theme|session|reasoning|effort)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\benter\s+to\s+(?:select|confirm)\b.*\besc\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
-const INTERACTIVE_FOOTER_SKIP_RE =
-  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$/i;
+const TERMINAL_STATUS_FOOTER_RE =
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done/i;
 
-function sanitizeCommandOutputLines(raw: string, brand: string): string[] {
-  if (!raw) return [];
-  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
-  const rawLines = sanitized.split('\n');
+const HORIZONTAL_DIVIDER_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘╔╗╚╝]{8,}$/;
+const MENU_CURSOR_LINE_RE = /^(?:❯|›|→|▸|►|●)\s+(.+)$/;
+const NUMBERED_OPTION_RE = /^\d+\.\s+\S+/;
+const COMMAND_ECHO_PREFIX_RE = /^(?:❯|›|>|\$)\s*\/[a-zA-Z0-9_.:-]+/;
+
+function stripTrailingStatusChrome(rawLines: string[], brand: string): string[] {
+  let end = rawLines.length - 1;
+  while (end >= 0) {
+    const trimmed = rawLines[end].trim();
+    if (
+      !trimmed ||
+      PURE_BORDER_RE.test(trimmed) ||
+      BARE_PROMPT_RE.test(trimmed) ||
+      TERMINAL_STATUS_FOOTER_RE.test(trimmed) ||
+      TUI_PLACEHOLDER_PROMPT_RE.test(trimmed) ||
+      isShellBootstrapLine(trimmed, brand)
+    ) {
+      end--;
+      continue;
+    }
+    break;
+  }
+  return rawLines.slice(0, end + 1);
+}
+
+function cleanPanelContentLines(slice: string[], brand: string): string[] {
   const out: string[] = [];
-
-  for (const rawLine of rawLines) {
+  for (const rawLine of slice) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     if (PURE_BORDER_RE.test(trimmed) || COPILOT_TAB_BAR_RE.test(trimmed)) continue;
     if (isShellBootstrapLine(trimmed, brand)) continue;
-    if (INTERACTIVE_FOOTER_SKIP_RE.test(trimmed)) continue;
+    if (TERMINAL_STATUS_FOOTER_RE.test(trimmed)) continue;
     if (TUI_PLACEHOLDER_PROMPT_RE.test(trimmed)) continue;
-    // Strip heavy outer box-bar padding while keeping internal table bars & selection arrows intact
-    const cleaned = rawLine
-      .replace(/^\s{2,}/, (m) => (m.length > 6 ? '' : m))
-      .replace(/\s+$/, '');
-    if (!cleaned.trim() || PURE_BORDER_RE.test(cleaned.trim())) continue;
-    out.push(cleaned);
+    if (BARE_PROMPT_RE.test(trimmed)) continue;
+    // Preserve standalone scroll arrows ↑ / ↓ as scroll indicators
+    if (trimmed === '↑' || trimmed === '↓') {
+      out.push(trimmed);
+      continue;
+    }
+    const unwrapped = rawLine
+      .replace(/^\s*[│┃║]\s?/, '')
+      .replace(/\s?[│┃║]\s*$/, '')
+      .trim();
+    if (!unwrapped || PURE_BORDER_RE.test(unwrapped) || TERMINAL_STATUS_FOOTER_RE.test(unwrapped)) {
+      continue;
+    }
+    out.push(unwrapped);
   }
   return out;
+}
+
+function splitOptionLabelAndDesc(body: string): { label: string; description?: string } {
+  const trimmed = body.trim();
+  const wideSplit = trimmed.match(/^(.+?)\s{2,}(.+)$/);
+  if (wideSplit) {
+    return { label: wideSplit[1].trim(), description: wideSplit[2].trim() };
+  }
+  return { label: trimmed };
+}
+
+function parseInteractiveMenuItems(lines: string[]): {
+  items: InteractivePanelItem[];
+  selectedOptionIndex: number;
+  isInteractive: boolean;
+} {
+  if (lines.length === 0) {
+    return { items: [], selectedOptionIndex: -1, isInteractive: false };
+  }
+
+  const cursorLineIndices = new Set<number>();
+  const numberedLineIndices = new Set<number>();
+  let hasHint = false;
+  let hasHeader = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (INTERACTIVE_HINT_RE.test(line)) {
+      hasHint = true;
+      continue;
+    }
+    if (i <= 2 && INTERACTIVE_HEADER_RE.test(line)) {
+      hasHeader = true;
+      continue;
+    }
+    if (COMMAND_ECHO_PREFIX_RE.test(line)) continue;
+    if (MENU_CURSOR_LINE_RE.test(line)) {
+      cursorLineIndices.add(i);
+    } else if (NUMBERED_OPTION_RE.test(line)) {
+      numberedLineIndices.add(i);
+    }
+  }
+
+  // Mark unnumbered sibling option lines directly adjacent to cursor options (e.g., Pi / OpenCode / Copilot)
+  const optionLineIndices = new Set<number>([...cursorLineIndices, ...numberedLineIndices]);
+  if (cursorLineIndices.size > 0 && numberedLineIndices.size === 0) {
+    const isMetaOrChrome = (line: string): boolean =>
+      line === '↑' ||
+      line === '↓' ||
+      INTERACTIVE_HEADER_RE.test(line) ||
+      INTERACTIVE_HINT_RE.test(line) ||
+      COMMAND_ECHO_PREFIX_RE.test(line) ||
+      /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Use arrow|Press|Tip:)/i.test(line) ||
+      /^[⎿└├]/.test(line);
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let i = 0; i < lines.length; i++) {
+        if (optionLineIndices.has(i)) continue;
+        if (isMetaOrChrome(lines[i].trim())) continue;
+        if (optionLineIndices.has(i - 1) || optionLineIndices.has(i + 1)) {
+          optionLineIndices.add(i);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const items: InteractivePanelItem[] = [];
+  let optionCount = 0;
+  let selectedOptionIndex = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line === '↑') {
+      items.push({ kind: 'scroll', direction: 'up' });
+      continue;
+    }
+    if (line === '↓') {
+      items.push({ kind: 'scroll', direction: 'down' });
+      continue;
+    }
+    if (i <= 2 && INTERACTIVE_HEADER_RE.test(line)) {
+      items.push({ kind: 'header', text: line.replace(/\s{2,}/g, ' · ') });
+      continue;
+    }
+    if (INTERACTIVE_HINT_RE.test(line) || /^Model Name:\s*/i.test(line)) {
+      items.push({ kind: 'hint', text: line.replace(/\s{2,}/g, ' · ') });
+      continue;
+    }
+    if (optionLineIndices.has(i)) {
+      const isSelected = cursorLineIndices.has(i);
+      const body = isSelected ? line.replace(/^(?:❯|›|→|▸|►|●)\s+/, '') : line;
+      const isCurrent = /(?:✓|✔|\(current\)|\(active\))/i.test(body);
+      const { label, description } = splitOptionLabelAndDesc(body);
+      const optIdx = optionCount++;
+      if (isSelected) {
+        selectedOptionIndex = optIdx;
+      }
+      items.push({
+        kind: 'option',
+        optionIndex: optIdx,
+        label,
+        description,
+        isSelected,
+        isCurrent,
+        raw: line,
+      });
+      continue;
+    }
+    if (
+      items.length > 0 &&
+      items[items.length - 1].kind === 'header' &&
+      !COMMAND_ECHO_PREFIX_RE.test(line) &&
+      !/^[⎿└]/.test(line)
+    ) {
+      items.push({ kind: 'subtitle', text: line.replace(/\s{2,}/g, ' ') });
+      continue;
+    }
+    items.push({ kind: 'text', text: line.replace(/\s{3,}/g, '  ') });
+  }
+
+  const isInteractive = optionCount > 0 || (hasHint && (hasHeader || cursorLineIndices.size > 0));
+  return { items, selectedOptionIndex, isInteractive };
+}
+
+function sliceActivePanelFromRaw(
+  rawText: string,
+  brand: string,
+  activeSlashCommand?: ActiveSlashCommand | null
+): string[] {
+  const sanitized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
+  const trimmedLines = stripTrailingStatusChrome(sanitized.split('\n'), brand);
+  if (trimmedLines.length === 0) return [];
+
+  const windowStart = Math.max(0, trimmedLines.length - 40);
+  const windowLines = trimmedLines.slice(windowStart);
+
+  // Rule 1: Explicit interactive dialog header (e.g. "Select Model and Effort", "Select model", "Help")
+  for (let i = windowLines.length - 1; i >= 0; i--) {
+    const t = windowLines[i].replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
+    if (INTERACTIVE_HEADER_RE.test(t)) {
+      const cleaned = cleanPanelContentLines(windowLines.slice(i), brand);
+      if (cleaned.length > 0) return cleaned;
+    }
+  }
+
+  // Rule 2: Horizontal rule divider separating the bottom interactive dialog from scrollback
+  const hasSignalInWindow = windowLines.some((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l.trim()));
+  if (hasSignalInWindow || activeSlashCommand) {
+    for (let i = windowLines.length - 1; i >= 0; i--) {
+      if (!HORIZONTAL_DIVIDER_RE.test(windowLines[i])) continue;
+      const below = cleanPanelContentLines(windowLines.slice(i + 1), brand);
+      if (below.length > 0 && (activeSlashCommand || below.some((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l)))) {
+        return below;
+      }
+    }
+  }
+
+  // Rule 3: Explicit echoed slash command (e.g. "❯ /model" + "⎿ Kept model as ...")
+  if (activeSlashCommand) {
+    const escapedCmd = activeSlashCommand.command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const echoRe = new RegExp(`^(?:❯|›|>|\\$)\\s*${escapedCmd}(?:\\s|$)`, 'i');
+    for (let i = windowLines.length - 1; i >= 0; i--) {
+      if (echoRe.test(windowLines[i].trim())) {
+        const cleaned = cleanPanelContentLines(windowLines.slice(i), brand);
+        if (cleaned.length > 0) return cleaned;
+      }
+    }
+
+    // Rule 4: Scroll-aware anchor diff against baselineClean (finds exact scroll offset!)
+    const currentClean = cleanPanelContentLines(trimmedLines, brand);
+    const baseClean = cleanPanelContentLines(
+      stripTrailingStatusChrome(
+        activeSlashCommand.baselineClean
+          .replace(/\r\n/g, '\n')
+          .replace(/\r/g, '\n')
+          .replace(STRAY_ANSI_RE, '')
+          .split('\n'),
+        brand
+      ),
+      brand
+    );
+    if (baseClean.length > 0 && currentClean.length > 0) {
+      for (let bIdx = baseClean.length - 1; bIdx >= Math.max(0, baseClean.length - 6); bIdx--) {
+        const anchor = baseClean[bIdx];
+        const matchIdx = currentClean.lastIndexOf(anchor);
+        if (matchIdx !== -1 && matchIdx < currentClean.length - 1) {
+          return currentClean.slice(matchIdx + 1).slice(-28);
+        }
+      }
+    }
+    return currentClean.slice(-18);
+  }
+
+  // Auto-detect fallback when no header or divider existed
+  const cleanedWindow = cleanPanelContentLines(windowLines, brand);
+  const firstSignal = cleanedWindow.findIndex((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l));
+  if (firstSignal === -1) return [];
+  return cleanedWindow.slice(Math.max(0, firstSignal - 2)).slice(-24);
 }
 
 function extractInteractiveCommandPanel(
@@ -487,62 +742,57 @@ function extractInteractiveCommandPanel(
   brand: string,
   activeSlashCommand?: ActiveSlashCommand | null
 ): InteractivePanelData | null {
-  const currentLines = sanitizeCommandOutputLines(clean, brand);
-
   if (activeSlashCommand) {
     const unchanged = clean.trim() === activeSlashCommand.baselineClean.trim();
     if (unchanged) {
       return {
         title: activeSlashCommand.command,
         lines: [],
+        items: [],
+        selectedOptionIndex: -1,
+        isInteractive: true,
         waiting: true,
         isAutoDetected: false,
         signature: `wait:${activeSlashCommand.command}:${activeSlashCommand.sentAt}`,
       };
     }
 
-    const baseLines = sanitizeCommandOutputLines(activeSlashCommand.baselineClean, brand);
-    let diffLines: string[] = [];
-    if (baseLines.length > 0 && currentLines.length > 0) {
-      let prefix = 0;
-      const limit = Math.min(baseLines.length, currentLines.length);
-      while (prefix < limit && baseLines[prefix] === currentLines[prefix]) {
-        prefix++;
-      }
-      diffLines = currentLines.slice(prefix);
-    }
-
-    const chosen = (diffLines.length > 0 ? diffLines : currentLines).slice(-36);
-    if (chosen.length === 0) return null;
+    const lines = sliceActivePanelFromRaw(clean, brand, activeSlashCommand);
+    if (lines.length === 0) return null;
+    const { items, selectedOptionIndex, isInteractive } = parseInteractiveMenuItems(lines);
     return {
       title: activeSlashCommand.command,
-      lines: chosen,
+      lines,
+      items,
+      selectedOptionIndex,
+      isInteractive,
       waiting: false,
       isAutoDetected: false,
-      signature: `cmd:${activeSlashCommand.command}:${chosen.join('\n')}`,
+      signature: `cmd:${activeSlashCommand.command}:${lines.join('\n')}`,
     };
   }
 
   // Auto-detect active interactive TUI menus/dialogs even after reload or desktop invocation
-  const tail = currentLines.slice(-28);
-  const firstSignalIdx = tail.findIndex((line) => INTERACTIVE_MENU_SIGNAL_RE.test(line.trim()));
-  if (firstSignalIdx === -1) return null;
+  const lines = sliceActivePanelFromRaw(clean, brand, null);
+  if (lines.length === 0) return null;
+  const { items, selectedOptionIndex, isInteractive } = parseInteractiveMenuItems(lines);
+  if (!isInteractive) return null;
 
-  const startIdx = Math.max(0, firstSignalIdx - 3);
-  const slice = tail.slice(startIdx);
-  if (slice.length === 0) return null;
-  const inferredTitle = slice.some((l) => /model/i.test(l))
+  const inferredTitle = lines.some((l) => /\bmodel\b/i.test(l))
     ? '/model'
-    : slice.some((l) => /\bhelp\b/i.test(l))
+    : lines.some((l) => /\bhelp\b/i.test(l))
       ? '/help'
       : 'Interactive Menu';
 
   return {
     title: inferredTitle,
-    lines: slice,
+    lines,
+    items,
+    selectedOptionIndex,
+    isInteractive,
     waiting: false,
     isAutoDetected: true,
-    signature: `auto:${slice.join('\n')}`,
+    signature: `auto:${lines.join('\n')}`,
   };
 }
 
@@ -557,19 +807,38 @@ function InteractiveCommandCard({
   onDismiss: () => void;
   onSwitchToTerm?: () => void;
 }) {
-  const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
 
-  const handleKey = async (key: string, dismissAfter = false) => {
-    if (!onSendKeys) return;
-    setSendingKey(key);
+  const sendKeySequence = async (keys: string[], dismissAfter = false) => {
+    if (!onSendKeys || keys.length === 0 || sending) return;
+    setSending(true);
     try {
-      await onSendKeys([key]);
+      await onSendKeys(keys);
       if (dismissAfter) {
         onDismiss();
       }
     } finally {
-      window.setTimeout(() => setSendingKey((cur) => (cur === key ? null : cur)), 160);
+      window.setTimeout(() => setSending(false), 140);
     }
+  };
+
+  const handleOptionTap = (optionIndex: number, isSelected: boolean) => {
+    if (!onSendKeys || sending) return;
+    // Tapping the already-highlighted option confirms it with Enter!
+    if (isSelected) {
+      void sendKeySequence(['Enter']);
+      return;
+    }
+    if (panel.selectedOptionIndex >= 0) {
+      const delta = optionIndex - panel.selectedOptionIndex;
+      if (delta !== 0) {
+        const key = delta > 0 ? 'Down' : 'Up';
+        const steps = Math.min(20, Math.abs(delta));
+        void sendKeySequence(Array.from({ length: steps }, () => key));
+        return;
+      }
+    }
+    void sendKeySequence(['Enter']);
   };
 
   return (
@@ -583,10 +852,16 @@ function InteractiveCommandCard({
           <span className="truncate font-mono text-[12px] font-semibold text-emerald-200">
             {panel.title}
           </span>
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-            Live
-          </span>
+          {panel.isInteractive ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              Interactive
+            </span>
+          ) : (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+              Output
+            </span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {onSwitchToTerm && (
@@ -615,32 +890,121 @@ function InteractiveCommandCard({
           <span>Waiting for {panel.title} output…</span>
         </div>
       ) : (
-        <div className="max-h-72 overflow-x-auto overflow-y-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-zinc-200">
-          {panel.lines.map((line, i) => {
-            const trimmed = line.trim();
-            const isSelected = /^(?:→|❯|▸)\s+/.test(trimmed);
+        <div className="max-h-80 space-y-1 overflow-y-auto px-3 py-2.5">
+          {panel.items.map((item, i) => {
+            if (item.kind === 'header') {
+              return (
+                <div
+                  key={i}
+                  className="px-1 pt-0.5 pb-0.5 text-[13.5px] font-semibold text-zinc-100"
+                >
+                  {item.text}
+                </div>
+              );
+            }
+            if (item.kind === 'subtitle') {
+              return (
+                <p key={i} className="px-1 pb-1 text-[11.5px] leading-snug text-zinc-400">
+                  {item.text}
+                </p>
+              );
+            }
+            if (item.kind === 'scroll') {
+              const isUp = item.direction === 'up';
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  disabled={sending || !onSendKeys}
+                  onClick={() => void sendKeySequence([isUp ? 'Up' : 'Down'])}
+                  className="flex w-full items-center justify-center gap-1 rounded-lg border border-white/[0.06] bg-white/[0.03] py-1 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-white/[0.07] hover:text-zinc-200 active:scale-[0.99] disabled:opacity-50"
+                >
+                  {isUp ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />}
+                  <span>{isUp ? 'More options above' : 'More options below'}</span>
+                </button>
+              );
+            }
+            if (item.kind === 'option') {
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  data-testid="interactive-menu-option"
+                  data-selected={item.isSelected ? 'true' : 'false'}
+                  disabled={sending || !onSendKeys}
+                  onClick={() => handleOptionTap(item.optionIndex, item.isSelected)}
+                  className={`flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-all active:scale-[0.99] disabled:opacity-60 ${
+                    item.isSelected
+                      ? 'border-emerald-400/45 bg-emerald-500/[0.14] text-emerald-50 shadow-sm'
+                      : 'border-white/[0.06] bg-white/[0.02] text-zinc-200 hover:border-white/15 hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <span
+                    className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${
+                      item.isSelected
+                        ? 'bg-emerald-400 text-zinc-950'
+                        : 'border border-white/15 text-zinc-500'
+                    }`}
+                  >
+                    {item.isSelected ? '›' : ''}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">
+                        {item.label}
+                      </span>
+                      {item.isCurrent && (
+                        <span className="rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
+                          current
+                        </span>
+                      )}
+                      {item.isSelected && (
+                        <span className="ml-auto text-[10px] font-medium text-emerald-300/90">
+                          Tap to select
+                        </span>
+                      )}
+                    </div>
+                    {item.description && (
+                      <p
+                        className={`mt-0.5 text-[11.5px] leading-snug break-words [overflow-wrap:anywhere] ${
+                          item.isSelected ? 'text-emerald-100/80' : 'text-zinc-400'
+                        }`}
+                      >
+                        {item.description}
+                      </p>
+                    )}
+                  </div>
+                </button>
+              );
+            }
+            if (item.kind === 'hint') {
+              return (
+                <div
+                  key={i}
+                  className="px-1 pt-1 text-[11px] leading-snug text-zinc-500 break-words [overflow-wrap:anywhere]"
+                >
+                  {item.text}
+                </div>
+              );
+            }
             return (
               <div
                 key={i}
-                className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md px-1.5 py-0.5 ${
-                  isSelected
-                    ? 'bg-emerald-500/15 font-semibold text-emerald-200'
-                    : 'text-zinc-300'
-                }`}
+                className="rounded-lg bg-white/[0.02] px-2 py-1 font-mono text-[12px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
               >
-                {line}
+                {item.text}
               </div>
             );
           })}
         </div>
       )}
 
-      {onSendKeys && (
+      {onSendKeys && panel.isInteractive && (
         <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/[0.07] bg-black/25 px-3 py-2">
           <button
             type="button"
-            disabled={sendingKey !== null}
-            onClick={() => void handleKey('Up')}
+            disabled={sending}
+            onClick={() => void sendKeySequence(['Up'])}
             aria-label="Move selection up"
             className="inline-flex h-8 min-w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 text-zinc-100 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
           >
@@ -648,8 +1012,8 @@ function InteractiveCommandCard({
           </button>
           <button
             type="button"
-            disabled={sendingKey !== null}
-            onClick={() => void handleKey('Down')}
+            disabled={sending}
+            onClick={() => void sendKeySequence(['Down'])}
             aria-label="Move selection down"
             className="inline-flex h-8 min-w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 text-zinc-100 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
           >
@@ -657,8 +1021,8 @@ function InteractiveCommandCard({
           </button>
           <button
             type="button"
-            disabled={sendingKey !== null}
-            onClick={() => void handleKey('Enter')}
+            disabled={sending}
+            onClick={() => void sendKeySequence(['Enter'])}
             className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 transition-all hover:bg-emerald-400 active:scale-95 disabled:opacity-50"
           >
             <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />
@@ -666,16 +1030,16 @@ function InteractiveCommandCard({
           </button>
           <button
             type="button"
-            disabled={sendingKey !== null}
-            onClick={() => void handleKey('Tab')}
+            disabled={sending}
+            onClick={() => void sendKeySequence(['Tab'])}
             className="inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 font-mono text-xs font-medium text-zinc-200 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
           >
             Tab
           </button>
           <button
             type="button"
-            disabled={sendingKey !== null}
-            onClick={() => void handleKey('Escape', true)}
+            disabled={sending}
+            onClick={() => void sendKeySequence(['Escape'], true)}
             className="ml-auto inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/12 px-2.5 font-mono text-xs font-medium text-rose-200 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
           >
             Esc
