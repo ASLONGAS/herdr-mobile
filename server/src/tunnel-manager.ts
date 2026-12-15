@@ -51,36 +51,180 @@ function savePersistedConfig(configPath: string, data: PersistedTunnelConfig): v
   }
 }
 
+export interface DevtunnelJsonResult {
+  data: Record<string, unknown> | null;
+  errorText: string | null;
+  notFound: boolean;
+}
+
+const DEVTUNNEL_NOT_FOUND_REGEX =
+  /\b(?:404|not\s+found|does\s+not\s+exist|could\s+not\s+find|expired|deleted)\b/i;
+
+export function parseDevtunnelJsonOutput(output: string): Record<string, unknown> | null {
+  const clean = stripAnsi(output).trim();
+  if (!clean) return null;
+
+  const firstBrace = clean.indexOf('{');
+  if (firstBrace === -1) return null;
+
+  const tryParseObject = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to balanced-brace scan
+    }
+    return null;
+  };
+
+  const lastBrace = clean.lastIndexOf('}');
+  if (lastBrace > firstBrace) {
+    const direct = tryParseObject(clean.slice(firstBrace, lastBrace + 1));
+    if (direct) return direct;
+  }
+
+  for (let start = firstBrace; start !== -1; start = clean.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          const parsed = tryParseObject(clean.slice(start, i + 1));
+          if (parsed) return parsed;
+          break;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function toUtf8Text(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  return '';
+}
+
+export async function runDevtunnelJsonResult(
+  binPath: string,
+  args: string[],
+): Promise<DevtunnelJsonResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(binPath, args, {
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    const data = parseDevtunnelJsonOutput(stdout);
+    if (data) {
+      return { data, errorText: null, notFound: false };
+    }
+    const combined = stripAnsi(
+      [toUtf8Text(stderr), toUtf8Text(stdout)].filter((s) => s.trim()).join('\n'),
+    ).trim();
+    return {
+      data: null,
+      errorText: combined || null,
+      notFound: DEVTUNNEL_NOT_FOUND_REGEX.test(combined),
+    };
+  } catch (err) {
+    const execErr = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
+    const stderrText = toUtf8Text(execErr?.stderr);
+    const stdoutText = toUtf8Text(execErr?.stdout);
+    const msgText =
+      err instanceof Error
+        ? err.message
+        : typeof execErr?.message === 'string'
+          ? execErr.message
+          : String(err);
+    const combined = stripAnsi(
+      [stderrText, stdoutText, msgText].filter((s) => s.trim()).join('\n'),
+    ).trim();
+    return {
+      data: null,
+      errorText: combined || null,
+      notFound: DEVTUNNEL_NOT_FOUND_REGEX.test(combined),
+    };
+  }
+}
+
 async function runDevtunnelJson(
   binPath: string,
   args: string[],
 ): Promise<Record<string, unknown> | null> {
-  try {
-    const { stdout } = await execFileAsync(binPath, args, {
-      timeout: 15_000,
-      windowsHide: true,
-    });
-    const clean = stripAnsi(stdout).trim();
-    const jsonStart = clean.indexOf('{');
-    if (jsonStart === -1) return null;
-    return JSON.parse(clean.slice(jsonStart)) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  const result = await runDevtunnelJsonResult(binPath, args);
+  return result.data;
 }
 
 function extractTunnelIdFromJson(obj: Record<string, unknown> | null): string | null {
   if (!obj) return null;
-  const tunnel = (obj.tunnel && typeof obj.tunnel === 'object'
-    ? (obj.tunnel as Record<string, unknown>)
-    : obj);
-  const id = typeof tunnel.tunnelId === 'string' ? tunnel.tunnelId.trim() : '';
+  const tunnel =
+    obj.tunnel && typeof obj.tunnel === 'object'
+      ? (obj.tunnel as Record<string, unknown>)
+      : obj;
+  const id =
+    typeof tunnel.tunnelId === 'string' && tunnel.tunnelId.trim()
+      ? tunnel.tunnelId.trim()
+      : typeof tunnel.id === 'string' && tunnel.id.trim()
+        ? tunnel.id.trim()
+        : '';
   const cluster = typeof tunnel.clusterId === 'string' ? tunnel.clusterId.trim() : '';
   if (!id) return null;
   if (cluster && !id.includes('.')) {
     return `${id}.${cluster}`;
   }
   return id;
+}
+
+export function extractTunnelIdFromListJson(
+  obj: Record<string, unknown> | null,
+  expectedLabel?: string,
+): string | null {
+  if (!obj || !Array.isArray(obj.tunnels)) return null;
+  const entries = obj.tunnels.filter(
+    (entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'),
+  );
+  if (entries.length === 0) return null;
+
+  const targetLabel = expectedLabel?.trim().toLowerCase();
+  if (targetLabel) {
+    const matched = entries.find((entry) => {
+      if (!Array.isArray(entry.labels)) return false;
+      return entry.labels.some(
+        (label) => typeof label === 'string' && label.trim().toLowerCase() === targetLabel,
+      );
+    });
+    if (matched) {
+      const matchedId = extractTunnelIdFromJson(matched);
+      if (matchedId) return matchedId;
+    }
+  }
+
+  for (const entry of entries) {
+    const id = extractTunnelIdFromJson(entry);
+    if (id) return id;
+  }
+
+  return null;
 }
 
 function hasPortInTunnelJson(obj: Record<string, unknown> | null, port: number): boolean {
@@ -177,6 +321,7 @@ export interface TunnelManagerOptions {
     onProgress?: (event: DevtunnelInstallProgress) => void,
   ) => Promise<DevtunnelResolution>;
   checkAuthFn?: (binPath: string) => Promise<DevtunnelAuthStatus>;
+  runJsonFn?: (binPath: string, args: string[]) => Promise<DevtunnelJsonResult>;
 }
 
 export class TunnelManager extends EventEmitter {
@@ -194,6 +339,8 @@ export class TunnelManager extends EventEmitter {
     onProgress?: (event: DevtunnelInstallProgress) => void,
   ) => Promise<DevtunnelResolution>;
   private checkAuthFn: (binPath: string) => Promise<DevtunnelAuthStatus>;
+  private runJsonFn: (binPath: string, args: string[]) => Promise<DevtunnelJsonResult>;
+  private hasCustomRunJsonFn: boolean;
   private resolvedBinPath: string | null = null;
   private cliSource: DevtunnelBinarySource | null = null;
   private installing = false;
@@ -241,12 +388,17 @@ export class TunnelManager extends EventEmitter {
     this.checkAuthFn =
       options.checkAuthFn ??
       (isMockSpawn ? async () => ({ loggedIn: true }) : (binPath) => checkDevtunnelAuth(binPath));
+    this.runJsonFn = options.runJsonFn ?? runDevtunnelJsonResult;
+    this.hasCustomRunJsonFn = Boolean(options.runJsonFn);
     this.checkHostConnectionsFn =
       options.checkHostConnections ??
-      (async (tunnelId: string) =>
-        extractHostConnectionsFromJson(
-          await runDevtunnelJson(this.resolvedBinPath ?? 'devtunnel', ['show', tunnelId, '--json']),
-        ));
+      (async (tunnelId: string) => {
+        const binPath = this.resolvedBinPath ?? 'devtunnel';
+        const data = this.hasCustomRunJsonFn
+          ? (await this.runJsonFn(binPath, ['show', tunnelId, '--json'])).data
+          : await runDevtunnelJson(binPath, ['show', tunnelId, '--json']);
+        return extractHostConnectionsFromJson(data);
+      });
   }
 
   setPort(port: number, localUrl?: string): void {
@@ -486,55 +638,77 @@ export class TunnelManager extends EventEmitter {
   private async ensurePersistentTunnel(binPath: string, anonymous: boolean): Promise<string | null> {
     if (!this.persistent) return null;
 
-    if (this.spawnFn !== spawn && this.configuredTunnelId) {
-      return this.configuredTunnelId;
+    if (this.spawnFn !== spawn && !this.hasCustomRunJsonFn) {
+      return this.configuredTunnelId ?? null;
     }
 
     const saved = loadPersistedConfig(this.configPath);
     const savedKey: keyof PersistedTunnelConfig = anonymous ? 'anonymousTunnelId' : 'privateTunnelId';
+    const label = anonymous ? 'herdr-web-public' : 'herdr-web';
     let tunnelId = this.configuredTunnelId || saved[savedKey] || null;
     let existingInfo: Record<string, unknown> | null = null;
 
+    // Step A: Verify saved/configured tunnel ID
     if (tunnelId) {
-      existingInfo = await runDevtunnelJson(binPath, ['show', tunnelId, '--json']);
-      if (!existingInfo) {
-        // Tunnel expired or was deleted; recreate unless explicitly pinned by user
-        if (!this.configuredTunnelId) {
-          tunnelId = null;
+      const showRes = await this.runJsonFn(binPath, ['show', tunnelId, '--json']);
+      if (showRes.data) {
+        existingInfo = showRes.data;
+      } else if (showRes.notFound && !this.configuredTunnelId) {
+        // Tunnel explicitly expired or deleted; discover or recreate
+        tunnelId = null;
+      }
+      // On transient network/timeout errors (notFound === false), keep tunnelId
+    }
+
+    // Step B: Discover and reuse existing labeled tunnel
+    if (!tunnelId) {
+      const listRes = await this.runJsonFn(binPath, ['list', '-l', label, '--json']);
+      const discoveredId = extractTunnelIdFromListJson(listRes.data, label);
+      if (discoveredId) {
+        tunnelId = discoveredId;
+        saved[savedKey] = tunnelId;
+        savePersistedConfig(this.configPath, saved);
+        const showRes = await this.runJsonFn(binPath, ['show', tunnelId, '--json']);
+        if (showRes.data) {
+          existingInfo = showRes.data;
         }
       }
     }
 
+    // Step C: Resilient create fallback chain
     if (!tunnelId) {
-      const createArgs = [
-        'create',
-        '-l',
-        anonymous ? 'herdr-web-public' : 'herdr-web',
-        '-e',
-        '30d',
-        '-d',
-        'Herdr Mobile Web',
-        '--json',
+      const anonymousArgs = anonymous ? ['--allow-anonymous'] : [];
+      const createAttempts: string[][] = [
+        ['create', '-l', label, '-e', '30d', '-d', 'Herdr Mobile Web', '--json', ...anonymousArgs],
+        ['create', '-l', label, '-d', 'Herdr Mobile Web', '--json', ...anonymousArgs],
+        ['create', '--json', ...anonymousArgs],
       ];
-      if (anonymous) {
-        createArgs.push('--allow-anonymous');
+      let lastError: string | null = null;
+      for (const createArgs of createAttempts) {
+        const createdRes = await this.runJsonFn(binPath, createArgs);
+        const createdId = extractTunnelIdFromJson(createdRes.data);
+        if (createdId) {
+          tunnelId = createdId;
+          saved[savedKey] = tunnelId;
+          savePersistedConfig(this.configPath, saved);
+          existingInfo = createdRes.data;
+          break;
+        }
+        if (createdRes.errorText) {
+          lastError = createdRes.errorText;
+        }
       }
-      const created = await runDevtunnelJson(binPath, createArgs);
-      tunnelId = extractTunnelIdFromJson(created);
-      if (tunnelId) {
-        saved[savedKey] = tunnelId;
-        savePersistedConfig(this.configPath, saved);
-        existingInfo = created;
+      if (!tunnelId) {
+        console.warn(
+          `[herdr-mobile] Persistent DevTunnel creation failed (${lastError || 'unknown error'}); falling back to a temporary URL.`,
+        );
+        return null;
       }
     }
 
-    if (!tunnelId) {
-      return null;
-    }
-
-    // Ensure the requested port exists on this persistent tunnel
+    // Step D: Ensure the requested port exists on this persistent tunnel
     if (!hasPortInTunnelJson(existingInfo, this.port)) {
-      await runDevtunnelJson(binPath, [
+      await this.runJsonFn(binPath, [
         'port',
         'create',
         tunnelId,

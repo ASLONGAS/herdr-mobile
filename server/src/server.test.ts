@@ -58,6 +58,9 @@ import {
   TunnelManager,
   extractDevtunnelUrls,
   extractHostConnectionsFromJson,
+  extractTunnelIdFromListJson,
+  parseDevtunnelJsonOutput,
+  type DevtunnelJsonResult,
   type TunnelReconnectingEvent,
 } from './tunnel-manager.js';
 import type {
@@ -1006,6 +1009,281 @@ describe('devtunnel URL extraction helper', () => {
       assert.equal(manager.getStatus().running, false);
     } finally {
       await manager.stop();
+    }
+  });
+
+  it('parseDevtunnelJsonOutput parses JSON surrounded by ANSI prefix warnings and trailing update notices', () => {
+    const noisyOutput = [
+      '\x1b[33mWarning: CLI telemetry check {skipped}\x1b[0m',
+      '{',
+      '  "tunnel": {',
+      '    "tunnelId": "persist123",',
+      '    "clusterId": "euw",',
+      '    "description": "Herdr Mobile Web {v1}"',
+      '  }',
+      '}',
+      'A new version of devtunnel is available {1.0.9999}. Run "devtunnel update" to upgrade.',
+    ].join('\n');
+
+    const parsed = parseDevtunnelJsonOutput(noisyOutput);
+    assert.deepEqual(parsed, {
+      tunnel: {
+        tunnelId: 'persist123',
+        clusterId: 'euw',
+        description: 'Herdr Mobile Web {v1}',
+      },
+    });
+
+    assert.equal(parseDevtunnelJsonOutput('No JSON here at all'), null);
+    assert.equal(parseDevtunnelJsonOutput('   '), null);
+  });
+
+  it('falls back to create without -e 30d when expiration flag fails, persists tunnel.json, ensures port, and hosts it', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-fallback-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    const jsonCalls: string[][] = [];
+    const spawnedArgs: Array<readonly string[]> = [];
+
+    const mockSpawn = ((_cmd: string, args: readonly string[] = []) => {
+      spawnedArgs.push(args);
+      return createFakeChildProcess('https://fallback42-7681.euw.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const runJsonFn = async (_binPath: string, args: string[]): Promise<DevtunnelJsonResult> => {
+      jsonCalls.push(args);
+      if (args[0] === 'list') {
+        return { data: { tunnels: [] }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'create' && args.includes('-e')) {
+        return {
+          data: null,
+          errorText: 'Error: Expiration duration 30d is not supported for this account.',
+          notFound: false,
+        };
+      }
+      if (args[0] === 'create') {
+        return {
+          data: { tunnel: { tunnelId: 'fallback42', clusterId: 'euw', ports: [] } },
+          errorText: null,
+          notFound: false,
+        };
+      }
+      if (args[0] === 'port' && args[1] === 'create') {
+        return { data: { port: { portNumber: 7681 } }, errorText: null, notFound: false };
+      }
+      return { data: null, errorText: 'unexpected call', notFound: false };
+    };
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      spawnFn: mockSpawn,
+      runJsonFn,
+    });
+
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.url, 'https://fallback42-7681.euw.devtunnels.ms');
+
+      assert.deepEqual(jsonCalls[0], ['list', '-l', 'herdr-web', '--json']);
+      assert.deepEqual(jsonCalls[1], [
+        'create',
+        '-l',
+        'herdr-web',
+        '-e',
+        '30d',
+        '-d',
+        'Herdr Mobile Web',
+        '--json',
+      ]);
+      assert.deepEqual(jsonCalls[2], [
+        'create',
+        '-l',
+        'herdr-web',
+        '-d',
+        'Herdr Mobile Web',
+        '--json',
+      ]);
+      assert.deepEqual(jsonCalls[3], [
+        'port',
+        'create',
+        'fallback42.euw',
+        '-p',
+        '7681',
+        '--protocol',
+        'http',
+        '--json',
+      ]);
+      assert.deepEqual(spawnedArgs, [['host', 'fallback42.euw']]);
+
+      const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.equal(persisted.privateTunnelId, 'fallback42.euw');
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers and reuses an existing labeled tunnel when tunnel.json is missing without calling create', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-discover-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    const jsonCalls: string[][] = [];
+    const spawnedArgs: Array<readonly string[]> = [];
+
+    const mockSpawn = ((_cmd: string, args: readonly string[] = []) => {
+      spawnedArgs.push(args);
+      return createFakeChildProcess('https://reuse77-7681.usw2.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const runJsonFn = async (_binPath: string, args: string[]): Promise<DevtunnelJsonResult> => {
+      jsonCalls.push(args);
+      if (args[0] === 'list') {
+        return {
+          data: {
+            tunnels: [
+              { tunnelId: 'other99', clusterId: 'usw2', labels: ['other-app'] },
+              { tunnelId: 'reuse77', clusterId: 'usw2', labels: ['HERDR-WEB'] },
+            ],
+          },
+          errorText: null,
+          notFound: false,
+        };
+      }
+      if (args[0] === 'show') {
+        return {
+          data: {
+            tunnel: {
+              tunnelId: 'reuse77.usw2',
+              ports: [{ portNumber: 7681, protocol: 'http' }],
+            },
+          },
+          errorText: null,
+          notFound: false,
+        };
+      }
+      return { data: null, errorText: 'unexpected call', notFound: false };
+    };
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      spawnFn: mockSpawn,
+      runJsonFn,
+    });
+
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.url, 'https://reuse77-7681.usw2.devtunnels.ms');
+      assert.equal(
+        extractTunnelIdFromListJson(
+          { tunnels: [{ tunnelId: 'reuse77', clusterId: 'usw2', labels: ['HERDR-WEB'] }] },
+          'herdr-web',
+        ),
+        'reuse77.usw2',
+      );
+      assert.deepEqual(jsonCalls, [
+        ['list', '-l', 'herdr-web', '--json'],
+        ['show', 'reuse77.usw2', '--json'],
+      ]);
+      assert.equal(jsonCalls.some((args) => args[0] === 'create'), false);
+      assert.deepEqual(spawnedArgs, [['host', 'reuse77.usw2']]);
+
+      const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.equal(persisted.privateTunnelId, 'reuse77.usw2');
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps saved tunnelId on transient show timeout, and recreates on explicit 404 NotFound', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-show-errors-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    fs.writeFileSync(configPath, JSON.stringify({ privateTunnelId: 'saved01.euw' }) + '\n', 'utf8');
+
+    // Case 1: transient timeout preserves saved tunnelId without list/create
+    const transientCalls: string[][] = [];
+    const transientSpawned: Array<readonly string[]> = [];
+    const transientManager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      spawnFn: ((_cmd: string, args: readonly string[] = []) => {
+        transientSpawned.push(args);
+        return createFakeChildProcess('https://saved01-7681.euw.devtunnels.ms');
+      }) as unknown as typeof spawn,
+      runJsonFn: async (_binPath, args) => {
+        transientCalls.push(args);
+        if (args[0] === 'show') {
+          return { data: null, errorText: 'Command timed out after 30000ms', notFound: false };
+        }
+        if (args[0] === 'port' && args[1] === 'create') {
+          return { data: null, errorText: 'Command timed out', notFound: false };
+        }
+        return { data: null, errorText: 'unexpected call', notFound: false };
+      },
+    });
+
+    try {
+      const status1 = await transientManager.start(false, 2000);
+      assert.equal(status1.running, true);
+      assert.deepEqual(transientSpawned, [['host', 'saved01.euw']]);
+      assert.equal(transientCalls.some((args) => args[0] === 'create' || args[0] === 'list'), false);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).privateTunnelId, 'saved01.euw');
+    } finally {
+      await transientManager.stop();
+    }
+
+    // Case 2: explicit 404 NotFound recreates and updates tunnel.json
+    const notFoundCalls: string[][] = [];
+    const notFoundSpawned: Array<readonly string[]> = [];
+    const notFoundManager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      spawnFn: ((_cmd: string, args: readonly string[] = []) => {
+        notFoundSpawned.push(args);
+        return createFakeChildProcess('https://recreated02-7681.euw.devtunnels.ms');
+      }) as unknown as typeof spawn,
+      runJsonFn: async (_binPath, args) => {
+        notFoundCalls.push(args);
+        if (args[0] === 'show') {
+          return { data: null, errorText: 'Error: 404 NotFound - Tunnel does not exist', notFound: true };
+        }
+        if (args[0] === 'list') {
+          return { data: { tunnels: [] }, errorText: null, notFound: false };
+        }
+        if (args[0] === 'create') {
+          return {
+            data: { tunnel: { tunnelId: 'recreated02', clusterId: 'euw', ports: [] } },
+            errorText: null,
+            notFound: false,
+          };
+        }
+        if (args[0] === 'port' && args[1] === 'create') {
+          return { data: { port: { portNumber: 7681 } }, errorText: null, notFound: false };
+        }
+        return { data: null, errorText: 'unexpected call', notFound: false };
+      },
+    });
+
+    try {
+      const status2 = await notFoundManager.start(false, 2000);
+      assert.equal(status2.running, true);
+      assert.deepEqual(notFoundSpawned, [['host', 'recreated02.euw']]);
+      assert.equal(notFoundCalls.some((args) => args[0] === 'create'), true);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).privateTunnelId, 'recreated02.euw');
+    } finally {
+      await notFoundManager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
