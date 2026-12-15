@@ -546,12 +546,16 @@ function cleanPanelContentLines(slice: string[], brand: string): string[] {
 }
 
 function splitOptionLabelAndDesc(body: string): { label: string; description?: string } {
-  const trimmed = body.trim();
-  const wideSplit = trimmed.match(/^(.+?)\s{2,}(.+)$/);
+  // Collapse TUI column-alignment spaces right after item numbers (e.g. "1.  Default" -> "1. Default")
+  const normalized = body.trim().replace(/^(\d+\.)\s+/, '$1 ');
+  const wideSplit = normalized.match(/^(.+?)\s{2,}(.+)$/);
   if (wideSplit) {
-    return { label: wideSplit[1].trim(), description: wideSplit[2].trim() };
+    return {
+      label: wideSplit[1].trim(),
+      description: wideSplit[2].replace(/\s{2,}/g, ' ').trim(),
+    };
   }
-  return { label: trimmed };
+  return { label: normalized };
 }
 
 function parseInteractiveMenuItems(lines: string[]): {
@@ -676,6 +680,8 @@ function parseInteractiveMenuItems(lines: string[]): {
   const items: InteractivePanelItem[] = [];
   let optionCount = 0;
   let selectedOptionIndex = -1;
+  let emittedTopScrollUp = false;
+  let firstOptionEmitted = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -688,11 +694,29 @@ function parseInteractiveMenuItems(lines: string[]): {
       }
     }
     if (line === '↑') {
-      items.push({ kind: 'scroll', direction: 'up', label: 'More options above' });
+      // Peek ahead at the first numbered option to compute exact hidden items above (prevents wrap-around!)
+      let hiddenAbove: number | undefined;
+      for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+        const m = lines[j].trim().match(/^(?:(?:❯|›|→|▸|►|●|↑)\s+)?(\d+)\.\s+/);
+        if (m) {
+          const n = Number.parseInt(m[1], 10);
+          if (n > 1) hiddenAbove = n - 1;
+          break;
+        }
+      }
+      emittedTopScrollUp = true;
+      items.push({
+        kind: 'scroll',
+        direction: 'up',
+        label: hiddenAbove
+          ? `Scroll up (${hiddenAbove} more above)`
+          : 'More options above',
+        extraCount: hiddenAbove,
+      });
       continue;
     }
     if (line === '↓') {
-      items.push({ kind: 'scroll', direction: 'down', label: 'More options below' });
+      items.push({ kind: 'scroll', direction: 'down', label: 'More options below', extraCount: 1 });
       continue;
     }
     const moreMatch = line.match(MORE_ITEMS_SCROLL_RE);
@@ -722,15 +746,38 @@ function parseInteractiveMenuItems(lines: string[]): {
     if (optionLineIndices.has(i)) {
       const isSelected = cursorLineIndices.has(i);
       const inlineScroll = !isSelected ? line.match(INLINE_SCROLL_NUMBERED_RE) : null;
-      // If Claude prefixed the first visible row with "↑ 2. ...", add a tappable Scroll Up button right above it!
-      if (inlineScroll?.[1] === '↑') {
-        items.push({ kind: 'scroll', direction: 'up', label: 'Scroll up for earlier options' });
-      }
       const body = isSelected
         ? line.replace(/^(?:❯|›|→|▸|►|●)\s+/, '')
         : inlineScroll
           ? inlineScroll[2]
           : line;
+
+      // Detect exact item number (e.g. "2." or "4.") so we ALWAYS show Scroll Up whenever items 1..(N-1)
+      // are hidden above — even when "❯" replaced the inline "↑" glyph on the top visible row!
+      const numMatch = body.match(/^(\d+)\.\s+/);
+      const itemNum = numMatch ? Number.parseInt(numMatch[1], 10) : null;
+      if (!firstOptionEmitted && !emittedTopScrollUp) {
+        if (itemNum !== null && itemNum > 1) {
+          const hiddenAbove = itemNum - 1;
+          emittedTopScrollUp = true;
+          items.push({
+            kind: 'scroll',
+            direction: 'up',
+            label: `Scroll up (${hiddenAbove} more above)`,
+            extraCount: hiddenAbove,
+          });
+        } else if (inlineScroll?.[1] === '↑') {
+          emittedTopScrollUp = true;
+          items.push({
+            kind: 'scroll',
+            direction: 'up',
+            label: 'Scroll up for earlier options',
+            extraCount: 1,
+          });
+        }
+      }
+      firstOptionEmitted = true;
+
       const isCurrent = /(?:✓|✔|\(current\)|\(active\))/i.test(body);
       const { label, description } = splitOptionLabelAndDesc(body);
       const optIdx = optionCount++;
@@ -748,7 +795,12 @@ function parseInteractiveMenuItems(lines: string[]): {
       });
       // If Claude prefixed the last visible row with "↓ 10. ..." without a separate "… +N models" line, add Scroll Down button
       if (inlineScroll?.[1] === '↓' && !hasMoreModelsLine && !hasStandaloneScrollDown && hasInlineScrollDown) {
-        items.push({ kind: 'scroll', direction: 'down', label: 'Scroll down for more options' });
+        items.push({
+          kind: 'scroll',
+          direction: 'down',
+          label: 'Scroll down for more options',
+          extraCount: 1,
+        });
       }
       continue;
     }
@@ -880,7 +932,7 @@ function extractInteractiveCommandPanel(
       supportsSessionOnlyKey,
       waiting: false,
       isAutoDetected: false,
-      signature: `cmd:${activeSlashCommand.command}:${lines.join('\n')}`,
+      signature: lines.join('\n'),
     };
   }
 
@@ -907,7 +959,7 @@ function extractInteractiveCommandPanel(
     supportsSessionOnlyKey,
     waiting: false,
     isAutoDetected: true,
-    signature: `auto:${lines.join('\n')}`,
+    signature: lines.join('\n'),
   };
 }
 
@@ -958,8 +1010,9 @@ function InteractiveCommandCard({
 
   const handleScrollPage = (direction: 'up' | 'down', extraCount?: number) => {
     if (!onSendKeys || sending) return;
-    // Jump cursor past the visible viewport edge in one tap so the TUI immediately scrolls hidden options into view!
-    const overshoot = extraCount ? Math.min(3, extraCount) : 3;
+    // Jump cursor past the visible viewport edge without overshooting past item #1 or the last item
+    // (Claude Code /model wraps around from last -> 1 and 1 -> last if we overshoot!)
+    const overshoot = extraCount !== undefined ? Math.max(1, Math.min(3, extraCount)) : 1;
     if (direction === 'down') {
       const toBottomEdge =
         panel.selectedOptionIndex >= 0 && panel.optionCount > 0
@@ -972,6 +1025,14 @@ function InteractiveCommandCard({
       const steps = Math.min(50, Math.max(1, toTopEdge + overshoot));
       void sendKeySequence(Array.from({ length: steps }, () => 'Up'));
     }
+  };
+
+  const handleCloseButton = () => {
+    if (panel.isInteractive && !panel.waiting && onSendKeys) {
+      void sendKeySequence(['Escape'], true);
+      return;
+    }
+    onDismiss();
   };
 
   return (
@@ -1008,7 +1069,7 @@ function InteractiveCommandCard({
           )}
           <button
             type="button"
-            onClick={onDismiss}
+            onClick={handleCloseButton}
             aria-label="Dismiss command output"
             className="flex h-6 w-6 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100"
           >
@@ -1773,14 +1834,27 @@ export function CleanReaderView({
 
   const interactivePanel = useMemo(() => {
     if (!rawInteractivePanel) return null;
-    if (rawInteractivePanel.isAutoDetected && rawInteractivePanel.signature === dismissedAutoSig) {
+    if (!rawInteractivePanel.waiting && rawInteractivePanel.signature === dismissedAutoSig) {
       return null;
     }
     return rawInteractivePanel;
   }, [rawInteractivePanel, dismissedAutoSig]);
 
+  // Reset dismissed signature whenever the user sends a fresh /command OR the terminal exits the menu
+  useEffect(() => {
+    if (activeSlashCommand?.sentAt) {
+      setDismissedAutoSig(null);
+    }
+  }, [activeSlashCommand?.sentAt]);
+
+  useEffect(() => {
+    if (!rawInteractivePanel && dismissedAutoSig !== null) {
+      setDismissedAutoSig(null);
+    }
+  }, [rawInteractivePanel, dismissedAutoSig]);
+
   const handleDismissInteractivePanel = useCallback(() => {
-    if (rawInteractivePanel?.isAutoDetected) {
+    if (rawInteractivePanel && !rawInteractivePanel.waiting) {
       setDismissedAutoSig(rawInteractivePanel.signature);
     }
     onDismissSlashCommand?.();

@@ -2507,16 +2507,17 @@ async function runSuite11(browser) {
     assert.ok((await options.nth(0).innerText()).includes('Model Two'), 'Top ↑ row must be clickable');
     assert.ok((await options.nth(9).innerText()).includes('Model Eleven'), 'Bottom ↓ row must be clickable');
 
-    // Test "Scroll up for earlier options" button above ↑ top row (7 to top + 3 = 10x Up)
+    // Test "Scroll up (1 more above)" button above "↑ 2." top row: MUST send EXACTLY 7 + 1 = 8x Up (zero wrap-around past #1!)
     const scrollUpBtn = panel.locator('[data-testid="interactive-scroll-up"]');
     await scrollUpBtn.scrollIntoViewIfNeeded();
+    assert.ok((await scrollUpBtn.innerText()).includes('1 more above'), 'Expected exact hiddenAbove count (1)');
     await scrollUpBtn.click();
     await waitFor(
       async () => {
         const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
-        return keyCalls.some((ks) => ks.length === 10 && ks.every((k) => k === 'Up'));
+        return keyCalls.some((ks) => ks.length === 8 && ks.every((k) => k === 'Up'));
       },
-      { label: 'Clicking Scroll up sent 10x Up to reveal earlier options' },
+      { label: 'Clicking Scroll up sent exact 8x Up (no wrap-around past item #1)' },
     );
 
     // Test Effort ←/→ adjustment buttons
@@ -2556,13 +2557,19 @@ async function runSuite11(browser) {
       { label: 'Clicking top ↑ row sent exact 7x Up jump' },
     );
 
-    // Clicking the already-selected option (#9) sends Enter, "This session" sends 's', and Esc dismisses cleanly
+    // Clicking the already-selected option (#9) sends Enter, "This session" sends 's', and top-right × sends Escape & closes without bouncing back!
     await page.waitForTimeout(200);
+    await options.nth(7).scrollIntoViewIfNeeded();
     await options.nth(7).click();
     await page.waitForTimeout(200);
     await panel.getByRole('button', { name: 'This session', exact: true }).click();
     await page.waitForTimeout(200);
-    await panel.getByRole('button', { name: 'Esc', exact: true }).click();
+    await panel.locator('button[aria-label="Dismiss command output"]').scrollIntoViewIfNeeded();
+    await panel.locator('button[aria-label="Dismiss command output"]').click();
+    await panel.waitFor({ state: 'hidden', timeout: 3000 });
+    // Stay hidden even before terminal updates (no auto-detect bounce-back!)
+    await page.waitForTimeout(300);
+    assert.equal(await panel.isVisible(), false, 'Panel bounced back after clicking top-right ×');
 
     await waitFor(
       async () => {
@@ -2575,7 +2582,7 @@ async function runSuite11(browser) {
           sent.includes('Escape')
         );
       },
-      { label: 'Interactive card sent Down, Up, Enter, s, and Escape keys' },
+      { label: 'Interactive card sent Down, Up, Enter, s, and Escape (from × button)' },
     );
 
     // Test $ skill autocomplete hint popup and selection insertion
