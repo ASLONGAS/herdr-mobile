@@ -82,6 +82,11 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 - **Live Autocomplete Hints**: type `/` for agent-specific slash commands or `$` for installed skills (ignoring currency like `$50`), with keyboard-aware floating height on iOS.
 - **Native Clickable Menus**: turns TUI pickers (`/model`, `/help`, `AskUserQuestion`, and permission approvals) into touch-friendly cards with multi-step option tapping, pagination, effort sliders, `This session`, and `Esc` close — automatically dismissing once the TUI returns to chat.
 
+<p align="center">
+  <img src="docs/screenshots/mobile-slash-hints.png" width="248" alt="Mobile Slash Commands and Skills Autocomplete Picker" />
+  <img src="docs/screenshots/mobile-model-picker.png" width="248" alt="Mobile Clickable /model Interactive Command Card with Effort Slider" />
+</p>
+
 ### 🗂️ Built for Managing 10+ Concurrent Sessions
 - **Recent-First Ranking** (default) sorted by each session's **last real message**, with relative timestamps (`1m ago`, `2h ago`) and a 1-tap `Recent` / `Grouped` toggle.
 - **Two-Tier Filtering**: prominent **Workspace tabs** (with live `blocked` / `working` status dots) + vivid status filters (`All`, `Needs Input`, `Active`, `Done`, `Archived`).
