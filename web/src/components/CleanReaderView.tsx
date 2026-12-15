@@ -457,7 +457,8 @@ type InteractivePanelItem =
       isCurrent: boolean;
       raw: string;
     }
-  | { kind: 'scroll'; direction: 'up' | 'down' }
+  | { kind: 'scroll'; direction: 'up' | 'down'; label?: string; extraCount?: number }
+  | { kind: 'effort'; text: string }
   | { kind: 'hint'; text: string }
   | { kind: 'text'; text: string };
 
@@ -465,8 +466,10 @@ interface InteractivePanelData {
   title: string;
   lines: string[];
   items: InteractivePanelItem[];
+  optionCount: number;
   selectedOptionIndex: number;
   isInteractive: boolean;
+  supportsSessionOnlyKey: boolean;
   waiting: boolean;
   isAutoDetected: boolean;
   signature: string;
@@ -476,17 +479,23 @@ const INTERACTIVE_HEADER_RE =
   /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help$|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b/i;
 
 const INTERACTIVE_HINT_RE =
-  /\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|←\s*[\/·]?\s*→|\bto\s+adjust\s+(?:effort|thinking)\b|[▌▍▎▏]/i;
+  /\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
+
+const EFFORT_SLIDER_RE =
+  /(?:^[◐◑◒◓◉○●▌▍▎▏]\s+.*effort\b|←\s*[\/·]?\s*→|\bto\s+adjust\b.*\beffort\b|\beffort\b.*←\s*[\/·]?\s*→|[▌▍▎▏]{2,})/i;
+
+const MORE_ITEMS_SCROLL_RE = /^(?:…|\.{3})\s*\+(\d+)\s+(\w+)/i;
 
 const INTERACTIVE_MENU_SIGNAL_RE =
-  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
 const TERMINAL_STATUS_FOOTER_RE =
-  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done/i;
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys/i;
 
-const HORIZONTAL_DIVIDER_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘╔╗╚╝]{8,}$/;
+const HORIZONTAL_DIVIDER_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘╔╗╚╝▔▁]{8,}/;
 const MENU_CURSOR_LINE_RE = /^(?:❯|›|→|▸|►|●)\s+(.+)$/;
-const NUMBERED_OPTION_RE = /^\d+\.\s+\S+/;
+const INLINE_SCROLL_NUMBERED_RE = /^([↑↓])\s+(\d+\.\s+\S.*)$/;
+const NUMBERED_OPTION_RE = /^(?:[↑↓]\s+)?\d+\.\s+\S+/;
 const COMMAND_ECHO_PREFIX_RE = /^(?:❯|›|>|\$)\s*\/[a-zA-Z0-9_.:-]+/;
 
 function stripTrailingStatusChrome(rawLines: string[], brand: string): string[] {
@@ -547,20 +556,47 @@ function splitOptionLabelAndDesc(body: string): { label: string; description?: s
 
 function parseInteractiveMenuItems(lines: string[]): {
   items: InteractivePanelItem[];
+  optionCount: number;
   selectedOptionIndex: number;
   isInteractive: boolean;
+  supportsSessionOnlyKey: boolean;
 } {
   if (lines.length === 0) {
-    return { items: [], selectedOptionIndex: -1, isInteractive: false };
+    return {
+      items: [],
+      optionCount: 0,
+      selectedOptionIndex: -1,
+      isInteractive: false,
+      supportsSessionOnlyKey: false,
+    };
   }
 
   const cursorLineIndices = new Set<number>();
   const numberedLineIndices = new Set<number>();
   let hasHint = false;
   let hasHeader = false;
+  let hasStandaloneScrollDown = false;
+  let hasInlineScrollDown = false;
+  let hasMoreModelsLine = false;
+  let supportsSessionOnlyKey = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
+    if (/\bs\s+to\s+use\s+this\s+session\s+only\b/i.test(line)) {
+      supportsSessionOnlyKey = true;
+    }
+    if (line === '↓') {
+      hasStandaloneScrollDown = true;
+      continue;
+    }
+    if (MORE_ITEMS_SCROLL_RE.test(line)) {
+      hasMoreModelsLine = true;
+      continue;
+    }
+    if (EFFORT_SLIDER_RE.test(line)) {
+      hasHint = true;
+      continue;
+    }
     if (INTERACTIVE_HINT_RE.test(line)) {
       hasHint = true;
       continue;
@@ -574,12 +610,18 @@ function parseInteractiveMenuItems(lines: string[]): {
       cursorLineIndices.add(i);
     } else if (NUMBERED_OPTION_RE.test(line)) {
       numberedLineIndices.add(i);
+      const scrollMatch = line.match(INLINE_SCROLL_NUMBERED_RE);
+      if (scrollMatch?.[1] === '↓') {
+        hasInlineScrollDown = true;
+      }
     }
   }
 
   const isMetaOrChrome = (line: string): boolean =>
     line === '↑' ||
     line === '↓' ||
+    MORE_ITEMS_SCROLL_RE.test(line) ||
+    EFFORT_SLIDER_RE.test(line) ||
     INTERACTIVE_HEADER_RE.test(line) ||
     INTERACTIVE_HINT_RE.test(line) ||
     COMMAND_ECHO_PREFIX_RE.test(line) ||
@@ -589,8 +631,8 @@ function parseInteractiveMenuItems(lines: string[]): {
     /^[⎿└├]/.test(line);
 
   // Mark unnumbered option lines:
-  //  - If numbered options (e.g. 1..9 in Claude Code) exist, unnumbered lines AFTER the last numbered
-  //    option (items 10, 11, 12...) are real selectable options until a meta/hint/effort line appears.
+  //  - If numbered options (e.g. 1..9 or 2..11) exist, unnumbered lines AFTER the last numbered
+  //    option are real selectable options until a meta/hint/effort/more-models line appears.
   //  - If no numbered options exist (e.g. Pi / OpenCode / Copilot), expand adjacent siblings around cursor rows.
   const optionLineIndices = new Set<number>([...cursorLineIndices, ...numberedLineIndices]);
   const wrappedDescLineIndices = new Set<number>();
@@ -608,7 +650,7 @@ function parseInteractiveMenuItems(lines: string[]): {
       }
     }
 
-    // Unnumbered options after item 9 (items 10+) remain selectable until hitting footer/effort/hint chrome
+    // Unnumbered options after the last numbered item remain selectable until hitting footer/effort/hint chrome
     for (let i = lastNum + 1; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (isMetaOrChrome(trimmed)) {
@@ -646,15 +688,31 @@ function parseInteractiveMenuItems(lines: string[]): {
       }
     }
     if (line === '↑') {
-      items.push({ kind: 'scroll', direction: 'up' });
+      items.push({ kind: 'scroll', direction: 'up', label: 'More options above' });
       continue;
     }
     if (line === '↓') {
-      items.push({ kind: 'scroll', direction: 'down' });
+      items.push({ kind: 'scroll', direction: 'down', label: 'More options below' });
+      continue;
+    }
+    const moreMatch = line.match(MORE_ITEMS_SCROLL_RE);
+    if (moreMatch) {
+      const count = Number.parseInt(moreMatch[1], 10) || 1;
+      const noun = moreMatch[2] || 'more';
+      items.push({
+        kind: 'scroll',
+        direction: 'down',
+        label: `Show +${count} more ${noun}`,
+        extraCount: count,
+      });
       continue;
     }
     if (i <= 2 && INTERACTIVE_HEADER_RE.test(line)) {
       items.push({ kind: 'header', text: line.replace(/\s{2,}/g, ' · ') });
+      continue;
+    }
+    if (EFFORT_SLIDER_RE.test(line)) {
+      items.push({ kind: 'effort', text: line.replace(/\s{2,}/g, ' ') });
       continue;
     }
     if (INTERACTIVE_HINT_RE.test(line) || /^Model Name:\s*/i.test(line)) {
@@ -663,7 +721,16 @@ function parseInteractiveMenuItems(lines: string[]): {
     }
     if (optionLineIndices.has(i)) {
       const isSelected = cursorLineIndices.has(i);
-      const body = isSelected ? line.replace(/^(?:❯|›|→|▸|►|●)\s+/, '') : line;
+      const inlineScroll = !isSelected ? line.match(INLINE_SCROLL_NUMBERED_RE) : null;
+      // If Claude prefixed the first visible row with "↑ 2. ...", add a tappable Scroll Up button right above it!
+      if (inlineScroll?.[1] === '↑') {
+        items.push({ kind: 'scroll', direction: 'up', label: 'Scroll up for earlier options' });
+      }
+      const body = isSelected
+        ? line.replace(/^(?:❯|›|→|▸|►|●)\s+/, '')
+        : inlineScroll
+          ? inlineScroll[2]
+          : line;
       const isCurrent = /(?:✓|✔|\(current\)|\(active\))/i.test(body);
       const { label, description } = splitOptionLabelAndDesc(body);
       const optIdx = optionCount++;
@@ -679,6 +746,10 @@ function parseInteractiveMenuItems(lines: string[]): {
         isCurrent,
         raw: line,
       });
+      // If Claude prefixed the last visible row with "↓ 10. ..." without a separate "… +N models" line, add Scroll Down button
+      if (inlineScroll?.[1] === '↓' && !hasMoreModelsLine && !hasStandaloneScrollDown && hasInlineScrollDown) {
+        items.push({ kind: 'scroll', direction: 'down', label: 'Scroll down for more options' });
+      }
       continue;
     }
     if (
@@ -694,7 +765,7 @@ function parseInteractiveMenuItems(lines: string[]): {
   }
 
   const isInteractive = optionCount > 0 || (hasHint && (hasHeader || cursorLineIndices.size > 0));
-  return { items, selectedOptionIndex, isInteractive };
+  return { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey };
 }
 
 function sliceActivePanelFromRaw(
@@ -785,8 +856,10 @@ function extractInteractiveCommandPanel(
         title: activeSlashCommand.command,
         lines: [],
         items: [],
+        optionCount: 0,
         selectedOptionIndex: -1,
         isInteractive: true,
+        supportsSessionOnlyKey: false,
         waiting: true,
         isAutoDetected: false,
         signature: `wait:${activeSlashCommand.command}:${activeSlashCommand.sentAt}`,
@@ -795,13 +868,16 @@ function extractInteractiveCommandPanel(
 
     const lines = sliceActivePanelFromRaw(clean, brand, activeSlashCommand);
     if (lines.length === 0) return null;
-    const { items, selectedOptionIndex, isInteractive } = parseInteractiveMenuItems(lines);
+    const { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey } =
+      parseInteractiveMenuItems(lines);
     return {
       title: activeSlashCommand.command,
       lines,
       items,
+      optionCount,
       selectedOptionIndex,
       isInteractive,
+      supportsSessionOnlyKey,
       waiting: false,
       isAutoDetected: false,
       signature: `cmd:${activeSlashCommand.command}:${lines.join('\n')}`,
@@ -811,7 +887,8 @@ function extractInteractiveCommandPanel(
   // Auto-detect active interactive TUI menus/dialogs even after reload or desktop invocation
   const lines = sliceActivePanelFromRaw(clean, brand, null);
   if (lines.length === 0) return null;
-  const { items, selectedOptionIndex, isInteractive } = parseInteractiveMenuItems(lines);
+  const { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey } =
+    parseInteractiveMenuItems(lines);
   if (!isInteractive) return null;
 
   const inferredTitle = lines.some((l) => /\bmodel\b/i.test(l))
@@ -824,8 +901,10 @@ function extractInteractiveCommandPanel(
     title: inferredTitle,
     lines,
     items,
+    optionCount,
     selectedOptionIndex,
     isInteractive,
+    supportsSessionOnlyKey,
     waiting: false,
     isAutoDetected: true,
     signature: `auto:${lines.join('\n')}`,
@@ -877,6 +956,24 @@ function InteractiveCommandCard({
     void sendKeySequence(['Enter']);
   };
 
+  const handleScrollPage = (direction: 'up' | 'down', extraCount?: number) => {
+    if (!onSendKeys || sending) return;
+    // Jump cursor past the visible viewport edge in one tap so the TUI immediately scrolls hidden options into view!
+    const overshoot = extraCount ? Math.min(3, extraCount) : 3;
+    if (direction === 'down') {
+      const toBottomEdge =
+        panel.selectedOptionIndex >= 0 && panel.optionCount > 0
+          ? Math.max(0, panel.optionCount - 1 - panel.selectedOptionIndex)
+          : 0;
+      const steps = Math.min(50, Math.max(1, toBottomEdge + overshoot));
+      void sendKeySequence(Array.from({ length: steps }, () => 'Down'));
+    } else {
+      const toTopEdge = panel.selectedOptionIndex >= 0 ? panel.selectedOptionIndex : 0;
+      const steps = Math.min(50, Math.max(1, toTopEdge + overshoot));
+      void sendKeySequence(Array.from({ length: steps }, () => 'Up'));
+    }
+  };
+
   return (
     <div
       data-testid="interactive-command-panel"
@@ -926,7 +1023,7 @@ function InteractiveCommandCard({
           <span>Waiting for {panel.title} output…</span>
         </div>
       ) : (
-        <div className="max-h-[55dvh] space-y-1 overflow-y-auto px-3 py-2.5">
+        <div className="max-h-[55dvh] touch-pan-y overscroll-contain space-y-1 overflow-y-auto px-3 py-2.5">
           {panel.items.map((item, i) => {
             if (item.kind === 'header') {
               return (
@@ -951,13 +1048,50 @@ function InteractiveCommandCard({
                 <button
                   key={i}
                   type="button"
+                  data-testid={isUp ? 'interactive-scroll-up' : 'interactive-scroll-down'}
                   disabled={sending || !onSendKeys}
-                  onClick={() => void sendKeySequence([isUp ? 'Up' : 'Down'])}
-                  className="flex w-full items-center justify-center gap-1 rounded-lg border border-white/[0.06] bg-white/[0.03] py-1 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-white/[0.07] hover:text-zinc-200 active:scale-[0.99] disabled:opacity-50"
+                  onClick={() => handleScrollPage(item.direction, item.extraCount)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.07] py-1.5 text-[11.5px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/[0.13] active:scale-[0.99] disabled:opacity-50"
                 >
-                  {isUp ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />}
-                  <span>{isUp ? 'More options above' : 'More options below'}</span>
+                  {isUp ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
+                  <span>
+                    {item.label || (isUp ? 'More options above' : 'More options below')}
+                  </span>
                 </button>
+              );
+            }
+            if (item.kind === 'effort') {
+              return (
+                <div
+                  key={i}
+                  className="mt-1 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-1.5"
+                >
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-zinc-300">
+                    {item.text.replace(/\s*←\s*[\/·]?\s*→.*$/i, '').trim()}
+                  </span>
+                  {onSendKeys && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void sendKeySequence(['Left'])}
+                        aria-label="Decrease effort"
+                        className="flex h-7 w-8 items-center justify-center rounded-lg border border-white/12 bg-[#171820] font-mono text-xs text-zinc-200 hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
+                      >
+                        ←
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void sendKeySequence(['Right'])}
+                        aria-label="Increase effort"
+                        className="flex h-7 w-8 items-center justify-center rounded-lg border border-white/12 bg-[#171820] font-mono text-xs text-zinc-200 hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
+                      >
+                        →
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             }
             if (item.kind === 'option') {
@@ -1064,6 +1198,17 @@ function InteractiveCommandCard({
             <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />
             <span>Select</span>
           </button>
+          {panel.supportsSessionOnlyKey && (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void sendKeySequence(['s'])}
+              title="Apply to this session only (s)"
+              className="inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/12 px-2.5 text-xs font-medium text-emerald-200 transition-all hover:bg-emerald-500/20 active:scale-95 disabled:opacity-50"
+            >
+              This session
+            </button>
+          )}
           <button
             type="button"
             disabled={sending}

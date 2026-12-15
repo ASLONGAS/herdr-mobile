@@ -2408,26 +2408,26 @@ async function runSuite11(browser) {
     client.promptAgent = async (paneId, text) => {
       await origPromptAgent(paneId, text);
       if (text.trim() === '/model') {
-        // Include old scrollback + 1..9 numbered + 10..11 unnumbered (Claude style) + effort bar + status chrome
+        // Exact real Claude Code /model format: inline ↑ on top row, inline ↓ on bottom row, "… +3 models", effort bar & session-only hint
         const menuText = [
           '› old previous message that MUST NOT appear in the /model card',
           '• Old assistant prose that MUST NOT leak into the menu',
-          '────────────────────────────────────────────────────────',
-          '  Select model',
-          '  Switch between models for this session.',
-          '  1. Model One               Primary reasoning model.',
-          '  2. Model Two               Everyday coding model.',
-          '  3. Model Three             Fast helper.',
-          '  4. Model Four              Compact model.',
-          '  5. Model Five              Vision model.',
-          '  6. Model Six               Legacy A.',
-          '  7. Model Seven             Legacy B.',
-          '  8. Model Eight             Legacy C.',
-          '  9. Model Nine              Legacy D.',
-          '›    Model Ten (current)     Unnumbered option #10.',
-          '     Model Eleven            Unnumbered option #11.',
-          '  ▌▌▌ Medium effort · ← → to adjust',
-          '  enter select · esc back',
+          '▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔ ◐ medium · /effort ▔',
+          '   Select model',
+          '   Switch between models for this session.',
+          '   ↑ 2.  Model Two ✔              Primary reasoning model.',
+          '     3.  Model Three              Everyday coding model.',
+          '     4.  Model Four               Fast helper.',
+          '     5.  Model Five               Compact model.',
+          '     6.  Model Six                Vision model.',
+          '     7.  Model Seven              Legacy A.',
+          '     8.  Model Eight              Legacy B.',
+          '   ❯ 9.  Model Nine               Legacy C.',
+          '     10. Model Ten                Legacy D.',
+          '   ↓ 11. Model Eleven             Legacy E.',
+          '      … +3 models',
+          '   ◐ Medium effort (default) ←/→ to adjust',
+          '   Enter to set as default · s to use this session only · Esc to cancel',
           '────────────────────────────────────────────────────────',
           '  Gemini 4 Neon | Context 1M (42%)',
           '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
@@ -2461,58 +2461,70 @@ async function runSuite11(browser) {
     await runModelBtn.waitFor({ state: 'visible' });
     await runModelBtn.click();
 
-    // Verify InteractiveCommandCard surfaces ALL 11 options (1..9 numbered + 10..11 unnumbered) with zero scrollback/footer leaks
+    // Verify InteractiveCommandCard surfaces ALL 10 visible options (including inline "↑ 2." top row & "↓ 11." bottom row) + tappable scroll-up & "+3 more models" buttons!
     const panel = page.locator('[data-testid="interactive-command-panel"]');
     await panel.waitFor({ state: 'visible', timeout: 8000 });
     await waitFor(
       async () => {
         const t = await panel.innerText();
-        return t.includes('Model One') && t.includes('Model Eleven');
+        return t.includes('Model Two') && t.includes('Model Eleven');
       },
-      { label: 'Interactive /model panel shows live model list including items 10+' },
+      { label: 'Interactive /model panel shows live model list including ↑ top and ↓ bottom rows' },
     );
     const panelText = await panel.innerText();
     assert.ok(!panelText.includes('MUST NOT appear'), 'Old scrollback leaked into /model card');
     assert.ok(!panelText.includes('bypass permissions'), 'Status bar footer leaked into /model card');
 
-    // All 11 options (1..9 + unnumbered 10 & 11) must be clickable buttons; effort bar must NOT be an option!
+    // All 10 visible options (2..11 including ↑ top & ↓ bottom) must be clickable buttons; effort bar & "+3 models" must NOT be options!
     const options = panel.locator('[data-testid="interactive-menu-option"]');
-    assert.equal(await options.count(), 11);
-    assert.equal(await options.nth(9).getAttribute('data-selected'), 'true');
-    // Click unnumbered option #11 (index 10) while #10 (index 9) is selected -> sends ['Down']!
-    await options.nth(10).click();
+    assert.equal(await options.count(), 10);
+    assert.equal(await options.nth(7).getAttribute('data-selected'), 'true');
+    assert.ok((await options.nth(0).innerText()).includes('Model Two'), 'Top ↑ row must be clickable');
+    assert.ok((await options.nth(9).innerText()).includes('Model Eleven'), 'Bottom ↓ row must be clickable');
 
+    // Tapping "Show +3 more models" jumps past bottom edge (2 remaining + 3 = 5x Down) so TUI scrolls immediately!
+    const scrollDownBtn = panel.locator('[data-testid="interactive-scroll-down"]');
+    await scrollDownBtn.waitFor({ state: 'visible' });
+    await scrollDownBtn.click();
     await waitFor(
       async () => {
         const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
-        return keyCalls.some((ks) => ks.length === 1 && ks[0] === 'Down');
+        return keyCalls.some((ks) => ks.length === 5 && ks.every((k) => k === 'Down'));
       },
-      { label: 'Clicking unnumbered option #11 sent exact 1x Down jump' },
+      { label: 'Clicking Show +3 more models sent 5x Down to scroll TUI past bottom edge' },
     );
 
-    // Click option #8 (index 7) while #10 (index 9) is selected -> sends ['Up', 'Up']!
+    // Tapping top "↑ 2. Model Two" (index 0 while index 7 is selected) sends exact 7x Up jump!
+    await page.waitForTimeout(200);
+    await options.nth(0).click();
+    await waitFor(
+      async () => {
+        const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
+        return keyCalls.some((ks) => ks.length === 7 && ks.every((k) => k === 'Up'));
+      },
+      { label: 'Clicking top ↑ row sent exact 7x Up jump' },
+    );
+
+    // Clicking the already-selected option (#9) sends Enter, "This session" sends 's', and Esc dismisses cleanly
     await page.waitForTimeout(200);
     await options.nth(7).click();
-    await waitFor(
-      async () => {
-        const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
-        return keyCalls.some((ks) => ks.length === 2 && ks[0] === 'Up' && ks[1] === 'Up');
-      },
-      { label: 'Clicking option #8 sent exact 2x Up jump' },
-    );
-
-    // Clicking the already-selected option (#10) sends Enter, and Esc dismisses cleanly
     await page.waitForTimeout(200);
-    await options.nth(9).click();
+    await panel.getByRole('button', { name: 'This session', exact: true }).click();
     await page.waitForTimeout(200);
     await panel.getByRole('button', { name: 'Esc', exact: true }).click();
 
     await waitFor(
       async () => {
         const sent = client.calls.filter((c) => c.method === 'sendKeys').flatMap((c) => c.args[1]);
-        return sent.includes('Down') && sent.includes('Up') && sent.includes('Enter') && sent.includes('Escape');
+        return (
+          sent.includes('Down') &&
+          sent.includes('Up') &&
+          sent.includes('Enter') &&
+          sent.includes('s') &&
+          sent.includes('Escape')
+        );
       },
-      { label: 'Interactive card sent Down, Up, Enter, and Escape keys' },
+      { label: 'Interactive card sent Down, Up, Enter, s, and Escape keys' },
     );
 
     // Test $ skill autocomplete hint popup and selection insertion
