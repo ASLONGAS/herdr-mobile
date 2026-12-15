@@ -22,7 +22,12 @@ import {
   resolveExistingDevtunnel,
   type DevtunnelInstallProgress,
 } from './devtunnel-installer.js';
-import { HerdrClient, HerdrRpcError, extractId } from './herdr-client.js';
+import {
+  HerdrClient,
+  HerdrRpcError,
+  extractId,
+  formatHerdrConnectionError,
+} from './herdr-client.js';
 import {
   getHerdrTuiInstallSpec,
   prepareHerdrForCli,
@@ -5221,6 +5226,92 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
     } finally {
       clearCommandCatalogCache();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('formats Herdr socket/pipe ENOENT and ECONNREFUSED errors into friendly guidance while preserving other errors', async () => {
+    const winPipeErr = Object.assign(
+      new Error('connect ENOENT \\\\.\\pipe\\C:\\Users\\demo\\AppData\\Roaming\\herdr\\herdr.sock'),
+      { code: 'ENOENT' },
+    );
+    assert.equal(
+      formatHerdrConnectionError(winPipeErr),
+      'Herdr TUI is not running yet. Open a terminal and run "herdr" — herdr-mobile will connect automatically.',
+    );
+
+    // Works even when .code is missing and only the raw Windows pipe message is present
+    const rawWinPipeMsgErr = new Error(
+      'connect ENOENT \\\\.\\pipe\\C:\\Users\\demo\\AppData\\Roaming\\herdr\\herdr.sock',
+    );
+    assert.equal(
+      formatHerdrConnectionError(rawWinPipeMsgErr),
+      'Herdr TUI is not running yet. Open a terminal and run "herdr" — herdr-mobile will connect automatically.',
+    );
+
+    // Unix socket ENOENT & ECONNREFUSED
+    const unixSockErr = Object.assign(
+      new Error('connect ENOENT /home/demo/.local/state/herdr/herdr.sock'),
+      { code: 'ENOENT' },
+    );
+    assert.equal(
+      formatHerdrConnectionError(unixSockErr),
+      'Herdr TUI is not running yet. Open a terminal and run "herdr" — herdr-mobile will connect automatically.',
+    );
+    const refusedErr = Object.assign(new Error('connect ECONNREFUSED /tmp/herdr.sock'), {
+      code: 'ECONNREFUSED',
+    });
+    assert.equal(
+      formatHerdrConnectionError(refusedErr),
+      'Herdr TUI is not running yet. Open a terminal and run "herdr" — herdr-mobile will connect automatically.',
+    );
+
+    // Custom --session flag
+    assert.equal(
+      formatHerdrConnectionError(winPipeErr, { isLocal: true, session: 'work' }),
+      'Herdr TUI is not running yet. Open a terminal and run "herdr --session work" — herdr-mobile will connect automatically.',
+    );
+
+    // Remote machine guidance
+    assert.equal(
+      formatHerdrConnectionError(unixSockErr, { isLocal: false }),
+      'Remote Herdr TUI is not running yet. Start "herdr" on the remote machine, then tap Retry.',
+    );
+
+    // Non-socket errors pass through unchanged
+    assert.equal(
+      formatHerdrConnectionError(new Error('SSH tunnel dropped'), { isLocal: false }),
+      'SSH tunnel dropped',
+    );
+    assert.equal(formatHerdrConnectionError(new Error('Invalid token')), 'Invalid token');
+
+    // Empty/undefined fallback
+    assert.equal(formatHerdrConnectionError(undefined), 'Disconnected from Herdr daemon');
+    assert.equal(
+      formatHerdrConnectionError(undefined, { isLocal: false }),
+      'Disconnected from remote Herdr daemon',
+    );
+
+    // End-to-end REST /api/snapshot returns friendly guidance instead of raw Windows pipe path
+    const mock = new MockHerdrClient();
+    mock.failGetSnapshotWith = winPipeErr;
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      session: 'work',
+    });
+    const { port } = await app.start();
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/snapshot`);
+      assert.equal(res.status, 500);
+      const body = (await res.json()) as { error: string };
+      assert.equal(
+        body.error,
+        'Herdr TUI is not running yet. Open a terminal and run "herdr --session work" — herdr-mobile will connect automatically.',
+      );
+      assert.doesNotMatch(body.error, /\\\\\.\\pipe\\/);
+    } finally {
+      await app.close();
     }
   });
 });

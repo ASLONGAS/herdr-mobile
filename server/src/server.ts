@@ -8,7 +8,7 @@ import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
 import { ArchiveManager } from './archive-manager.js';
 import { AuthManager } from './auth.js';
 import { discoverAgentCommands } from './command-catalog.js';
-import { HerdrClient, HerdrRpcError } from './herdr-client.js';
+import { HerdrClient, HerdrRpcError, formatHerdrConnectionError } from './herdr-client.js';
 import {
   ImageUploadError,
   MAX_SERVE_IMAGE_BYTES,
@@ -866,11 +866,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     } catch (err) {
       mState.cachedSnapshot = null;
       mState.cachedPreviews = {};
-      const errMsg =
-        (err instanceof Error ? err.message.trim() : String(err).trim()) ||
-        (machine.isLocal
-          ? 'Disconnected from Herdr daemon'
-          : 'Disconnected from remote Herdr daemon');
+      const errMsg = formatHerdrConnectionError(err, {
+        isLocal: machine.isLocal,
+        session: options.session,
+      });
       if (!machine.isLocal || !client.isConnected()) {
         machine.connected = false;
         if (!machine.error) {
@@ -1423,7 +1422,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             sendWsJson(ws, buildStatusPayload(targetMachine.id));
           } catch (err) {
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
-            const errMsg = err instanceof Error ? err.message : String(err);
+            const errMsg =
+              err instanceof HerdrRpcError
+                ? err.message
+                : formatHerdrConnectionError(err, {
+                    isLocal: targetMachine.isLocal,
+                    session: options.session,
+                  });
             sendWsJson(ws, {
               type: 'machines',
               machines: machineManager.listMachines(),
@@ -1486,10 +1491,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               sendWsJson(ws, buildStatusPayload(machine.id));
             }
           } catch (err) {
+            const isLocal =
+              machineManager.getMachine(currentMachineId)?.isLocal ??
+              currentMachineId === 'local';
             sendWsJson(ws, {
               type: 'error',
               machineId: currentMachineId,
-              message: err instanceof Error ? err.message : String(err),
+              message:
+                err instanceof HerdrRpcError
+                  ? err.message
+                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
             });
           }
         })();
@@ -1514,9 +1525,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             }),
           )
           .catch((err) => {
+            const isLocal =
+              machineManager.getMachine(currentMachineId)?.isLocal ??
+              currentMachineId === 'local';
             sendWsJson(ws, {
               type: 'error',
-              message: err instanceof Error ? err.message : String(err),
+              message:
+                err instanceof HerdrRpcError
+                  ? err.message
+                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
             });
           });
         return;
@@ -1538,9 +1555,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             }),
           )
           .catch((err) => {
+            const isLocal =
+              machineManager.getMachine(currentMachineId)?.isLocal ??
+              currentMachineId === 'local';
             sendWsJson(ws, {
               type: 'error',
-              message: err instanceof Error ? err.message : String(err),
+              message:
+                err instanceof HerdrRpcError
+                  ? err.message
+                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
             });
           });
         return;
@@ -1570,9 +1593,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             }),
           )
           .catch((err) => {
+            const isLocal =
+              machineManager.getMachine(currentMachineId)?.isLocal ??
+              currentMachineId === 'local';
             sendWsJson(ws, {
               type: 'error',
-              message: err instanceof Error ? err.message : String(err),
+              message:
+                err instanceof HerdrRpcError
+                  ? err.message
+                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
             });
           });
         return;
@@ -2505,8 +2534,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
       const statusCode = err instanceof HerdrRpcError ? 502 : 500;
       const code = err instanceof HerdrRpcError ? err.code : undefined;
+      const requestedMachineId = extractRequestedMachineId(url);
+      const isLocal =
+        machineManager.getMachine(requestedMachineId)?.isLocal ?? requestedMachineId === 'local';
       sendJson(res, statusCode, {
-        error: err instanceof Error ? err.message : String(err),
+        error:
+          err instanceof HerdrRpcError
+            ? err.message
+            : formatHerdrConnectionError(err, { isLocal, session: options.session }),
         ...(code ? { code } : {}),
       });
     }

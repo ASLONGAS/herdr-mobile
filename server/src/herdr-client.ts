@@ -97,6 +97,36 @@ export function toConnectTarget(socketPath: string): string {
   return socketPath;
 }
 
+export function formatHerdrConnectionError(
+  err: unknown,
+  options?: { isLocal?: boolean; session?: string },
+): string {
+  const code =
+    err && typeof err === 'object' ? (err as NodeJS.ErrnoException).code : undefined;
+  const raw = err instanceof Error ? err.message.trim() : String(err ?? '').trim();
+
+  const isSocketNotRunning =
+    code === 'ENOENT' ||
+    code === 'ECONNREFUSED' ||
+    (/\b(?:ENOENT|ECONNREFUSED)\b/i.test(raw) && /(?:herdr\.sock|\\\\\.\\pipe\\)/i.test(raw));
+
+  if (isSocketNotRunning) {
+    if (options?.isLocal === false) {
+      return 'Remote Herdr TUI is not running yet. Start "herdr" on the remote machine, then tap Retry.';
+    }
+    const session = options?.session?.trim();
+    const cmd = session ? `herdr --session ${session}` : 'herdr';
+    return `Herdr TUI is not running yet. Open a terminal and run "${cmd}" — herdr-mobile will connect automatically.`;
+  }
+
+  return (
+    raw ||
+    (options?.isLocal === false
+      ? 'Disconnected from remote Herdr daemon'
+      : 'Disconnected from Herdr daemon')
+  );
+}
+
 interface RpcResponseEnvelope {
   id?: string;
   result?: Record<string, unknown>;

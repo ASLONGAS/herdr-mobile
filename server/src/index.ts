@@ -229,6 +229,14 @@ async function main(): Promise<void> {
   }
   console.log(`  Auth:    ${app.authManager.isAuthRequired() ? 'token required' : 'open (no token)'}`);
   console.log(`  PTY:     ${app.ptyManager.isAvailable() ? 'available' : 'unavailable'}`);
+  if (app.herdrClient.isConnected()) {
+    console.log('  Herdr:   connected');
+  } else {
+    const startCmd = cli.session ? `herdr --session ${cli.session}` : 'herdr';
+    console.log(
+      `  Herdr:   not running yet — open another terminal and run "${startCmd}" (auto-connects)`,
+    );
+  }
   console.log('');
 
   if (cli.tunnel) {

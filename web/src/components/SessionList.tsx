@@ -1270,21 +1270,31 @@ export function SessionList({
                   : panes.length === 0
                     ? herdrConnected
                       ? 'No active sessions'
-                      : 'Waiting for Herdr'
+                      : "Herdr TUI isn't running yet"
                     : counts.all === 0 && counts.archived > 0 && !query
                       ? 'All sessions are archived'
                       : 'No matching sessions'}
               </p>
-              <p className="mt-1 max-w-[240px] text-xs leading-relaxed text-zinc-500">
-                {filter === 'archived'
-                  ? 'Long-press or right-click any session card to archive it without closing the terminal.'
-                  : panes.length === 0
-                    ? herdrConnected
-                      ? 'Launch Claude, Codex, Copilot, or a shell in one tap.'
-                      : 'Start Herdr on your desktop or open the raw TUI terminal.'
-                    : counts.all === 0 && counts.archived > 0 && !query
-                      ? 'Switch to Archived to view or restore hidden sessions.'
-                      : 'Try clearing your search or switching workspace and status filters.'}
+              <p className="mt-1 max-w-[280px] text-xs leading-relaxed text-zinc-500">
+                {filter === 'archived' ? (
+                  'Long-press or right-click any session card to archive it without closing the terminal.'
+                ) : panes.length === 0 ? (
+                  herdrConnected ? (
+                    'Launch Claude, Codex, Copilot, or a shell in one tap.'
+                  ) : (
+                    <>
+                      Open a terminal on your computer and run{' '}
+                      <code className="rounded border border-white/10 bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200">
+                        herdr
+                      </code>{' '}
+                      — this page will connect automatically.
+                    </>
+                  )
+                ) : counts.all === 0 && counts.archived > 0 && !query ? (
+                  'Switch to Archived to view or restore hidden sessions.'
+                ) : (
+                  'Try clearing your search or switching workspace and status filters.'
+                )}
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 {filter === 'archived' ? (

@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import path from 'node:path';
-import { HerdrClient } from './herdr-client.js';
+import { HerdrClient, formatHerdrConnectionError } from './herdr-client.js';
 import { resolveHerdrBinary, resolveSshBinary } from './pty-manager.js';
 import type {
   FolderEntry,
@@ -331,11 +331,7 @@ export class MachineManager extends EventEmitter {
       entry.connected = false;
       const errMsg = err?.message?.trim();
       if (wasConnected || errMsg || (!entry.isLocal && !entry.error)) {
-        entry.error =
-          errMsg ||
-          (entry.isLocal
-            ? 'Disconnected from Herdr daemon'
-            : 'Disconnected from remote Herdr daemon');
+        entry.error = formatHerdrConnectionError(err, { isLocal: entry.isLocal });
       }
       this.emit('machine-disconnected', entry.id, err);
       this.emit('machines', this.listMachines());
