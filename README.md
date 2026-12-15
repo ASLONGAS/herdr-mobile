@@ -15,6 +15,10 @@
   </p>
 
   <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
+
+  <p>
     <a href="#-quick-start">Quick Start</a> ·
     <a href="#-features">Features</a> ·
     <a href="#-why-herdr-mobile">Why herdr-mobile?</a> ·
@@ -25,7 +29,7 @@
 </div>
 
 ```bash
-npx herdr-mobile --tunnel
+npx herdr-mobile@latest --tunnel
 ```
 
 <p align="center">
@@ -64,8 +68,8 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 - **Interactive Option Dialogs & `/model` Cards**: tap to pick models, toggle effort (`←`/`→`), scroll long model lists, or answer Claude Code `AskUserQuestion` and tool-approval prompts (`Bash command`, `Do you want to proceed?`) natively — with automatic dismiss when menus exit and strict guards against false triggers on normal chat prose.
 - **`/` Command & `$` Skill Autocomplete**: full-width 2-row mobile composer with instant `/` slash-command and `$` skill discovery across `~/.claude`, `~/.codex`, `~/.agents`, and project folders, sized cleanly under the iOS keyboard.
 - **6 Built-In Agent Adapters + Unified Error Surfacing**: structured transcripts and live `ErrorAlertCard` banners for API, deprecated-model, session, and turn failures across **Claude Code**, **Codex CLI**, **Copilot CLI**, **Gemini CLI**, **Pi**, and **OpenCode**.
-- **Zero-Prerequisite Setup**: automatic official Microsoft `devtunnel` CLI download + sign-in guidance and 1-tap `[Y/n]` **Herdr TUI** onboarding.
-- **v0.4.1 Polish & Hardening**: persistent `--token` cookie sessions across page reloads, immediate remote SSH disconnect error banners, pinned `Recent`/`Grouped` toggle on mobile & desktop sidebar, sticky `New Session` Launch CTA, full inline Markdown inside single-paragraph GitHub callouts, and **46 unit tests + 12 Playwright E2E suites**.
+- **Zero-Prerequisite Setup & Fast Persistent Tunnels**: automatic official Microsoft `devtunnel` CLI download + sign-in guidance, 1-tap `[Y/n]` **Herdr TUI** onboarding, zero-preflight persisted-port DevTunnel restarts, and slow-network timeout resilience.
+- **v0.4.x Polish & Hardening**: persistent `--token` cookie sessions across page reloads, immediate remote SSH disconnect error banners, pinned `Recent`/`Grouped` toggle on mobile & desktop sidebar, sticky `New Session` Launch CTA, actionable startup guidance when Herdr TUI isn't running yet, and **53 unit tests + 12 Playwright E2E suites**.
 
 ---
 
@@ -123,11 +127,16 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 - **[Herdr TUI](https://herdr.dev/tui/)** *(TUI / CLI edition, not the Desktop app)* — if missing, `npx herdr-mobile` offers a **1-tap `[Y/n]` install** using the official TUI script (`irm https://herdr.dev/install.ps1 | iex` on Windows, `curl -fsSL https://herdr.dev/install.sh | sh` on macOS/Linux).
 - **Zero tunnel setup required**: on your first `--tunnel` run, `herdr-mobile` **automatically downloads** the official Microsoft Dev Tunnels CLI to `~/.herdr-web/bin/` (Windows, macOS, Linux) and walks you through a one-time Microsoft or GitHub sign-in if needed. *(If `devtunnel` is already in your `PATH`, it uses yours automatically.)*
 
-### 1. Launch with one command
+### 1. Start Herdr TUI & launch `herdr-mobile`
+
+Make sure **[Herdr TUI](https://herdr.dev/tui/)** is running in one terminal (`herdr`), then start `herdr-mobile` in another:
 
 ```bash
-# Run instantly via npx (no clone or build required)
-npx herdr-mobile --tunnel
+# Terminal 1: start Herdr TUI
+herdr
+
+# Terminal 2: launch herdr-mobile with a persistent private DevTunnel
+npx herdr-mobile@latest --tunnel
 
 # Or install globally
 npm install -g herdr-mobile
@@ -201,7 +210,7 @@ npm run start:tunnel
 | `npm start` | Start local production server (`http://127.0.0.1:7681`) |
 | `npm run tunnel` | Keep the persistent DevTunnel alive in a separate terminal during restarts |
 | `npm run dev` | Hot-reload dev mode (`:7681` API/WS + `:5173` Vite UI) |
-| `npm test` | Run server unit/integration test suite (46 tests) + frontend TypeScript check |
+| `npm test` | Run server unit/integration test suite (53 tests) + frontend TypeScript check |
 | `npm run test:e2e` | Run 12 isolated Playwright E2E regression suites across mobile (`390×844`, `320×568`) & desktop (`1280×800`) |
 
 **Persisted local state** (stored locally in `~/.herdr-web/`):
