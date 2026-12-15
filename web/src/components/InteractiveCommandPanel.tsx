@@ -10,6 +10,7 @@ export interface ActiveSlashCommand {
 export type InteractivePanelItem =
   | { kind: 'header'; text: string }
   | { kind: 'subtitle'; text: string }
+  | { kind: 'tabs'; tabs: string[]; hasArrows: boolean }
   | {
       kind: 'option';
       optionIndex: number;
@@ -17,6 +18,7 @@ export type InteractivePanelItem =
       description?: string;
       isSelected: boolean;
       isCurrent: boolean;
+      isCheckbox: boolean;
       raw: string;
     }
   | { kind: 'scroll'; direction: 'up' | 'down'; label?: string; extraCount?: number }
@@ -32,6 +34,7 @@ export interface InteractivePanelData {
   selectedOptionIndex: number;
   isInteractive: boolean;
   supportsSessionOnlyKey: boolean;
+  supportsSpaceToggle: boolean;
   waiting: boolean;
   isAutoDetected: boolean;
   signature: string;
@@ -202,6 +205,7 @@ function parseInteractiveMenuItems(lines: string[]): {
   selectedOptionIndex: number;
   isInteractive: boolean;
   supportsSessionOnlyKey: boolean;
+  supportsSpaceToggle: boolean;
 } {
   if (lines.length === 0) {
     return {
@@ -210,6 +214,7 @@ function parseInteractiveMenuItems(lines: string[]): {
       selectedOptionIndex: -1,
       isInteractive: false,
       supportsSessionOnlyKey: false,
+      supportsSpaceToggle: false,
     };
   }
 
@@ -222,6 +227,7 @@ function parseInteractiveMenuItems(lines: string[]): {
   let hasInlineScrollDown = false;
   let hasMoreModelsLine = false;
   let supportsSessionOnlyKey = false;
+  let supportsSpaceToggle = false;
 
   let hasPickerCursorEvidence = false;
 
@@ -229,6 +235,9 @@ function parseInteractiveMenuItems(lines: string[]): {
     const line = lines[i].trim();
     if (/\bs\s+to\s+use\s+this\s+session\s+only\b/i.test(line)) {
       supportsSessionOnlyKey = true;
+    }
+    if (/\bspace\s+to\s+toggle\b/i.test(line)) {
+      supportsSpaceToggle = true;
     }
     if (line === '↓') {
       hasStandaloneScrollDown = true;
@@ -404,7 +413,13 @@ function parseInteractiveMenuItems(lines: string[]): {
       continue;
     }
     if (ASK_USER_TAB_STRIP_RE.test(line)) {
-      items.push({ kind: 'subtitle', text: line.replace(/\s{2,}/g, ' · ') });
+      const hasArrows = /[←→]/.test(line);
+      const cleanedStrip = line.replace(/^[←]\s*/, '').replace(/\s*[→]$/, '').trim();
+      const tabs = cleanedStrip
+        .split(/\s{2,}/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      items.push({ kind: 'tabs', tabs: tabs.length > 0 ? tabs : [cleanedStrip], hasArrows });
       continue;
     }
     if (!firstOptionEmitted && (INTERACTIVE_HEADER_RE.test(line) || (line.endsWith('?') && line.length <= 180 && !COMMAND_ECHO_PREFIX_RE.test(line)))) {
@@ -452,8 +467,16 @@ function parseInteractiveMenuItems(lines: string[]): {
       }
       firstOptionEmitted = true;
 
-      const isCurrent = /(?:✓|✔|\(current\)|\(active\))/i.test(body);
-      const { label, description } = splitOptionLabelAndDesc(body);
+      const isCheckbox = /(?:\[[ xX✓✔]\]|[☐☑])/.test(body);
+      if (isCheckbox) {
+        supportsSpaceToggle = true;
+      }
+      const isCurrent = !isCheckbox && /(?:✓|✔|\(current\)|\(active\))/i.test(body);
+      const { label: rawLabel, description } = splitOptionLabelAndDesc(body);
+      // Strip redundant raw checkmark when we already show the dedicated [current] badge
+      const label = isCurrent
+        ? rawLabel.replace(/\s*[✓✔]\s*$/g, '').replace(/\s+[✓✔]\s+/g, ' ').trim()
+        : rawLabel;
       const optIdx = optionCount++;
       if (isSelected) {
         selectedOptionIndex = optIdx;
@@ -465,6 +488,7 @@ function parseInteractiveMenuItems(lines: string[]): {
         description,
         isSelected,
         isCurrent,
+        isCheckbox,
         raw: line,
       });
       if (inlineScroll?.[1] === '↓' && !hasMoreModelsLine && !hasStandaloneScrollDown && hasInlineScrollDown) {
@@ -491,7 +515,14 @@ function parseInteractiveMenuItems(lines: string[]): {
 
   const isInteractive =
     optionCount > 0 || (hasHint && (hasHeader || cursorLineIndices.size > 0 || lines.length >= 2));
-  return { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey };
+  return {
+    items,
+    optionCount,
+    selectedOptionIndex,
+    isInteractive,
+    supportsSessionOnlyKey,
+    supportsSpaceToggle,
+  };
 }
 
 function sliceActivePanelFromRaw(
@@ -513,32 +544,16 @@ function sliceActivePanelFromRaw(
   const windowStart = Math.max(0, trimmedLines.length - 65);
   const windowLines = trimmedLines.slice(windowStart);
 
-  // Rule 1: Explicit interactive dialog header
-  for (let i = windowLines.length - 1; i >= 0; i--) {
-    const t = windowLines[i].replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
-    if (INTERACTIVE_HEADER_RE.test(t)) {
-      let startIdx = i;
-      // Permission confirmation lines like "Do you want to proceed?" sit below the tool
-      // title + command preview inside the same divider-bounded box — include that context!
-      if (PERMISSION_CONFIRM_HEADER_RE.test(t)) {
-        for (let k = i - 1; k >= Math.max(0, i - 16); k--) {
-          if (HORIZONTAL_DIVIDER_RE.test(windowLines[k])) {
-            startIdx = k + 1;
-            break;
-          }
-        }
-      }
-      const cleaned = cleanPanelContentLines(windowLines.slice(startIdx), brand);
-      if (cleaned.length > 0) return cleaned;
-    }
-  }
-
-  // Rule 2: Horizontal rule divider separating the bottom interactive dialog from scrollback
   const hasSignalInWindow = windowLines.some((l) =>
     isInteractiveMenuSignalLine(
       l.replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim()
     )
   );
+
+  // Locate the outer horizontal divider bounding the active bottom dialog FIRST so Rule 1
+  // never accidentally reaches above it into an older approved Bash command or /model in scrollback!
+  let outerDividerIdx = -1;
+  let outerDividerBelow: string[] = [];
   if (hasSignalInWindow || activeSlashCommand) {
     for (let i = windowLines.length - 1; i >= 0; i--) {
       if (!HORIZONTAL_DIVIDER_RE.test(windowLines[i])) continue;
@@ -566,9 +581,42 @@ function sliceActivePanelFromRaw(
             continue;
           }
         }
-        return below;
+        outerDividerIdx = i;
+        outerDividerBelow = below;
+        break;
       }
     }
+  }
+
+  // Rule 1: Explicit interactive dialog header / AskUserQuestion tab strip — constrained
+  // strictly to lines AT OR BELOW outerDividerIdx so stale scrollback headers never leak!
+  const headerSearchFloor = outerDividerIdx >= 0 ? outerDividerIdx + 1 : 0;
+  for (let i = windowLines.length - 1; i >= headerSearchFloor; i--) {
+    const t = windowLines[i].replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
+    if (ASK_USER_TAB_STRIP_RE.test(t) || INTERACTIVE_HEADER_RE.test(t)) {
+      let startIdx = i;
+      // Permission confirmation lines like "Do you want to proceed?" sit below the tool
+      // title + command preview inside the same divider-bounded box — include that context!
+      if (PERMISSION_CONFIRM_HEADER_RE.test(t)) {
+        if (outerDividerIdx >= 0) {
+          startIdx = outerDividerIdx + 1;
+        } else {
+          for (let k = i - 1; k >= Math.max(0, i - 28); k--) {
+            if (HORIZONTAL_DIVIDER_RE.test(windowLines[k])) {
+              startIdx = k + 1;
+              break;
+            }
+          }
+        }
+      }
+      const cleaned = cleanPanelContentLines(windowLines.slice(startIdx), brand);
+      if (cleaned.length > 0) return cleaned;
+    }
+  }
+
+  // Rule 2: Outer horizontal divider separating the bottom interactive dialog from scrollback
+  if (outerDividerBelow.length > 0) {
+    return outerDividerBelow;
   }
 
   // Rule 3: Explicit echoed slash command (e.g. "❯ /model" + "⎿ Kept model as ...")
@@ -630,6 +678,7 @@ export function extractInteractiveCommandPanel(
         selectedOptionIndex: -1,
         isInteractive: true,
         supportsSessionOnlyKey: false,
+        supportsSpaceToggle: false,
         waiting: true,
         isAutoDetected: false,
         signature: `wait:${activeSlashCommand.command}:${activeSlashCommand.sentAt}`,
@@ -638,8 +687,14 @@ export function extractInteractiveCommandPanel(
 
     const lines = sliceActivePanelFromRaw(clean, brand, activeSlashCommand);
     if (lines.length === 0) return null;
-    const { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey } =
-      parseInteractiveMenuItems(lines);
+    const {
+      items,
+      optionCount,
+      selectedOptionIndex,
+      isInteractive,
+      supportsSessionOnlyKey,
+      supportsSpaceToggle,
+    } = parseInteractiveMenuItems(lines);
     return {
       title: activeSlashCommand.command,
       lines,
@@ -648,6 +703,7 @@ export function extractInteractiveCommandPanel(
       selectedOptionIndex,
       isInteractive,
       supportsSessionOnlyKey,
+      supportsSpaceToggle,
       waiting: false,
       isAutoDetected: false,
       signature: lines.join('\n'),
@@ -656,8 +712,14 @@ export function extractInteractiveCommandPanel(
 
   const lines = sliceActivePanelFromRaw(clean, brand, null);
   if (lines.length === 0) return null;
-  const { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey } =
-    parseInteractiveMenuItems(lines);
+  const {
+    items,
+    optionCount,
+    selectedOptionIndex,
+    isInteractive,
+    supportsSessionOnlyKey,
+    supportsSpaceToggle,
+  } = parseInteractiveMenuItems(lines);
   if (!isInteractive) return null;
   // In auto-detect mode, real interactive pickers always highlight an active row with a cursor
   // (❯/›/→/▸/►/●). Only allow cursorless auto-detect for compact standalone dialogs (like
@@ -693,6 +755,7 @@ export function extractInteractiveCommandPanel(
     selectedOptionIndex,
     isInteractive,
     supportsSessionOnlyKey,
+    supportsSpaceToggle,
     waiting: false,
     isAutoDetected: true,
     signature: lines.join('\n'),
@@ -725,10 +788,10 @@ export function InteractiveCommandCard({
     }
   };
 
-  const handleOptionTap = (optionIndex: number, isSelected: boolean) => {
+  const handleOptionTap = (optionIndex: number, isSelected: boolean, isCheckbox: boolean) => {
     if (!onSendKeys || sending) return;
     if (isSelected) {
-      void sendKeySequence(['Enter']);
+      void sendKeySequence([isCheckbox && panel.supportsSpaceToggle ? 'Space' : 'Enter']);
       return;
     }
     if (panel.selectedOptionIndex >= 0) {
@@ -740,7 +803,7 @@ export function InteractiveCommandCard({
         return;
       }
     }
-    void sendKeySequence(['Enter']);
+    void sendKeySequence([isCheckbox && panel.supportsSpaceToggle ? 'Space' : 'Enter']);
   };
 
   const handleScrollPage = (direction: 'up' | 'down', extraCount?: number) => {
@@ -888,6 +951,47 @@ export function InteractiveCommandCard({
                 </div>
               );
             }
+            if (item.kind === 'tabs') {
+              return (
+                <div
+                  key={i}
+                  className="mb-1 flex items-center gap-1 rounded-xl border border-white/[0.07] bg-white/[0.03] px-2 py-1.5"
+                >
+                  {item.hasArrows && onSendKeys && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void sendKeySequence(['Left'])}
+                      aria-label="Previous question tab"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#171820] font-mono text-[11px] text-zinc-300 hover:border-white/25 hover:text-white active:scale-95 disabled:opacity-50"
+                    >
+                      ←
+                    </button>
+                  )}
+                  <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-0.5">
+                    {item.tabs.map((tabLabel, idx) => (
+                      <span
+                        key={idx}
+                        className="shrink-0 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-zinc-300"
+                      >
+                        {tabLabel}
+                      </span>
+                    ))}
+                  </div>
+                  {item.hasArrows && onSendKeys && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void sendKeySequence(['Right'])}
+                      aria-label="Next question tab"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#171820] font-mono text-[11px] text-zinc-300 hover:border-white/25 hover:text-white active:scale-95 disabled:opacity-50"
+                    >
+                      →
+                    </button>
+                  )}
+                </div>
+              );
+            }
             if (item.kind === 'option') {
               return (
                 <button
@@ -896,7 +1000,7 @@ export function InteractiveCommandCard({
                   data-testid="interactive-menu-option"
                   data-selected={item.isSelected ? 'true' : 'false'}
                   disabled={sending || !onSendKeys}
-                  onClick={() => handleOptionTap(item.optionIndex, item.isSelected)}
+                  onClick={() => handleOptionTap(item.optionIndex, item.isSelected, item.isCheckbox)}
                   className={`flex w-full min-w-0 items-start gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-[0.99] disabled:opacity-60 ${
                     item.isSelected
                       ? 'border-emerald-400/45 bg-emerald-500/[0.14] text-emerald-50 shadow-sm'
@@ -925,8 +1029,8 @@ export function InteractiveCommandCard({
                             </span>
                           )}
                           {item.isSelected && (
-                            <span className="rounded-md bg-emerald-400/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                              Tap to select
+                            <span className="rounded-md bg-emerald-400/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                              {item.isCheckbox && panel.supportsSpaceToggle ? 'Space' : '⏎'}
                             </span>
                           )}
                         </div>
@@ -996,6 +1100,17 @@ export function InteractiveCommandCard({
             <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />
             <span>Select</span>
           </button>
+          {panel.supportsSpaceToggle && (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void sendKeySequence(['Space'])}
+              title="Toggle checkbox (Space)"
+              className="inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/12 px-2 font-mono text-[11.5px] font-medium text-emerald-200 transition-all hover:bg-emerald-500/20 active:scale-95 disabled:opacity-50"
+            >
+              Space
+            </button>
+          )}
           {panel.supportsSessionOnlyKey && (
             <button
               type="button"

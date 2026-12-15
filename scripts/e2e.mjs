@@ -3138,8 +3138,16 @@ async function runSuite12(browser) {
     );
     await panel.getByRole('button', { name: 'Esc', exact: true }).waitFor({ state: 'visible' });
 
-    // 2d. Claude AskUserQuestion with internal ──── divider -> title 'Choose an option', heading, 4 options
+    // 2d. Claude AskUserQuestion with internal ──── divider AND stale prior Bash approval in scrollback
+    // -> title 'Choose an option', heading, 4 options, and ZERO leakage from older scrollback!
     const askUserMenu = [
+      '────────────────────────────────────────────────',
+      'Bash command',
+      '  echo STALE_OLD_COMMAND',
+      'Do you want to proceed?',
+      '1. Yes',
+      '2. No',
+      '⎿ STALE_OLD_COMMAND',
       '────────────────────────────────────────────────',
       '← ☐ Scope  ✔ Submit →',
       'Which fixes should we apply?',
@@ -3155,9 +3163,9 @@ async function runSuite12(browser) {
       async () => {
         const t = await panel.innerText();
         const cnt = await panel.locator('[data-testid="interactive-menu-option"]').count();
-        return t.includes('Choose an option') && cnt === 4;
+        return t.includes('Choose an option') && cnt === 4 && !t.includes('STALE_OLD_COMMAND');
       },
-      { label: 'Claude AskUserQuestion shows Choose an option and all 4 options across internal divider' },
+      { label: 'Claude AskUserQuestion shows Choose an option and all 4 options without stale scrollback' },
     );
     const askHeader = panel.locator('[data-testid="interactive-panel-list"] div.font-semibold', {
       hasText: 'Which fixes should we apply?',
@@ -3169,6 +3177,30 @@ async function runSuite12(browser) {
     assert.ok((await askOptions.nth(1).innerText()).includes('2. Fix P0 only'));
     assert.ok((await askOptions.nth(2).innerText()).includes('3. Type something.'));
     assert.ok((await askOptions.nth(3).innerText()).includes('4. Chat about this'));
+
+    // 2d-multi. Multi-select AskUserQuestion with checkboxes & Space to toggle
+    const multiSelectMenu = [
+      '────────────────────────────────────────────────',
+      '← ☐ Features  ✔ Submit →',
+      'Which features do you want to enable?',
+      '❯ 1. [ ] Dark OLED theme',
+      '  2. [x] Push notifications',
+      '  3. Submit',
+      'Space to toggle · Enter to confirm · Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: multiSelectMenu, clean: multiSelectMenu };
+    await waitFor(
+      async () => (await panel.getByRole('button', { name: 'Space', exact: true }).count()) === 1,
+      { label: 'Multi-select AskUserQuestion renders Space toggle button' },
+    );
+    const keysBeforeSpace = mainClient.calls.filter((c) => c.method === 'sendKeys').length;
+    await panel.locator('[data-testid="interactive-menu-option"]').first().click();
+    await waitFor(
+      async () => mainClient.calls.filter((c) => c.method === 'sendKeys').length > keysBeforeSpace,
+      { label: 'Tapping selected multi-select checkbox sends Space key' },
+    );
+    const lastKeyCall = mainClient.calls.filter((c) => c.method === 'sendKeys').at(-1);
+    assert.deepEqual(lastKeyCall?.args?.[1], ['Space']);
 
     // 2e. Claude Bash command permission dialog -> 'Approval' card preserves Bash command + npm test & 1. Yes / 2. No
     const bashPermMenu = [
@@ -3207,6 +3239,8 @@ async function runSuite12(browser) {
     await sePage.goto(`${mainSrv.baseUrl}/?machine=local&pane=p-menu`, { waitUntil: 'networkidle' });
     const sePanel = sePage.locator('[data-testid="interactive-command-panel"]');
     await sePanel.waitFor({ state: 'visible', timeout: 8000 });
+    const seOpt0Text = await sePanel.locator('[data-testid="interactive-menu-option"]').first().innerText();
+    assert.ok(seOpt0Text.includes('current') && !seOpt0Text.includes('✔'), 'Expected current badge without redundant raw ✔');
     await sePanel.getByRole('button', { name: 'This session', exact: true }).waitFor({ state: 'visible' });
     const seEscBtn = sePanel.getByRole('button', { name: 'Esc', exact: true });
     await seEscBtn.waitFor({ state: 'visible' });
