@@ -3,7 +3,7 @@
   <h1>herdr-mobile</h1>
   <p><strong>Claude Mobile &amp; Codex Mobile for your local coding agents.</strong></p>
   <p>
-    Control <strong>Claude Code</strong>, <strong>Codex CLI</strong>, <strong>Copilot CLI</strong>, and local/remote <strong>Shells</strong> from your iPhone, iPad, or any browser — powered by <a href="https://herdr.dev/">Herdr</a> and a private, persistent Microsoft DevTunnel.
+    Control <strong>Claude Code</strong>, <strong>Codex CLI</strong>, <strong>Copilot CLI</strong>, <strong>Gemini CLI</strong>, <strong>Pi</strong>, <strong>OpenCode</strong>, and local/remote <strong>Shells</strong> from your iPhone, iPad, or any browser — powered by <a href="https://herdr.dev/tui/">Herdr TUI</a> and a private, persistent Microsoft DevTunnel.
   </p>
 
   <p>
@@ -48,8 +48,9 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 
 | Capability | **herdr-mobile** | Official Cloud Mobile Apps | Raw SSH / `ttyd` |
 |---|:---:|:---:|:---:|
-| **Multi-Agent Unified** (Claude + Codex + Copilot + Shell) | ✅ | ❌ Single vendor | ⚠️ Raw TUI only |
-| **Structured Mobile Chat** (Markdown, Diffs, Collapsible Tools) | ✅ | ✅ | ❌ |
+| **Multi-Agent Unified** (Claude + Codex + Copilot + Gemini + Pi + OpenCode + Shell) | ✅ | ❌ Single vendor | ⚠️ Raw TUI only |
+| **Structured Mobile Chat** (Markdown, Diffs, Collapsible Tools, Error Cards) | ✅ | ✅ | ❌ |
+| **Clickable `/model`, `/help` & Approval Option Dialogs** | ✅ | ⚠️ Partial | ❌ |
 | **Chat + ANSI Term + Real PTY TUI** in one app | ✅ | ❌ Chat only | ❌ Terminal only |
 | **First-Class Windows** (Named Pipe + ConPTY) & macOS/Linux | ✅ | ☁️ Cloud only | ⚠️ Needs SSH/tmux |
 | **Local + Remote SSH Machines** (`Local` ↔ `gpu-box`) | ✅ 1-tap | ❌ | ✅ |
@@ -58,13 +59,28 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 
 ---
 
+## 🆕 Highlights in v0.4.x
+
+- **Interactive Option Dialogs & `/model` Cards**: tap to pick models, toggle effort (`←`/`→`), scroll long model lists, or answer Claude Code `AskUserQuestion` and tool-approval prompts (`Bash command`, `Do you want to proceed?`) natively — with automatic dismiss when menus exit and strict guards against false triggers on normal chat prose.
+- **`/` Command & `$` Skill Autocomplete**: full-width 2-row mobile composer with instant `/` slash-command and `$` skill discovery across `~/.claude`, `~/.codex`, `~/.agents`, and project folders, sized cleanly under the iOS keyboard.
+- **6 Built-In Agent Adapters + Unified Error Surfacing**: structured transcripts and live `ErrorAlertCard` banners for API, deprecated-model, session, and turn failures across **Claude Code**, **Codex CLI**, **Copilot CLI**, **Gemini CLI**, **Pi**, and **OpenCode**.
+- **Zero-Prerequisite Setup**: automatic official Microsoft `devtunnel` CLI download + sign-in guidance and 1-tap `[Y/n]` **Herdr TUI** onboarding.
+- **v0.4.1 Polish & Hardening**: persistent `--token` cookie sessions across page reloads, immediate remote SSH disconnect error banners, pinned `Recent`/`Grouped` toggle on mobile & desktop sidebar, sticky `New Session` Launch CTA, full inline Markdown inside single-paragraph GitHub callouts, and **46 unit tests + 12 Playwright E2E suites**.
+
+---
+
 ## 🚀 Features
 
-### 💬 Native Mobile Chat for Claude Code, Codex CLI & Copilot CLI
-- Reads local structured transcripts directly (**Claude** `~/.claude/projects`, **Codex** `~/.codex/sessions` with `cwd` auto-matching, **Copilot CLI** `~/.copilot/session-state/*/events.jsonl`) with **zero synthetic scrolling** on your desktop terminal.
-- Full **CommonMark + GFM Markdown**: **40+ language syntax highlighting**, GitHub-style **Diff** cards, `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts, task checkboxes, aligned tables, and `$$` **KaTeX** math.
+### 💬 Native Mobile Chat for 6 Coding Agents
+- Reads local structured transcripts directly across **Claude Code** (`~/.claude/projects`), **Codex CLI** (`~/.codex/sessions` with `cwd` auto-matching), **Copilot CLI** (`~/.copilot/session-state/*/events.jsonl`), **Gemini CLI** (`~/.gemini/tmp/*/chats/`), **Pi** (`~/.pi/agent/sessions/`), and **OpenCode** (`~/.local/share/opencode/opencode.db`) with **zero synthetic scrolling** on your desktop terminal.
+- **Unified Error Alerts**: surfaces API, deprecated-model, session, turn, and live terminal errors as distinct, deduplicated red alert cards across all 6 agents.
+- Full **CommonMark + GFM Markdown**: **40+ language syntax highlighting**, GitHub-style **Diff** cards, `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts (preserving inline formatting), task checkboxes, aligned tables, and `$$` **KaTeX** math.
 - Collapsible **Thought Process** & **Tool Call** pills (`Read`, `Bash`, `Edit`, MCP tools) with 1-tap copy.
 - **Branded Welcome Canvas** for newly created agents with 4 one-tap starter prompts — no raw shell/ASCII startup clutter.
+
+### 🎛️ `/` Commands, `$` Skills & Interactive Option Dialogs
+- **Live Autocomplete Hints**: type `/` for agent-specific slash commands or `$` for installed skills (ignoring currency like `$50`), with keyboard-aware floating height on iOS.
+- **Native Clickable Menus**: turns TUI pickers (`/model`, `/help`, `AskUserQuestion`, and permission approvals) into touch-friendly cards with multi-step option tapping, pagination, effort sliders, `This session`, and `Esc` close — automatically dismissing once the TUI returns to chat.
 
 ### 🗂️ Built for Managing 10+ Concurrent Sessions
 - **Recent-First Ranking** (default) sorted by each session's **last real message**, with relative timestamps (`1m ago`, `2h ago`) and a 1-tap `Recent` / `Grouped` toggle.
@@ -180,7 +196,8 @@ npm run start:tunnel
 | `npm start` | Start local production server (`http://127.0.0.1:7681`) |
 | `npm run tunnel` | Keep the persistent DevTunnel alive in a separate terminal during restarts |
 | `npm run dev` | Hot-reload dev mode (`:7681` API/WS + `:5173` Vite UI) |
-| `npm test` | Run server unit/integration test suite (25 tests) + frontend TypeScript check |
+| `npm test` | Run server unit/integration test suite (46 tests) + frontend TypeScript check |
+| `npm run test:e2e` | Run 12 isolated Playwright E2E regression suites across mobile (`390×844`, `320×568`) & desktop (`1280×800`) |
 
 **Persisted local state** (stored locally in `~/.herdr-web/`):
 - `tunnel.json` — persistent DevTunnel ID
