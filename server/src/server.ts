@@ -240,6 +240,8 @@ const PREVIEW_CHROME_RE =
 const PREVIEW_BANNER_NOISE_RE =
   /update available|update successful|new version\s+\S+\s+is available|new version will be used|see full release notes|^changelog:\s*https?:\/\/|openai codex \(v|\bcopilot v|\bgemini cli\s+v?\d|^pi\s+v?\d+\.\d+|\bauthenticated with\b|attempting to automatically update|installed with npm|type your message|ask anything[….]+|tab agents\s+ctrl\+p|^[●•]\s*tip\s+run\s+\/connect\b|^build\s*·\s*.*\bopencode\b|escape interrupt\s*·|press ctrl\+o to show full startup help|pi can explain its own features|^(?:fd|ripgrep)\s+not found\.\s*downloading|^failed to download (?:fd|ripgrep):|^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^\[(?:context|skills|skill conflicts)\]$|\bcollision:$|workspace\s*\(\/directory\)|\bno sandbox\b|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/help for more information|create gemini\.md|ask coding questions|be specific for the best results|\b\d+\s+skills?\b|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S|^(?:\([^)]+\)\s*)?ps\s+[^>]*>\s*(?:&\s+\S|(?:claude|codex|copilot|gemini|opencode|cursor|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi|kilo|hermes|qodercli|letta)\b)|^windows powershell\b|^powershell\s+7\b|^loading personal and system profiles\b/i;
 
+const TRAILING_PREVIEW_CITATION_RE = /\s*[”’」』】【\]]{2,}$/;
+
 function extractPreviewLine(text: string): string {
   const cleaned = stripAnsi(text).replace(/\r/g, '');
   const lines = cleaned.split('\n');
@@ -249,6 +251,8 @@ function extractPreviewLine(text: string): string {
       .replace(/[\x00-\x1f\x7f]/g, ' ')
       .replace(/[│┃║]/g, ' ')
       .replace(/\s+/g, ' ')
+      .trim()
+      .replace(TRAILING_PREVIEW_CITATION_RE, '')
       .trim();
     if (!line) continue;
     // Skip lines made exclusively of box-drawing/block/punctuation dividers
@@ -259,7 +263,9 @@ function extractPreviewLine(text: string): string {
     if (PREVIEW_CHROME_RE.test(line) || PREVIEW_BANNER_NOISE_RE.test(line)) {
       continue;
     }
-    return line.length > 140 ? line.slice(0, 139) + '…' : line;
+    return line.length > 140
+      ? line.slice(0, 139).replace(TRAILING_PREVIEW_CITATION_RE, '').trimEnd() + '…'
+      : line;
   }
 
   return '';
@@ -642,7 +648,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   function buildStatusPayload(machineId: string): Record<string, unknown> {
     const entry = machineManager.getMachine(machineId);
     const tunnelStatus = tunnelManager.getStatus();
-    const herdrConnected = entry ? (entry.client?.isConnected() ?? entry.connected) : false;
+    const herdrConnected = entry
+      ? entry.error
+        ? false
+        : (entry.client?.isConnected() ?? entry.connected)
+      : false;
     return {
       type: 'status',
       machineId,
@@ -838,16 +848,36 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   ): Promise<{
     snapshot: HerdrSnapshot | null;
     previews: Record<string, string>;
+    error?: string;
   }> {
     const mState = getMachineState(machine.id);
     try {
       const snap = await client.getSnapshot();
       mState.cachedSnapshot = snap;
+      if (machine.error) {
+        machine.error = null;
+      }
+      if (!machine.connected && client.isConnected()) {
+        machine.connected = true;
+      }
       const previews = await refreshPreviews(machine, client, snap, forcePreviews);
       checkPushTransitions(machine.id, snap, previews);
       return { snapshot: snap, previews };
-    } catch {
-      return { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews };
+    } catch (err) {
+      mState.cachedSnapshot = null;
+      mState.cachedPreviews = {};
+      const errMsg =
+        (err instanceof Error ? err.message.trim() : String(err).trim()) ||
+        (machine.isLocal
+          ? 'Disconnected from Herdr daemon'
+          : 'Disconnected from remote Herdr daemon');
+      if (!machine.isLocal || !client.isConnected()) {
+        machine.connected = false;
+        if (!machine.error) {
+          machine.error = errMsg;
+        }
+      }
+      return { snapshot: null, previews: {}, error: machine.error ?? errMsg };
     }
   }
 
@@ -855,7 +885,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const machine = machineManager.getMachine(machineId);
     const client = machine?.client;
     if (!machine || !client) return;
-    const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, forcePreviews);
+    const { snapshot, previews, error } = await fetchSnapshotAndPreviews(
+      machine,
+      client,
+      forcePreviews,
+    );
     const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
       machineId,
       snapshot,
@@ -866,10 +900,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       snapshot,
       previews,
       paneActivity: { ...getMachineState(machineId).paneActivity },
-      connected: client.isConnected(),
+      connected: !error && client.isConnected(),
       archivedPaneIds,
       ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
     });
+    if (error) {
+      broadcastStatusForMachine(machineId);
+      broadcastAllHerdr({ type: 'machines', machines: machineManager.listMachines() });
+    }
   }
 
   function scheduleSnapshotBroadcast(machineId: string): void {
@@ -1220,6 +1258,21 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     scheduleSnapshotBroadcast(machineId);
   };
   const onMachineDisconnected = (machineId: string) => {
+    const machine = machineManager.getMachine(machineId);
+    if (machine && !machine.isLocal) {
+      const mState = getMachineState(machineId);
+      mState.cachedSnapshot = null;
+      mState.cachedPreviews = {};
+      broadcastToMachine(machineId, {
+        type: 'snapshot',
+        machineId,
+        snapshot: null,
+        previews: {},
+        paneActivity: { ...mState.paneActivity },
+        connected: false,
+        archivedPaneIds: archiveManager.getArchived(machineId),
+      });
+    }
     broadcastStatusForMachine(machineId);
   };
 
@@ -1342,7 +1395,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             const client = await machineManager.ensureConnected(targetMachine.id);
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
 
-            const { snapshot, previews } = await fetchSnapshotAndPreviews(targetMachine, client, false);
+            const { snapshot, previews, error } = await fetchSnapshotAndPreviews(
+              targetMachine,
+              client,
+              false,
+            );
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
             const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
               targetMachine.id,
@@ -1359,17 +1416,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               snapshot,
               previews,
               paneActivity: { ...getMachineState(targetMachine.id).paneActivity },
-              connected: client.isConnected(),
+              connected: !error && client.isConnected(),
               archivedPaneIds,
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
-            sendWsJson(ws, {
-              type: 'status',
-              machineId: targetMachine.id,
-              herdrConnected: client.isConnected(),
-              connecting: false,
-              tunnelUrl: tunnelManager.getStatus().url,
-            });
+            sendWsJson(ws, buildStatusPayload(targetMachine.id));
           } catch (err) {
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
             const errMsg = err instanceof Error ? err.message : String(err);
@@ -1407,7 +1458,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         void (async () => {
           try {
             const { machine, client } = await resolveMachineClient(currentMachineId);
-            const { snapshot, previews } = await fetchSnapshotAndPreviews(machine, client, true);
+            const { snapshot, previews, error } = await fetchSnapshotAndPreviews(
+              machine,
+              client,
+              true,
+            );
             if (meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
             const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
               machine.id,
@@ -1419,10 +1474,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               snapshot,
               previews,
               paneActivity: { ...getMachineState(machine.id).paneActivity },
-              connected: client.isConnected(),
+              connected: !error && client.isConnected(),
               archivedPaneIds,
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
+            if (error) {
+              sendWsJson(ws, {
+                type: 'machines',
+                machines: machineManager.listMachines(),
+              });
+              sendWsJson(ws, buildStatusPayload(machine.id));
+            }
           } catch (err) {
             sendWsJson(ws, {
               type: 'error',
@@ -1712,7 +1774,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         version,
         protocol,
         ptyAvailable: ptyManager.isAvailable(),
-        authRequired: authManager.isAuthRequired(),
+        authRequired: authManager.isAuthRequired() && !authManager.isRequestAuthorized(req),
       });
       return;
     }

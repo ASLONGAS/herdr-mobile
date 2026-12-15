@@ -100,6 +100,9 @@ export function NotificationsModal({ open, onClose, push }: NotificationsModalPr
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Notifications"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >

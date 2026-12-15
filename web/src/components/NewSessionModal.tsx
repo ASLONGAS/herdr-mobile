@@ -333,6 +333,9 @@ export function NewSessionModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="New session"
       className="modal-viewport z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
@@ -369,11 +372,12 @@ export function NewSessionModal({
           </button>
         </div>
 
-        {/* Scrollable Sheet Body */}
+        {/* Scrollable Sheet Body + Fixed Sticky Footer */}
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="flex-1 space-y-5 overflow-y-auto px-5 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {/* Step 1: Choose Agent (Primary 2-column grid + expandable More Agents drawer) */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -398,13 +402,13 @@ export function NewSessionModal({
                     key={agent.id}
                     type="button"
                     onClick={() => handleSelectAgent(agent.id)}
-                    className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] ${
+                    className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3 py-2.5 text-left transition-all active:scale-[0.98] ${
                       selected
                         ? theme.activeCardClass
                         : 'border-white/[0.08] bg-[#0c0c10] text-zinc-300 hover:border-white/15 hover:bg-[#131319]'
                     }`}
                   >
-                    <div className="flex w-full items-center justify-between gap-2">
+                    <div className="flex w-full items-center justify-between gap-1.5">
                       <span className="truncate text-[13.5px] font-semibold">
                         {agent.label || theme.displayName}
                       </span>
@@ -418,8 +422,8 @@ export function NewSessionModal({
                         }`}
                       />
                     </div>
-                    <div className="flex w-full items-center justify-between gap-1.5">
-                      <span className="min-w-0 truncate text-[11.5px] opacity-70">
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span className="min-w-0 truncate text-[11px] opacity-70">
                         {agent.description || `${agent.command} CLI`}
                       </span>
                       {agent.installed && (
@@ -436,13 +440,13 @@ export function NewSessionModal({
               <button
                 type="button"
                 onClick={() => handleSelectAgent('shell')}
-                className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] ${
+                className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-3 py-2.5 text-left transition-all active:scale-[0.98] ${
                   isShellSelected
                     ? shellTheme.activeCardClass
                     : 'border-white/[0.08] bg-[#0c0c10] text-zinc-300 hover:border-white/15 hover:bg-[#131319]'
                 }`}
               >
-                <div className="flex w-full items-center justify-between gap-2">
+                <div className="flex w-full items-center justify-between gap-1.5">
                   <span className="truncate text-[13.5px] font-semibold">Shell</span>
                   <span
                     className={`h-2 w-2 shrink-0 rounded-full ${
@@ -450,7 +454,7 @@ export function NewSessionModal({
                     }`}
                   />
                 </div>
-                <span className="truncate text-[11.5px] opacity-70">Plain terminal</span>
+                <span className="truncate text-[11px] opacity-70">Plain terminal</span>
               </button>
             </div>
 
@@ -795,24 +799,27 @@ export function NewSessionModal({
               {error}
             </div>
           )}
+          </div>
 
-          {/* Primary Launch CTA */}
-          <button
-            type="submit"
-            disabled={submitting || !effectiveAgentKind}
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-zinc-100 text-[15px] font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-[0.99] disabled:opacity-50"
-          >
-            {submitting ? (
-              <Loader2 className="h-4.5 w-4.5 animate-spin" />
-            ) : isShellSelected ? (
-              <Terminal className="h-4 w-4" />
-            ) : (
-              <Sparkles className="h-4 w-4" />
-            )}
-            <span className="truncate">
-              {submitting ? 'Launching…' : `Launch ${selectedDisplayName}`}
-            </span>
-          </button>
+          {/* Sticky Footer with Primary Launch CTA */}
+          <div className="shrink-0 border-t border-white/[0.08] bg-[#111114] px-5 py-3 pb-[max(0.9rem,env(safe-area-inset-bottom))]">
+            <button
+              type="submit"
+              disabled={submitting || !effectiveAgentKind}
+              className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-zinc-100 text-[15px] font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-[0.99] disabled:opacity-50"
+            >
+              {submitting ? (
+                <Loader2 className="h-4.5 w-4.5 animate-spin" />
+              ) : isShellSelected ? (
+                <Terminal className="h-4 w-4" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              <span className="truncate">
+                {submitting ? 'Launching…' : `Launch ${selectedDisplayName}`}
+              </span>
+            </button>
+          </div>
         </form>
       </div>
     </div>

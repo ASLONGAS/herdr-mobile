@@ -293,7 +293,7 @@ export function SessionActionSheet({
                 />
                 <button
                   type="submit"
-                  disabled={isBusy || !draftLabel.trim()}
+                  disabled={isBusy}
                   className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3.5 text-xs font-semibold text-zinc-950 transition-all hover:bg-white active:scale-95 disabled:opacity-45 sm:h-10"
                 >
                   {busyAction === 'rename' ? (

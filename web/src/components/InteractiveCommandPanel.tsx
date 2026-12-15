@@ -48,7 +48,10 @@ const TUI_PLACEHOLDER_PROMPT_RE =
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 
 const INTERACTIVE_HEADER_RE =
-  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help$|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b/i;
+  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help(?:\s|$)|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b|^Do\s+you\s+want\s+to\b|^Would\s+you\s+like\s+to\b|^Allow\s+|^Confirm\b|^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool)\b/i;
+
+const PERMISSION_CONFIRM_HEADER_RE =
+  /^(?:Do\s+you\s+want\s+to|Would\s+you\s+like\s+to|Allow\s+|Confirm\b)/i;
 
 const INTERACTIVE_HINT_RE =
   /\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
@@ -59,10 +62,14 @@ const EFFORT_SLIDER_RE =
 const MORE_ITEMS_SCROLL_RE = /^(?:…|\.{3})\s*\+(\d+)\s+(\w+)/i;
 
 const INTERACTIVE_MENU_SIGNAL_RE =
-  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\b(?:press\s+)?esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
 const TERMINAL_STATUS_FOOTER_RE =
-  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~[/\\]|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b/i;
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|^~[/\\]\S*$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~[/\\]|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b/i;
+
+const ASK_USER_TAB_STRIP_RE = /^(?:[←→]\s*)?[☐☑✓]\s+|\bSubmit\s+answers\b/i;
+const LOOKS_LIKE_UNNUMBERED_OPTION_RE =
+  /(?:✓|✔|\[[^\]]+\]|\((?:current|default|recommended|active|anthropic|openai|google|github|copilot|bedrock|vertex)\)|^(?:claude|gpt|o[134]|gemini|deepseek|llama|qwen|mistral|sonnet|opus|haiku|codex)[\s._/-]|^(?:anthropic|openai|google|azure|bedrock|vertex|openrouter|xai|deepseek|groq|ollama|mistral|cohere)\/)/i;
 
 const PICKER_CURSOR_EVIDENCE_RE =
   /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|.*(?:✓|✔|\(current\)|\(default\)|\(recommended\)|\(active\)|\[[^\]]+\]))/i;
@@ -98,6 +105,36 @@ function isShellBootstrap(line: string, brand: string): boolean {
       'i'
     ).test(line)
   );
+}
+
+const PROSE_OR_MARKDOWN_LINE_RE = /^(?:[-*•⏺]\s+|#{1,6}\s+)|[。；：，！？]/;
+
+function isInteractiveHintLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 120 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
+  return INTERACTIVE_HINT_RE.test(trimmed);
+}
+
+function isInteractiveMenuSignalLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length > 140 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
+  return INTERACTIVE_MENU_SIGNAL_RE.test(trimmed);
+}
+
+function hasTrailingIdlePrompt(rawLines: string[], brand: string): boolean {
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const trimmed = rawLines[i].trim();
+    if (
+      !trimmed ||
+      PURE_BORDER_RE.test(trimmed) ||
+      TERMINAL_STATUS_FOOTER_RE.test(trimmed) ||
+      isShellBootstrap(trimmed, brand)
+    ) {
+      continue;
+    }
+    return BARE_PROMPT_RE.test(trimmed) || TUI_PLACEHOLDER_PROMPT_RE.test(trimmed);
+  }
+  return false;
 }
 
 function stripTrailingStatusChrome(rawLines: string[], brand: string): string[] {
@@ -178,6 +215,7 @@ function parseInteractiveMenuItems(lines: string[]): {
 
   const cursorLineIndices = new Set<number>();
   const numberedLineIndices = new Set<number>();
+  const allNumberedOptionNumbers = new Map<number, number>();
   let hasHint = false;
   let hasHeader = false;
   let hasStandaloneScrollDown = false;
@@ -204,26 +242,35 @@ function parseInteractiveMenuItems(lines: string[]): {
       hasHint = true;
       continue;
     }
-    if (INTERACTIVE_HINT_RE.test(line)) {
-      hasHint = true;
+    const isHintLine = isInteractiveHintLine(line);
+    const isHeaderLine = i <= 2 && INTERACTIVE_HEADER_RE.test(line);
+    if (isHintLine) hasHint = true;
+    if (isHeaderLine) hasHeader = true;
+    if (isHintLine || isHeaderLine) {
       continue;
     }
-    if (i <= 2 && INTERACTIVE_HEADER_RE.test(line)) {
-      hasHeader = true;
-      continue;
-    }
+    if (ASK_USER_TAB_STRIP_RE.test(line)) continue;
     if (COMMAND_ECHO_PREFIX_RE.test(line)) continue;
     if (TUI_PLACEHOLDER_PROMPT_RE.test(line)) continue;
-    if (MENU_CURSOR_LINE_RE.test(line)) {
+    const cursorMatch = line.match(MENU_CURSOR_LINE_RE);
+    if (cursorMatch) {
       cursorLineIndices.add(i);
       if (PICKER_CURSOR_EVIDENCE_RE.test(line)) {
         hasPickerCursorEvidence = true;
+      }
+      const cursorNumMatch = cursorMatch[1].match(/^(\d+)\.\s+\S/);
+      if (cursorNumMatch) {
+        allNumberedOptionNumbers.set(i, Number.parseInt(cursorNumMatch[1], 10));
       }
     } else if (NUMBERED_OPTION_RE.test(line)) {
       numberedLineIndices.add(i);
       const scrollMatch = line.match(INLINE_SCROLL_NUMBERED_RE);
       if (scrollMatch?.[1] === '↓') {
         hasInlineScrollDown = true;
+      }
+      const numMatch = line.match(/^(?:[↑↓]\s+)?(\d+)\.\s+/);
+      if (numMatch) {
+        allNumberedOptionNumbers.set(i, Number.parseInt(numMatch[1], 10));
       }
     }
   }
@@ -239,10 +286,12 @@ function parseInteractiveMenuItems(lines: string[]): {
     MORE_ITEMS_SCROLL_RE.test(line) ||
     EFFORT_SLIDER_RE.test(line) ||
     INTERACTIVE_HEADER_RE.test(line) ||
-    INTERACTIVE_HINT_RE.test(line) ||
+    isInteractiveHintLine(line) ||
+    ASK_USER_TAB_STRIP_RE.test(line) ||
     COMMAND_ECHO_PREFIX_RE.test(line) ||
     TUI_PLACEHOLDER_PROMPT_RE.test(line) ||
     TERMINAL_STATUS_FOOTER_RE.test(line) ||
+    /^(?:[-*]\s+|#{1,6}\s+)/.test(line) ||
     /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to filter|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
       line
     ) ||
@@ -253,10 +302,11 @@ function parseInteractiveMenuItems(lines: string[]): {
   );
   const wrappedDescLineIndices = new Set<number>();
 
-  if (hasMenuStructure && numberedLineIndices.size > 0) {
-    const sortedNum = Array.from(numberedLineIndices).sort((a, b) => a - b);
+  if (hasMenuStructure && allNumberedOptionNumbers.size > 0) {
+    const sortedNum = Array.from(allNumberedOptionNumbers.keys()).sort((a, b) => a - b);
     const firstNum = sortedNum[0];
     const lastNum = sortedNum[sortedNum.length - 1];
+    const lastOptionNumber = allNumberedOptionNumbers.get(lastNum) ?? 0;
 
     for (let i = firstNum + 1; i < lastNum; i++) {
       if (optionLineIndices.has(i)) continue;
@@ -270,7 +320,20 @@ function parseInteractiveMenuItems(lines: string[]): {
       if (isMetaOrChrome(trimmed)) {
         break;
       }
-      optionLineIndices.add(i);
+      if (optionLineIndices.has(i)) continue;
+      const hasHintAfter = lines
+        .slice(i + 1)
+        .some((l) => isInteractiveHintLine(l) || EFFORT_SLIDER_RE.test(l.trim()));
+      if (
+        lastOptionNumber < 9 &&
+        hasHint &&
+        hasHintAfter &&
+        !LOOKS_LIKE_UNNUMBERED_OPTION_RE.test(trimmed)
+      ) {
+        wrappedDescLineIndices.add(i);
+      } else {
+        optionLineIndices.add(i);
+      }
     }
   } else if (hasMenuStructure && cursorLineIndices.size > 0) {
     let changed = true;
@@ -340,7 +403,11 @@ function parseInteractiveMenuItems(lines: string[]): {
       });
       continue;
     }
-    if (i <= 2 && INTERACTIVE_HEADER_RE.test(line)) {
+    if (ASK_USER_TAB_STRIP_RE.test(line)) {
+      items.push({ kind: 'subtitle', text: line.replace(/\s{2,}/g, ' · ') });
+      continue;
+    }
+    if (!firstOptionEmitted && (INTERACTIVE_HEADER_RE.test(line) || (line.endsWith('?') && line.length <= 180 && !COMMAND_ECHO_PREFIX_RE.test(line)))) {
       items.push({ kind: 'header', text: line.replace(/\s{2,}/g, ' · ') });
       continue;
     }
@@ -348,7 +415,7 @@ function parseInteractiveMenuItems(lines: string[]): {
       items.push({ kind: 'effort', text: line.replace(/\s{2,}/g, ' ') });
       continue;
     }
-    if (INTERACTIVE_HINT_RE.test(line) || /^Model Name:\s*/i.test(line)) {
+    if (isInteractiveHintLine(line) || /^Model Name:\s*/i.test(line)) {
       items.push({ kind: 'hint', text: line.replace(/\s{2,}/g, ' · ') });
       continue;
     }
@@ -422,7 +489,8 @@ function parseInteractiveMenuItems(lines: string[]): {
     items.push({ kind: 'text', text: line.replace(/\s{3,}/g, '  ') });
   }
 
-  const isInteractive = optionCount > 0 || (hasHint && (hasHeader || cursorLineIndices.size > 0));
+  const isInteractive =
+    optionCount > 0 || (hasHint && (hasHeader || cursorLineIndices.size > 0 || lines.length >= 2));
   return { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey };
 }
 
@@ -432,7 +500,14 @@ function sliceActivePanelFromRaw(
   activeSlashCommand?: ActiveSlashCommand | null
 ): string[] {
   const sanitized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
-  const trimmedLines = stripTrailingStatusChrome(sanitized.split('\n'), brand);
+  const rawLines = sanitized.split('\n');
+  // In auto-detect mode (no explicit active slash command), an agent sitting at its
+  // idle composer prompt (e.g. bare "❯" / "› Ask Codex to do anything") does NOT have
+  // an open interactive modal — never mistake completed chat prose above the prompt!
+  if (!activeSlashCommand && hasTrailingIdlePrompt(rawLines, brand)) {
+    return [];
+  }
+  const trimmedLines = stripTrailingStatusChrome(rawLines, brand);
   if (trimmedLines.length === 0) return [];
 
   const windowStart = Math.max(0, trimmedLines.length - 65);
@@ -442,18 +517,55 @@ function sliceActivePanelFromRaw(
   for (let i = windowLines.length - 1; i >= 0; i--) {
     const t = windowLines[i].replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
     if (INTERACTIVE_HEADER_RE.test(t)) {
-      const cleaned = cleanPanelContentLines(windowLines.slice(i), brand);
+      let startIdx = i;
+      // Permission confirmation lines like "Do you want to proceed?" sit below the tool
+      // title + command preview inside the same divider-bounded box — include that context!
+      if (PERMISSION_CONFIRM_HEADER_RE.test(t)) {
+        for (let k = i - 1; k >= Math.max(0, i - 16); k--) {
+          if (HORIZONTAL_DIVIDER_RE.test(windowLines[k])) {
+            startIdx = k + 1;
+            break;
+          }
+        }
+      }
+      const cleaned = cleanPanelContentLines(windowLines.slice(startIdx), brand);
       if (cleaned.length > 0) return cleaned;
     }
   }
 
   // Rule 2: Horizontal rule divider separating the bottom interactive dialog from scrollback
-  const hasSignalInWindow = windowLines.some((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l.trim()));
+  const hasSignalInWindow = windowLines.some((l) =>
+    isInteractiveMenuSignalLine(
+      l.replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim()
+    )
+  );
   if (hasSignalInWindow || activeSlashCommand) {
     for (let i = windowLines.length - 1; i >= 0; i--) {
       if (!HORIZONTAL_DIVIDER_RE.test(windowLines[i])) continue;
       const below = cleanPanelContentLines(windowLines.slice(i + 1), brand);
-      if (below.length > 0 && (activeSlashCommand || below.some((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l)))) {
+      if (
+        below.length > 0 &&
+        (hasSignalInWindow
+          ? below.some((l) => isInteractiveMenuSignalLine(l))
+          : Boolean(activeSlashCommand))
+      ) {
+        // Skip internal dividers inside a multi-section option dialog (e.g. Claude's AskUserQuestion
+        // divider between "3. Type something." and "4. Chat about this") so we don't chop off the
+        // question and earlier options above the divider!
+        if (hasSignalInWindow) {
+          const firstBelowNum = below[0]?.match(/^(?:(?:❯|›|→|▸|►|●|↑|↓)\s+)?(\d+)\.\s+/);
+          const belowStartsMidList =
+            firstBelowNum !== null && Number.parseInt(firstBelowNum[1], 10) > 1;
+          const belowHasCursor = below.some((l) => MENU_CURSOR_LINE_RE.test(l));
+          const recentAbove = windowLines.slice(Math.max(0, i - 24), i);
+          const aboveHasOptionOrCursor = recentAbove.some((l) => {
+            const unwrapped = l.replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
+            return MENU_CURSOR_LINE_RE.test(unwrapped) || NUMBERED_OPTION_RE.test(unwrapped);
+          });
+          if ((belowStartsMidList || !belowHasCursor) && aboveHasOptionOrCursor) {
+            continue;
+          }
+        }
         return below;
       }
     }
@@ -497,7 +609,7 @@ function sliceActivePanelFromRaw(
 
   // Auto-detect fallback when no header or divider existed
   const cleanedWindow = cleanPanelContentLines(windowLines, brand);
-  const firstSignal = cleanedWindow.findIndex((l) => INTERACTIVE_MENU_SIGNAL_RE.test(l));
+  const firstSignal = cleanedWindow.findIndex((l) => isInteractiveMenuSignalLine(l));
   if (firstSignal === -1) return [];
   return cleanedWindow.slice(Math.max(0, firstSignal - 2)).slice(-24);
 }
@@ -547,12 +659,31 @@ export function extractInteractiveCommandPanel(
   const { items, optionCount, selectedOptionIndex, isInteractive, supportsSessionOnlyKey } =
     parseInteractiveMenuItems(lines);
   if (!isInteractive) return null;
+  // In auto-detect mode, real interactive pickers always highlight an active row with a cursor
+  // (❯/›/→/▸/►/●). Only allow cursorless auto-detect for compact standalone dialogs (like
+  // OpenCode's boxed "Help   esc/enter") that start with an explicit dialog header.
+  if (optionCount > 0 && selectedOptionIndex < 0) return null;
+  if (
+    optionCount === 0 &&
+    (lines.length > 16 || !INTERACTIVE_HEADER_RE.test(lines[0]?.trim() || ''))
+  ) {
+    return null;
+  }
 
-  const inferredTitle = lines.some((l) => /\bmodel\b/i.test(l))
-    ? '/model'
-    : lines.some((l) => /\bhelp\b/i.test(l))
-      ? '/help'
-      : 'Interactive Menu';
+  const inferredTitle = lines.some((l) =>
+    /^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool|Do you want to|Allow\s+|Confirm\b)/i.test(
+      l
+    )
+  )
+    ? 'Approval'
+    : lines.some((l) => ASK_USER_TAB_STRIP_RE.test(l)) ||
+        (optionCount > 0 && items.some((it) => it.kind === 'header' && it.text.endsWith('?')))
+      ? 'Choose an option'
+      : lines.some((l) => /\bmodel\b/i.test(l))
+        ? '/model'
+        : lines.some((l) => /\bhelp\b/i.test(l))
+          ? '/help'
+          : 'Interactive Menu';
 
   return {
     title: inferredTitle,
@@ -782,19 +913,23 @@ export function InteractiveCommandCard({
                     {item.isSelected ? '›' : ''}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="min-w-0 flex-1 text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">
                         {item.label}
                       </span>
-                      {item.isCurrent && (
-                        <span className="rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
-                          current
-                        </span>
-                      )}
-                      {item.isSelected && (
-                        <span className="ml-auto text-[10px] font-medium text-emerald-300/90">
-                          Tap to select
-                        </span>
+                      {(item.isCurrent || item.isSelected) && (
+                        <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                          {item.isCurrent && (
+                            <span className="rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
+                              current
+                            </span>
+                          )}
+                          {item.isSelected && (
+                            <span className="rounded-md bg-emerald-400/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                              Tap to select
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
                     {item.description && (
@@ -833,7 +968,7 @@ export function InteractiveCommandCard({
       )}
 
       {onSendKeys && panel.isInteractive && (
-        <div className="sticky bottom-0 z-10 flex items-center gap-1 overflow-x-auto rounded-b-2xl border-t border-white/[0.08] bg-[#0e1016]/95 px-2.5 py-2 backdrop-blur-md">
+        <div className="sticky bottom-0 z-10 flex flex-wrap items-center gap-1 rounded-b-2xl border-t border-white/[0.08] bg-[#0e1016]/95 px-2 py-1.5 backdrop-blur-md">
           <button
             type="button"
             disabled={sending}

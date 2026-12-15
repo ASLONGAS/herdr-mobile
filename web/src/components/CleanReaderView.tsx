@@ -68,6 +68,7 @@ const COPILOT_TAB_BAR_RE =
   /^Current\s{2,}Sessions(?:\s{2,}Issues|\s{2,}Pull requests|\s{2,}Gists|\b)/i;
 const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
+const SHELL_PROMPT_RE = /^(?:(?:\([^)]+\)\s*)?PS\s+[^>]+>|[❯›$])\s+(.+)$/;
 const TUI_PLACEHOLDER_PROMPT_RE =
   /^[❯›>$]?\s*(?:Type your message|Ask anything[….]+|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
@@ -326,7 +327,7 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
       }
     }
 
-    const promptMatch = cleanTrimmed.match(PROMPT_RE);
+    const promptMatch = cleanTrimmed.match(isAiAgent ? PROMPT_RE : SHELL_PROMPT_RE);
     if (promptMatch) {
       blocks.push({ type: 'prompt', text: promptMatch[1] });
       i++;
@@ -974,7 +975,7 @@ export function CleanReaderView({
       .map((m) => m.text.toLowerCase())
       .join('\n');
     return liveTerminalErrors.filter((errLine) => {
-      const normalized = errLine.replace(/^error\s*:\s*/i, '').trim().toLowerCase();
+      const normalized = errLine.replace(/^(?:[✖✗✘■●!⚠]\s*)?(?:API\s+)?error\s*[:\-]\s*/i, '').trim().toLowerCase();
       return !recentChatText.includes(normalized);
     });
   }, [liveTerminalErrors, hasChat, chat]);
@@ -1015,7 +1016,7 @@ export function CleanReaderView({
     }
     if (
       wasInteractiveRef.current &&
-      (!rawInteractivePanel || (!rawInteractivePanel.waiting && !rawInteractivePanel.isInteractive))
+      (!rawInteractivePanel || rawInteractivePanel.waiting || !rawInteractivePanel.isInteractive)
     ) {
       const timer = window.setTimeout(() => {
         wasInteractiveRef.current = false;

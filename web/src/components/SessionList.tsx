@@ -697,13 +697,13 @@ export function SessionList({
                   Herdr
                 </h1>
                 <div className="flex items-center gap-1.5 text-[10.5px] leading-tight text-zinc-400">
-                  <span className={`inline-block h-1.5 w-1.5 rounded-full ${connectionDotClass}`} />
+                  <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${connectionDotClass}`} />
                   <span className="truncate">{connectionLabel}</span>
                 </div>
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={handleToggleSearch}
@@ -743,14 +743,17 @@ export function SessionList({
               <button
                 type="button"
                 onClick={onOpenTunnel}
-                title="Remote Access & QR"
+                title="Remote Access (DevTunnel)"
                 aria-label="Remote Tunnel"
-                className="relative flex h-9 w-9 items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#111114]/80 text-xs font-medium text-zinc-300 transition-all hover:border-white/15 hover:text-white active:scale-95 sm:w-auto sm:px-2.5"
+                className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                  tunnelActive
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.18)]'
+                    : 'border-white/[0.08] bg-[#111114]/80 text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                }`}
               >
-                <Globe className="h-3.5 w-3.5 text-zinc-400" />
-                <span className="hidden sm:inline">Tunnel</span>
+                <Globe className="h-4 w-4" />
                 {tunnelActive && (
-                  <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.8)] sm:static sm:h-2 sm:w-2" />
+                  <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(16,185,129,0.9)]" />
                 )}
               </button>
 
@@ -935,11 +938,12 @@ export function SessionList({
           )}
 
           {/* Tier 2: Clear Status Filter Strip (visually distinct segmented bar) */}
-          <div
-            role="tablist"
-            aria-label="Session status filters"
-            className="no-scrollbar mt-2 flex items-center gap-1 overflow-x-auto rounded-xl border border-white/[0.06] bg-[#0d0d11]/95 p-1"
-          >
+          <div className="mt-2 flex items-center gap-1.5 rounded-xl border border-white/[0.06] bg-[#0d0d11]/95 p-1">
+            <div
+              role="tablist"
+              aria-label="Session status filters"
+              className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+            >
             {/* All */}
             <button
               type="button"
@@ -1082,36 +1086,39 @@ export function SessionList({
                 )}
               </button>
             )}
+            </div>
 
             {/* Flat Recent vs Grouped by Workspace Toggle */}
             {selectedWorkspaceId === 'all' && workspaces.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setGroupByWorkspace((v) => !v)}
-                aria-pressed={groupByWorkspace}
-                title={
-                  groupByWorkspace
-                    ? 'Grouped by workspace — tap for flat Recent ranking'
-                    : 'Sorted by recent activity — tap to group by workspace'
-                }
-                className={`ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-all active:scale-95 ${
-                  groupByWorkspace
-                    ? 'border-violet-400/35 bg-violet-500/15 text-violet-200'
-                    : 'border-emerald-400/30 bg-emerald-500/12 text-emerald-200 hover:border-emerald-400/45'
-                }`}
-              >
-                {groupByWorkspace ? (
-                  <>
-                    <Layers className="h-3 w-3 shrink-0" />
-                    <span>Grouped</span>
-                  </>
-                ) : (
-                  <>
-                    <Clock className="h-3 w-3 shrink-0" />
-                    <span>Recent</span>
-                  </>
-                )}
-              </button>
+              <div className="shrink-0 border-l border-white/[0.08] pl-1.5">
+                <button
+                  type="button"
+                  onClick={() => setGroupByWorkspace((v) => !v)}
+                  aria-pressed={groupByWorkspace}
+                  title={
+                    groupByWorkspace
+                      ? 'Grouped by workspace — tap for flat Recent ranking'
+                      : 'Sorted by recent activity — tap to group by workspace'
+                  }
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-all active:scale-95 ${
+                    groupByWorkspace
+                      ? 'border-violet-400/35 bg-violet-500/15 text-violet-200'
+                      : 'border-emerald-400/30 bg-emerald-500/12 text-emerald-200 hover:border-emerald-400/45'
+                  }`}
+                >
+                  {groupByWorkspace ? (
+                    <>
+                      <Layers className="h-3 w-3 shrink-0" />
+                      <span>Grouped</span>
+                    </>
+                  ) : (
+                    <>
+                      <Clock className="h-3 w-3 shrink-0" />
+                      <span>Recent</span>
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
         </header>

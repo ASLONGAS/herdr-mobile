@@ -678,6 +678,8 @@ function isCodexSystemWrapper(text: string): boolean {
   return false;
 }
 
+const TRAILING_CITATION_DELIMS_RE = /\s*[”’」』】【\]]{2,}$/;
+
 function stripMarkdownForPreview(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, (m) => {
@@ -688,10 +690,13 @@ function stripMarkdownForPreview(text: string): string {
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~]+/g, '')
+    .replace(/[*~]+/g, '')
+    .replace(/(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])/g, '')
     .replace(/^\s*[-*+>]\s+/gm, '')
     .replace(/[\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
+    .trim()
+    .replace(TRAILING_CITATION_DELIMS_RE, '')
     .trim();
 }
 
@@ -759,7 +764,10 @@ function computeLastPreview(messages: ChatMessage[]): string {
       const cleaned = stripMarkdownForPreview(msg.text);
       if (cleaned) {
         const preview = msg.isError ? formatErrorDisplayText(cleaned) : cleaned;
-        return truncateText(preview, MAX_PREVIEW_CHARS);
+        const truncated = truncateText(preview, MAX_PREVIEW_CHARS);
+        return truncated.endsWith('…')
+          ? truncated.slice(0, -1).replace(TRAILING_CITATION_DELIMS_RE, '').trimEnd() + '…'
+          : truncated;
       }
     }
     if (msg.tools && msg.tools.length > 0) {

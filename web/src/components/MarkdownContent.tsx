@@ -122,19 +122,57 @@ function detectCallout(children: ReactNode): { kind: CalloutKind; rest: ReactNod
   const first = arr[firstIdx];
   if (!isValidElement<{ children?: ReactNode }>(first)) return null;
 
-  const firstText = extractPlainText(first.props.children).trim();
-  const match = firstText.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*\n([\s\S]*))?$/i);
+  const firstChildren = Children.toArray(first.props.children);
+  const firstNonEmptyIdx = firstChildren.findIndex(
+    (c) => typeof c !== 'string' || c.trim().length > 0
+  );
+  if (firstNonEmptyIdx === -1) return null;
+
+  const lead = firstChildren[firstNonEmptyIdx];
+  if (typeof lead !== 'string') return null;
+
+  const match = lead.match(
+    /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)/i
+  );
   if (!match) return null;
 
   const kind = match[1].toUpperCase() as CalloutKind;
-  const trailingText = match[2]?.trim();
+  const remainder = lead.slice(match[0].length);
+  const trailingNodes: ReactNode[] = [];
+
+  if (remainder.length > 0) {
+    trailingNodes.push(remainder);
+  }
+
+  let nextIdx = firstNonEmptyIdx + 1;
+  // remark-breaks converts the newline after [!KIND] into a <br /> separator
+  const nextChild = nextIdx < firstChildren.length ? firstChildren[nextIdx] : null;
+  if (remainder.length === 0 && isValidElement(nextChild) && nextChild.type === 'br') {
+    nextIdx++;
+    const afterBr = nextIdx < firstChildren.length ? firstChildren[nextIdx] : null;
+    if (typeof afterBr === 'string') {
+      const cleaned = afterBr.replace(/^\n/, '');
+      if (cleaned.length > 0) {
+        trailingNodes.push(cleaned);
+      }
+      nextIdx++;
+    }
+  }
+
+  for (let i = nextIdx; i < firstChildren.length; i++) {
+    trailingNodes.push(firstChildren[i]);
+  }
+
+  const hasInlineContent = trailingNodes.some(
+    (n) => typeof n !== 'string' || n.trim().length > 0
+  );
   const remaining = arr.slice(firstIdx + 1);
 
   return {
     kind,
     rest: (
       <>
-        {trailingText && <p className="min-w-0">{trailingText}</p>}
+        {hasInlineContent && <p className="min-w-0 leading-[1.65]">{trailingNodes}</p>}
         {remaining}
       </>
     ),
@@ -217,7 +255,7 @@ function CodeBlockCard({
 }
 
 const MARKDOWN_COMPONENTS: Components = {
-  pre({ children }) {
+  pre({ node: _node, children }) {
     const childArray = Children.toArray(children);
     const codeChild = childArray.find((c) => isValidElement(c));
     let lang = '';
@@ -241,10 +279,10 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  code({ children, ...props }: ComponentPropsWithoutRef<'code'>) {
+  code({ node: _node, className, children, ...props }) {
     return (
       <code
-        className="rounded-md border border-white/[0.08] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[0.87em] text-zinc-100 break-words [overflow-wrap:anywhere]"
+        className={`rounded-md border border-white/[0.08] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[0.87em] text-zinc-100 break-words [overflow-wrap:anywhere]${className ? ` ${className}` : ''}`}
         {...props}
       >
         {children}
@@ -252,42 +290,42 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  h1({ children }) {
+  h1({ node: _node, children }) {
     return (
       <h1 className="mt-4 text-[18px] font-semibold tracking-tight text-zinc-50 first:mt-0">
         {children}
       </h1>
     );
   },
-  h2({ children }) {
+  h2({ node: _node, children }) {
     return (
       <h2 className="mt-3.5 text-[16px] font-semibold tracking-tight text-zinc-100 first:mt-0">
         {children}
       </h2>
     );
   },
-  h3({ children }) {
+  h3({ node: _node, children }) {
     return (
       <h3 className="mt-3 text-[15px] font-semibold text-zinc-100 first:mt-0">
         {children}
       </h3>
     );
   },
-  h4({ children }) {
+  h4({ node: _node, children }) {
     return (
       <h4 className="mt-2.5 text-[14px] font-semibold text-zinc-200 first:mt-0">
         {children}
       </h4>
     );
   },
-  h5({ children }) {
+  h5({ node: _node, children }) {
     return (
       <h5 className="mt-2 text-[13.5px] font-semibold text-zinc-300 first:mt-0">
         {children}
       </h5>
     );
   },
-  h6({ children }) {
+  h6({ node: _node, children }) {
     return (
       <h6 className="mt-2 text-[13px] font-semibold text-zinc-400 uppercase tracking-wide first:mt-0">
         {children}
@@ -295,11 +333,18 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  p({ children }) {
+  p({ node: _node, children }) {
     return <p className="min-w-0 leading-[1.65]">{children}</p>;
   },
 
-  a({ href, children, ...props }) {
+  a({ node: _node, href, children, ...props }) {
+    if (!href || /^\s*javascript:/i.test(href)) {
+      return (
+        <span className="text-zinc-300 underline decoration-zinc-600/60">
+          {children}
+        </span>
+      );
+    }
     return (
       <a
         href={href}
@@ -313,23 +358,23 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  strong({ children }) {
+  strong({ node: _node, children }) {
     return <strong className="font-semibold text-zinc-50">{children}</strong>;
   },
 
-  em({ children }) {
+  em({ node: _node, children }) {
     return <em className="italic text-zinc-200">{children}</em>;
   },
 
-  del({ children }) {
+  del({ node: _node, children }) {
     return <del className="text-zinc-400 line-through">{children}</del>;
   },
 
-  hr() {
+  hr({ node: _node }) {
     return <hr className="my-3 border-white/[0.08]" />;
   },
 
-  blockquote({ children }) {
+  blockquote({ node: _node, children }) {
     const callout = detectCallout(children);
     if (callout) {
       const style = CALLOUT_STYLES[callout.kind];
@@ -354,7 +399,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  ul({ className, children, ...props }) {
+  ul({ node: _node, className, children, ...props }) {
     return (
       <ul
         className={`min-w-0 list-disc space-y-1.5 pl-5 marker:text-zinc-500 ${className ?? ''}`}
@@ -365,7 +410,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  ol({ start, className, children, ...props }) {
+  ol({ node: _node, start, className, children, ...props }) {
     return (
       <ol
         start={start}
@@ -377,7 +422,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  li({ className, children, ...props }) {
+  li({ node: _node, className, children, ...props }) {
     return (
       <li className={`min-w-0 pl-0.5 [&>p]:my-0.5 [&>ul]:mt-1.5 [&>ol]:mt-1.5 ${className ?? ''}`} {...props}>
         {children}
@@ -385,7 +430,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  table({ children }) {
+  table({ node: _node, children }) {
     return (
       <div className="my-2.5 max-w-full overflow-x-auto rounded-xl border border-white/[0.08] bg-[#0e0e13]">
         <table className="w-full border-collapse text-left text-[13px]">{children}</table>
@@ -393,19 +438,19 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  thead({ children }) {
+  thead({ node: _node, children }) {
     return <thead className="border-b border-white/[0.08] bg-white/[0.03]">{children}</thead>;
   },
 
-  tbody({ children }) {
+  tbody({ node: _node, children }) {
     return <tbody className="divide-y divide-white/[0.06]">{children}</tbody>;
   },
 
-  tr({ children }) {
+  tr({ node: _node, children }) {
     return <tr className="hover:bg-white/[0.02]">{children}</tr>;
   },
 
-  th({ style, children }) {
+  th({ node: _node, style, children }) {
     return (
       <th
         style={style}
@@ -416,7 +461,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  td({ style, children }) {
+  td({ node: _node, style, children }) {
     return (
       <td style={style} className="px-3 py-2 text-zinc-300">
         {children}
@@ -424,7 +469,7 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
 
-  img({ src, alt }) {
+  img({ node: _node, src, alt }) {
     if (!src) return null;
     return (
       <img

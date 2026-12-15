@@ -89,7 +89,11 @@ function normalizePosixPath(raw: string): string {
 }
 
 function toSummary(entry: MachineEntry): MachineSummary {
-  const liveConnected = entry.client ? entry.client.isConnected() : entry.connected;
+  const liveConnected = entry.error
+    ? false
+    : entry.client
+      ? entry.client.isConnected()
+      : entry.connected;
   return {
     id: entry.id,
     label: entry.label,
@@ -323,7 +327,16 @@ export class MachineManager extends EventEmitter {
     };
     const onDisconnected = (err?: Error) => {
       if (this.closed) return;
+      const wasConnected = entry.connected;
       entry.connected = false;
+      const errMsg = err?.message?.trim();
+      if (wasConnected || errMsg || (!entry.isLocal && !entry.error)) {
+        entry.error =
+          errMsg ||
+          (entry.isLocal
+            ? 'Disconnected from Herdr daemon'
+            : 'Disconnected from remote Herdr daemon');
+      }
       this.emit('machine-disconnected', entry.id, err);
       this.emit('machines', this.listMachines());
     };

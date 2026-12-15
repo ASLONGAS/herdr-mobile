@@ -59,7 +59,7 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open || !mutating) return;
+    if (!open || (!mutating && !status?.installing)) return;
     const timer = window.setInterval(() => {
       void api
         .getTunnel()
@@ -72,7 +72,7 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
         });
     }, 600);
     return () => window.clearInterval(timer);
-  }, [open, mutating, onStatusChange]);
+  }, [open, mutating, status?.installing, onStatusChange]);
 
   if (!open) return null;
 
@@ -119,6 +119,9 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Remote access"
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
@@ -248,7 +251,7 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
                   <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
                   <div className="min-w-0 flex-1">
                     <p className="font-medium text-violet-100">Installing DevTunnels CLI (first-time setup)</p>
-                    <p className="mt-0.5 truncate text-[11px] text-violet-200/80">
+                    <p className="mt-0.5 break-words text-[11px] leading-snug text-violet-200/80">
                       {status.installMessage || 'Downloading official Microsoft Dev Tunnels CLI...'}
                     </p>
                   </div>
@@ -346,7 +349,7 @@ export function TunnelModal({ open, onClose, onStatusChange }: TunnelModalProps)
                   <button
                     type="button"
                     onClick={() => void handleStart()}
-                    disabled={mutating}
+                    disabled={mutating || Boolean(status?.installing)}
                     className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 text-sm font-semibold text-zinc-950 transition-all hover:bg-white active:scale-[0.99] disabled:opacity-50"
                   >
                     {mutating ? (

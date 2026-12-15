@@ -41,24 +41,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
 
-  if (res.status === 401) {
-    onUnauthorized?.();
-    throw new ApiError('Authentication required', 401);
-  }
-
   const contentType = res.headers.get('content-type') ?? '';
   const data = contentType.includes('application/json')
     ? await res.json().catch(() => ({}))
     : await res.text().catch(() => '');
 
   if (!res.ok) {
-    const message =
-      typeof data === 'object' && data && 'error' in data && typeof data.error === 'string'
+    const serverMessage =
+      typeof data === 'object' && data && 'error' in data && typeof data.error === 'string' && data.error
         ? data.error
-        : typeof data === 'object' && data && 'message' in data && typeof data.message === 'string'
+        : typeof data === 'object' && data && 'message' in data && typeof data.message === 'string' && data.message
           ? data.message
-          : `Request failed (${res.status})`;
-    throw new ApiError(message, res.status);
+          : null;
+
+    if (res.status === 401) {
+      if (!path.startsWith('/api/auth/login')) {
+        onUnauthorized?.();
+      }
+      throw new ApiError(serverMessage ?? 'Authentication required', 401);
+    }
+
+    throw new ApiError(serverMessage ?? `Request failed (${res.status})`, res.status);
   }
 
   return data as T;

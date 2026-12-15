@@ -86,6 +86,7 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
   failStartAgentWith: Error | null = null;
   failRenameTabWith: Error | null = null;
   failListAgentManifestsWith: Error | null = null;
+  failGetSnapshotWith: Error | null = null;
   agentManifests: AgentManifestEntry[] | null = null;
 
   snapshot: HerdrSnapshot = {
@@ -138,6 +139,9 @@ class MockHerdrClient extends EventEmitter implements IHerdrClient {
 
   async getSnapshot(): Promise<HerdrSnapshot> {
     this.calls.push({ method: 'getSnapshot', args: [] });
+    if (this.failGetSnapshotWith) {
+      throw this.failGetSnapshotWith;
+    }
     return structuredClone(this.snapshot);
   }
 
@@ -405,6 +409,76 @@ describe('herdr-web server authentication', () => {
           }),
         /401/,
       );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('returns authRequired: false on authenticated GET /api/health and 401 Invalid token on bad login', async () => {
+    const mock = new MockHerdrClient();
+    const token = 'health-check-token-456';
+    const app = createTestAppServer({
+      port: 0,
+      token,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // Unauthenticated GET /api/health reports authRequired: true
+      const unauthHealthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(unauthHealthRes.status, 200);
+      const unauthHealth = (await unauthHealthRes.json()) as Record<string, unknown>;
+      assert.equal(unauthHealth.ok, true);
+      assert.equal(unauthHealth.authRequired, true);
+
+      // Invalid login token returns 401 with { error: 'Invalid token' }
+      const badLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'wrong-token' }),
+      });
+      assert.equal(badLoginRes.status, 401);
+      assert.deepEqual(await badLoginRes.json(), { error: 'Invalid token' });
+
+      // Invalid Bearer header still reports authRequired: true on GET /api/health
+      const badBearerHealthRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      assert.equal(badBearerHealthRes.status, 200);
+      const badBearerHealth = (await badBearerHealthRes.json()) as Record<string, unknown>;
+      assert.equal(badBearerHealth.authRequired, true);
+
+      // Valid Bearer token reports authRequired: false on GET /api/health
+      const bearerHealthRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(bearerHealthRes.status, 200);
+      const bearerHealth = (await bearerHealthRes.json()) as Record<string, unknown>;
+      assert.equal(bearerHealth.ok, true);
+      assert.equal(bearerHealth.authRequired, false);
+
+      // Valid POST /api/auth/login HttpOnly cookie reports authRequired: false on GET /api/health
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      assert.equal(loginRes.status, 200);
+      const setCookie = loginRes.headers.get('set-cookie') ?? '';
+      assert.match(setCookie, /HttpOnly/i);
+      const cookiePair = setCookie.split(';')[0];
+
+      const cookieHealthRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(cookieHealthRes.status, 200);
+      const cookieHealth = (await cookieHealthRes.json()) as Record<string, unknown>;
+      assert.equal(cookieHealth.ok, true);
+      assert.equal(cookieHealth.authRequired, false);
     } finally {
       await app.close();
     }
@@ -2341,6 +2415,123 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
       await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it('preserves SNAKE_CASE underscores, strips markdown emphasis, and removes trailing CJK citation delimiters in previews', async () => {
+    clearTranscriptCaches();
+
+    // 1. Direct transcript preview computation (computeLastPreview + stripMarkdownForPreview)
+    const directText =
+      'Fixed *bold* and _italic_ errors in UNEXPECTED_EOF_WHILE_READING and CHUNK_CACHE_SIZE”】【';
+    const parsedDirect = parseClaudeJsonlContent(
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-preview-1',
+        message: { id: 'm-preview-1', content: [{ type: 'text', text: directText }] },
+      }),
+      'sess-preview-direct',
+      1_700_000_000_000,
+    );
+    assert.equal(
+      parsedDirect.transcript.lastPreview,
+      'Fixed bold and italic errors in UNEXPECTED_EOF_WHILE_READING and CHUNK_CACHE_SIZE',
+    );
+
+    // 2. Post-truncation CJK citation delimiter cleanup right before ellipsis
+    const prefix = 'Handling UNEXPECTED_EOF_WHILE_READING with CHUNK_CACHE_SIZE ';
+    const padded = `${prefix}${'x'.repeat(116 - prefix.length)}”】【trailing text past 120 chars`;
+    const parsedTruncated = parseClaudeJsonlContent(
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-preview-2',
+        message: { id: 'm-preview-2', content: [{ type: 'text', text: padded }] },
+      }),
+      'sess-preview-trunc',
+      1_700_000_000_100,
+    );
+    assert.ok(parsedTruncated.transcript.lastPreview.endsWith('…'));
+    assert.ok(parsedTruncated.transcript.lastPreview.includes('UNEXPECTED_EOF_WHILE_READING'));
+    assert.ok(parsedTruncated.transcript.lastPreview.includes('CHUNK_CACHE_SIZE'));
+    assert.doesNotMatch(parsedTruncated.transcript.lastPreview, /[”’」』】【\]]+…$/);
+
+    // 3. End-to-end readPaneTranscript and GET /api/snapshot previews (transcript + raw fallback)
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-preview-cleanup-'));
+    const claudeProjectsDir = path.join(tmpRoot, 'claude-projects');
+    const fakeCwd = 'Q:\\src\\PreviewProject';
+    const projectDir = path.join(claudeProjectsDir, encodeClaudeProjectDir(fakeCwd));
+    await fs.promises.mkdir(projectDir, { recursive: true });
+
+    try {
+      const jsonl =
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-preview-3',
+          timestamp: '2026-12-11T10:00:00Z',
+          message: {
+            id: 'm-preview-3',
+            content: [
+              {
+                type: 'text',
+                text: 'Check *bold* _italic_ UNEXPECTED_EOF_WHILE_READING and CHUNK_CACHE_SIZE”】【',
+              },
+            ],
+          },
+        }) + '\n';
+      await fs.promises.writeFile(path.join(projectDir, 'sess-preview.jsonl'), jsonl);
+
+      const pane = {
+        id: 'pane-agent',
+        workspace_id: 'ws-1',
+        tab_id: 'tab-1',
+        title: 'Claude',
+        agent: 'claude',
+        cwd: fakeCwd,
+        agent_session: {
+          agent: 'claude',
+          kind: 'id',
+          source: 'herdr',
+          value: 'sess-preview',
+        },
+      };
+      const chat = await readPaneTranscript(pane, { claudeProjectsDir });
+      assert.ok(chat);
+      assert.equal(
+        chat.lastPreview,
+        'Check bold italic UNEXPECTED_EOF_WHILE_READING and CHUNK_CACHE_SIZE',
+      );
+
+      const mock = new MockHerdrClient();
+      mock.snapshot.panes[0] = pane;
+      mock.paneContent['pane-shell'] = {
+        ansi: 'Seen UNEXPECTED_EOF_WHILE_READING with CHUNK_CACHE_SIZE”】【',
+        clean: 'Seen UNEXPECTED_EOF_WHILE_READING with CHUNK_CACHE_SIZE”】【',
+      };
+
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        transcriptReaderOptions: { claudeProjectsDir },
+      });
+      const { port } = await app.start();
+      try {
+        const snapRes = await fetch(`http://127.0.0.1:${port}/api/snapshot`);
+        assert.equal(snapRes.status, 200);
+        const snapBody = (await snapRes.json()) as { previews: Record<string, string> };
+        assert.equal(
+          snapBody.previews['pane-agent'],
+          'Check bold italic UNEXPECTED_EOF_WHILE_READING and CHUNK_CACHE_SIZE',
+        );
+        assert.equal(
+          snapBody.previews['pane-shell'],
+          'Seen UNEXPECTED_EOF_WHILE_READING with CHUNK_CACHE_SIZE',
+        );
+      } finally {
+        await app.close();
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });
 
 describe('1-tap session creation and folder picker APIs', () => {
@@ -2815,6 +3006,151 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
       client.stopEventStream();
     } finally {
       await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+    }
+  });
+
+  it('clears stale cached snapshot and surfaces error when remote machine disconnects at runtime', async () => {
+    const localMock = makeSamePaneIdMock('LocalWork', 'Q:\\src\\local-proj', 'LOCAL_OUTPUT_V1');
+    const gpuMock = makeSamePaneIdMock('GpuWork', '/home/ubuntu/workspace', 'GPU_OUTPUT_V1');
+
+    const machineManager = new MachineManager({
+      localClient: localMock,
+      discoverMachines: false,
+      machines: [
+        {
+          id: 'gpu',
+          label: 'gpu',
+          target: 'gpu',
+          session: 'default',
+          client: gpuMock,
+        },
+      ],
+    });
+
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: localMock,
+      machineManager,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let ws: WebSocket | null = null;
+
+    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+      const start = Date.now();
+      while (!fn()) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`Condition not met within ${timeoutMs}ms`);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // 1. Fetch initial snapshot for gpu while connected
+      const initialMachinesRes = await fetch(`${baseUrl}/api/machines`);
+      assert.equal(initialMachinesRes.status, 200);
+      const initialMachinesBody = (await initialMachinesRes.json()) as {
+        machines: Array<{ id: string; connected: boolean; error: string | null }>;
+      };
+      const initialGpu = initialMachinesBody.machines.find((m) => m.id === 'gpu');
+      assert.ok(initialGpu);
+      assert.equal(initialGpu.connected, true);
+      assert.equal(initialGpu.error, null);
+
+      const initialSnapRes = await fetch(`${baseUrl}/api/snapshot?machine=gpu`);
+      assert.equal(initialSnapRes.status, 200);
+      const initialSnapBody = (await initialSnapRes.json()) as {
+        snapshot: HerdrSnapshot;
+        previews: Record<string, string>;
+      };
+      assert.equal(initialSnapBody.snapshot.panes.length, 1);
+      assert.equal(initialSnapBody.previews['w1:p1'], 'GPU_OUTPUT_V1');
+
+      // Also attach a /ws/herdr client viewing gpu to verify live disconnect broadcast
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const received: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        received.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      ws.send(JSON.stringify({ type: 'select_machine', machineId: 'gpu' }));
+      await waitUntil(() =>
+        received.some(
+          (m) => m.type === 'snapshot' && m.machineId === 'gpu' && m.connected === true && m.snapshot !== null,
+        ),
+      );
+
+      // 2. Simulate runtime disconnect on gpu remote client
+      received.length = 0;
+      const disconnectErr = new Error('SSH tunnel dropped');
+      gpuMock.connected = false;
+      gpuMock.failGetSnapshotWith = disconnectErr;
+      gpuMock.emit('disconnected', disconnectErr);
+
+      // 3. WS client receives cleared snapshot (snapshot: null, connected: false) and error status
+      await waitUntil(
+        () =>
+          received.some(
+            (m) =>
+              m.type === 'snapshot' &&
+              m.machineId === 'gpu' &&
+              m.snapshot === null &&
+              m.connected === false,
+          ) &&
+          received.some(
+            (m) =>
+              m.type === 'status' &&
+              m.machineId === 'gpu' &&
+              m.herdrConnected === false &&
+              m.error === 'SSH tunnel dropped',
+          ),
+      );
+
+      // 4. GET /api/machines shows gpu disconnected with error populated (local stays connected)
+      const afterMachinesRes = await fetch(`${baseUrl}/api/machines`);
+      assert.equal(afterMachinesRes.status, 200);
+      const afterMachinesBody = (await afterMachinesRes.json()) as {
+        machines: Array<{ id: string; connected: boolean; error: string | null }>;
+      };
+      const localAfter = afterMachinesBody.machines.find((m) => m.id === 'local');
+      const gpuAfter = afterMachinesBody.machines.find((m) => m.id === 'gpu');
+      assert.equal(localAfter?.connected, true);
+      assert.equal(gpuAfter?.connected, false);
+      assert.equal(gpuAfter?.error, 'SSH tunnel dropped');
+
+      // 5. GET /api/snapshot?machine=gpu does NOT return stale cached panes; surfaces error
+      const failedSnapRes = await fetch(`${baseUrl}/api/snapshot?machine=gpu`);
+      assert.ok(failedSnapRes.status >= 500);
+      const failedSnapBody = (await failedSnapRes.json()) as {
+        snapshot?: unknown;
+        previews?: unknown;
+        error?: string;
+      };
+      assert.equal(failedSnapBody.snapshot, undefined);
+      assert.equal(failedSnapBody.previews, undefined);
+      assert.equal(failedSnapBody.error, 'SSH tunnel dropped');
+
+      // 6. WS refresh_snapshot also returns snapshot: null & connected: false (no stale panes)
+      received.length = 0;
+      ws.send(JSON.stringify({ type: 'refresh_snapshot' }));
+      await waitUntil(() =>
+        received.some(
+          (m) =>
+            m.type === 'snapshot' &&
+            m.machineId === 'gpu' &&
+            m.snapshot === null &&
+            m.connected === false,
+        ),
+      );
+    } finally {
+      ws?.close();
+      await app.close();
     }
   });
 });

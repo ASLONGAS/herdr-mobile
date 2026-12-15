@@ -397,7 +397,10 @@ function writeClaudeSession(claudeProjectsDir, cwd, sessionId, lines) {
   return filePath;
 }
 
-async function startIsolatedServer(tmpDir, { herdrClient, machines, transcriptReaderOptions, agentStartDelayMs = 5 }) {
+async function startIsolatedServer(
+  tmpDir,
+  { herdrClient, machines, transcriptReaderOptions, agentStartDelayMs = 5, token },
+) {
   clearTranscriptCaches();
   const pushConfigPath = path.join(tmpDir, 'push.json');
   const archiveConfigPath = path.join(tmpDir, 'archived.json');
@@ -409,6 +412,7 @@ async function startIsolatedServer(tmpDir, { herdrClient, machines, transcriptRe
   const app = createAppServer({
     host: '127.0.0.1',
     port: 0,
+    token,
     herdrClient,
     machines,
     pushManager,
@@ -2731,6 +2735,682 @@ async function runSuite11(browser) {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 12: Auth Gate, Interactive Panel Edge Cases, Composer/Markdown/Error Regressions & Layout/ARIA
+// ---------------------------------------------------------------------------
+async function runSuite12(browser) {
+  const tmpDir = makeTempDir('suite12');
+  let authApp = null;
+  let authCtx = null;
+  let mainApp = null;
+  let mobileCtx = null;
+  let seCtx = null;
+  let desktopCtx = null;
+
+  try {
+    // -----------------------------------------------------------------------
+    // 1. Token Auth Gate login + wrong token message + reload persistence
+    // -----------------------------------------------------------------------
+    {
+      const authTmpDir = ensureDir(path.join(tmpDir, 'auth-server'));
+      const authRepoCwd = ensureDir(path.join(authTmpDir, 'auth-repo'));
+      const authSnapshot = {
+        version: '0.9.5',
+        protocol: 22,
+        focused_workspace_id: 'ws-auth',
+        focused_tab_id: 't-auth',
+        focused_pane_id: 'p-auth',
+        workspaces: [
+          { workspace_id: 'ws-auth', number: 1, label: 'Secured', focused: true, pane_count: 1, tab_count: 1 },
+        ],
+        tabs: [
+          { tab_id: 't-auth', workspace_id: 'ws-auth', number: 1, label: 'Auth Verified Session', focused: true, pane_count: 1 },
+        ],
+        panes: [
+          {
+            pane_id: 'p-auth',
+            workspace_id: 'ws-auth',
+            tab_id: 't-auth',
+            focused: true,
+            cwd: authRepoCwd,
+            agent: 'claude',
+            agent_status: 'idle',
+            revision: 1,
+          },
+        ],
+        agents: [{ pane_id: 'p-auth', kind: 'claude', status: 'idle' }],
+      };
+
+      const authClient = new MockHerdrClient(authSnapshot, {
+        'p-auth': { ansi: '', clean: '' },
+      });
+      const authSrv = await startIsolatedServer(authTmpDir, {
+        herdrClient: authClient,
+        token: 'secret-e2e-token',
+      });
+      authApp = authSrv.app;
+
+      authCtx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+      const authPage = await authCtx.newPage();
+      await authPage.goto(authSrv.baseUrl, { waitUntil: 'networkidle' });
+
+      // AuthGate must render before login
+      await authPage.locator('h1', { hasText: 'Unlock Herdr' }).waitFor({ state: 'visible' });
+      const tokenInput = authPage.locator('input[placeholder="Access token"]');
+      const continueBtn = authPage.locator('button[type="submit"]', { hasText: 'Continue' });
+      await tokenInput.waitFor({ state: 'visible' });
+
+      // Wrong token must display "Invalid token" (NOT "Authentication required")
+      await tokenInput.fill('bad-token');
+      await continueBtn.click();
+      await waitFor(
+        async () => {
+          const errEl = authPage.locator('form p');
+          if ((await errEl.count()) === 0) return false;
+          const text = (await errEl.first().innerText()).trim();
+          return text.length > 0;
+        },
+        { label: 'AuthGate error message displayed for bad token' },
+      );
+      const errText = (await authPage.locator('form p').first().innerText()).trim();
+      assert.ok(
+        errText.includes('Invalid token'),
+        `Expected "Invalid token" error message, got "${errText}"`,
+      );
+      assert.ok(
+        !errText.includes('Authentication required'),
+        `Expected wrong token not to show "Authentication required", got "${errText}"`,
+      );
+
+      // Valid token logs in and shows Home session list
+      await tokenInput.fill('secret-e2e-token');
+      await continueBtn.click();
+      const authSessionCard = authPage.locator('aside [role="button"]', {
+        hasText: 'Auth Verified Session',
+      });
+      await authSessionCard.waitFor({ state: 'visible', timeout: 8000 });
+
+      // Reload MUST persist auth cookie and stay on Home (not bounce back to AuthGate)
+      await authPage.reload({ waitUntil: 'networkidle' });
+      await authSessionCard.waitFor({ state: 'visible', timeout: 8000 });
+      assert.equal(
+        await authPage.locator('h1', { hasText: 'Unlock Herdr' }).count(),
+        0,
+        'Reload bounced back to AuthGate instead of persisting session cookie',
+      );
+
+      await assertNoHorizontalOverflow(authPage, MOBILE_VIEWPORT.width);
+      // Only expected 401 network console errors are allowed in the AuthGate test
+      const unexpectedAuthErrors = authCtx.errors.filter(
+        (e) => !/status of 401/i.test(e),
+      );
+      assert.equal(
+        unexpectedAuthErrors.length,
+        0,
+        `Unexpected console/page errors during AuthGate test:\n  - ${unexpectedAuthErrors.join('\n  - ')}`,
+      );
+
+      await authCtx.context.close();
+      authCtx = null;
+      await authApp.close();
+      authApp = null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Setup main isolated server for Parts 2, 3, and 4
+    // -----------------------------------------------------------------------
+    const mainTmpDir = ensureDir(path.join(tmpDir, 'main-server'));
+    const claudeProjectsDir = ensureDir(path.join(mainTmpDir, 'claude-projects'));
+    const cwdClaude = ensureDir(path.join(mainTmpDir, 'repos', 'core-service'));
+    const cwdMenu = ensureDir(path.join(mainTmpDir, 'repos', 'menu-sandbox'));
+    const cwdShell = ensureDir(path.join(mainTmpDir, 'repos', 'infra-tools'));
+
+    const nowIso = new Date().toISOString();
+    const calloutAndLinkMd = [
+      '> [!WARNING]',
+      '> Watch **bold** and `code`',
+      '',
+      'Do not click [bad](javascript:alert(1)) links.',
+    ].join('\n');
+
+    writeClaudeSession(claudeProjectsDir, cwdClaude, 'sess-s12-claude', [
+      {
+        type: 'user',
+        uuid: 'u-s12-1',
+        timestamp: nowIso,
+        message: { content: 'Check callout rendering and deprecation notice' },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-s12-1',
+        timestamp: nowIso,
+        message: {
+          id: 'm-s12-md',
+          content: [{ type: 'text', text: calloutAndLinkMd }],
+        },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-s12-2',
+        timestamp: nowIso,
+        isApiErrorMessage: true,
+        message: {
+          id: 'm-s12-err',
+          content: [{ type: 'text', text: 'Model deprecated' }],
+        },
+      },
+    ]);
+
+    const mainSnapshot = {
+      version: '0.9.5',
+      protocol: 22,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-menu',
+      focused_pane_id: 'p-menu',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Core', focused: true, pane_count: 2, tab_count: 2 },
+        { workspace_id: 'ws-2', number: 2, label: 'Infra', focused: false, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-menu', workspace_id: 'ws-1', number: 1, label: 'Interactive Sandbox', focused: true, pane_count: 1 },
+        { tab_id: 't-claude', workspace_id: 'ws-1', number: 2, label: 'Claude Diagnostics', focused: false, pane_count: 1 },
+        { tab_id: 't-shell', workspace_id: 'ws-2', number: 1, label: 'Shell Runner', focused: false, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-menu',
+          workspace_id: 'ws-1',
+          tab_id: 't-menu',
+          focused: true,
+          cwd: cwdMenu,
+          agent: 'pi',
+          terminal_title_stripped: 'π - menu-sandbox',
+          agent_status: 'idle',
+          revision: 1,
+        },
+        {
+          pane_id: 'p-claude',
+          workspace_id: 'ws-1',
+          tab_id: 't-claude',
+          focused: false,
+          cwd: cwdClaude,
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: { agent: 'claude', kind: 'id', value: 'sess-s12-claude' },
+          revision: 1,
+        },
+        {
+          pane_id: 'p-shell',
+          workspace_id: 'ws-2',
+          tab_id: 't-shell',
+          focused: false,
+          cwd: cwdShell,
+          terminal_title_stripped: 'bash',
+          agent_status: 'idle',
+          revision: 1,
+        },
+      ],
+      agents: [
+        { pane_id: 'p-menu', kind: 'pi', status: 'idle' },
+        { pane_id: 'p-claude', kind: 'claude', status: 'idle' },
+      ],
+    };
+
+    const baselineMenuClean = 'pi v0.73.1\nReady for commands';
+    const shellStdout = [
+      '> my-app@1.0.0 start',
+      'Server listening on http://localhost:3000',
+    ].join('\n');
+
+    const mainClient = new MockHerdrClient(mainSnapshot, {
+      'p-menu': { ansi: baselineMenuClean, clean: baselineMenuClean },
+      'p-claude': {
+        ansi: '✗ API Error: Model deprecated',
+        clean: '✗ API Error: Model deprecated',
+      },
+      'p-shell': { ansi: shellStdout, clean: shellStdout },
+    });
+
+    const origPromptAgent = mainClient.promptAgent.bind(mainClient);
+    mainClient.promptAgent = async (paneId, text) => {
+      await origPromptAgent(paneId, text);
+      if (paneId === 'p-menu' && text.trim() === '/model') {
+        const altMenu = [
+          'Select model',
+          '❯ 1. Model Alpha ✔',
+          '  2. Model Beta',
+          'Enter to select · Esc to cancel',
+        ].join('\n');
+        mainClient.paneContent[paneId] = { ansi: altMenu, clean: altMenu };
+      }
+    };
+
+    const mainSrv = await startIsolatedServer(mainTmpDir, {
+      herdrClient: mainClient,
+      transcriptReaderOptions: { claudeProjectsDir },
+    });
+    mainApp = mainSrv.app;
+
+    // -----------------------------------------------------------------------
+    // 2. Interactive Command Panel edge cases + Claude AskUserQuestion & Permission Prompt
+    // -----------------------------------------------------------------------
+    mobileCtx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    await mobileCtx.context.addInitScript(() => {
+      const state = { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, scale: 1 };
+      const listeners = { resize: new Set(), scroll: new Set() };
+      const mockVV = {
+        get width() { return state.width; },
+        get height() { return state.height; },
+        get offsetTop() { return state.offsetTop; },
+        get offsetLeft() { return state.offsetLeft; },
+        get pageTop() { return state.offsetTop; },
+        get pageLeft() { return state.offsetLeft; },
+        get scale() { return state.scale; },
+        addEventListener(type, fn) { listeners[type]?.add(fn); },
+        removeEventListener(type, fn) { listeners[type]?.delete(fn); },
+      };
+      Object.defineProperty(window, 'visualViewport', {
+        configurable: true,
+        get: () => mockVV,
+      });
+      window.__setMockVV = (height, offsetTop = 0, emit = true) => {
+        state.height = height;
+        state.offsetTop = offsetTop;
+        if (emit) {
+          for (const fn of listeners.resize) fn(new Event('resize'));
+          for (const fn of listeners.scroll) fn(new Event('scroll'));
+        }
+      };
+    });
+
+    const page = await mobileCtx.newPage();
+    await page.goto(mainSrv.baseUrl, { waitUntil: 'networkidle' });
+
+    // (Part 4 mobile Home checks before navigating into chat)
+    // Verify Recent/Grouped toggle fits fully inside 390px viewport
+    const mobileGroupToggle = page
+      .locator('aside button')
+      .filter({ hasText: /^(Recent|Grouped)$/ })
+      .first();
+    await mobileGroupToggle.waitFor({ state: 'visible' });
+    const mobileToggleBox = await mobileGroupToggle.boundingBox();
+    assert.ok(mobileToggleBox, 'Expected Recent/Grouped toggle bounding box on mobile');
+    assert.ok(
+      mobileToggleBox.x >= 0 && mobileToggleBox.x + mobileToggleBox.width <= MOBILE_VIEWPORT.width + 0.5,
+      `Expected Recent/Grouped toggle inside 390px viewport (got right=${mobileToggleBox.x + mobileToggleBox.width})`,
+    );
+
+    // Open NewSessionModal at 390x844: verify ARIA dialog + Launch CTA above viewport fold
+    await page.locator('aside button[aria-label="New Session"]').first().click();
+    const newSessionDialog = page.locator('[role="dialog"][aria-modal="true"]').first();
+    await newSessionDialog.waitFor({ state: 'visible' });
+    const launchBtn = newSessionDialog.locator('button[type="submit"]').first();
+    await launchBtn.waitFor({ state: 'visible' });
+    const launchBox = await launchBtn.boundingBox();
+    assert.ok(launchBox, 'Expected Launch CTA button bounding box');
+    assert.ok(
+      launchBox.y + launchBox.height <= MOBILE_VIEWPORT.height + 0.5,
+      `Expected sticky Launch CTA above 844px viewport fold (got bottom=${launchBox.y + launchBox.height})`,
+    );
+    await page.keyboard.press('Escape');
+    await newSessionDialog.waitFor({ state: 'hidden' });
+
+    // Open SessionActionSheet rename, clear input to "   ", click Save -> verify empty-name error
+    await page.locator('aside button[aria-label="Actions for Interactive Sandbox"]').click();
+    const actionDialog = page.locator('[role="dialog"][aria-modal="true"][aria-label="Session actions"]');
+    await actionDialog.waitFor({ state: 'visible' });
+    await actionDialog.locator('button', { hasText: 'Rename Session' }).click();
+    const renameInput = actionDialog.locator('input[placeholder="Session title"]');
+    await renameInput.waitFor({ state: 'visible' });
+    await renameInput.fill('   ');
+    await actionDialog.locator('button[type="submit"]', { hasText: 'Save' }).click();
+    await waitFor(
+      async () => (await actionDialog.innerText()).includes('Session name cannot be empty'),
+      { label: 'SessionActionSheet shows "Session name cannot be empty"' },
+    );
+    await actionDialog.locator('button[aria-label="Close actions"]').click();
+    await actionDialog.waitFor({ state: 'hidden' });
+
+    // Open Interactive Sandbox pane for Part 2 & Composer checks
+    await page.locator('aside [role="button"]', { hasText: 'Interactive Sandbox' }).click();
+    const textarea = page.locator('textarea');
+    await textarea.waitFor({ state: 'visible' });
+    const panel = page.locator('[data-testid="interactive-command-panel"]');
+
+    // 2a. Alt-screen / repeat /model exit: revert clean back to exact baselineClean -> auto-dismisses
+    await textarea.fill('/model');
+    const runModelBtn = page.locator('button[aria-label="Run /model"]');
+    await runModelBtn.waitFor({ state: 'visible' });
+    await runModelBtn.click();
+    await panel.waitFor({ state: 'visible', timeout: 8000 });
+    await waitFor(
+      async () => {
+        const t = await panel.innerText();
+        return t.includes('Model Alpha') && t.includes('Model Beta');
+      },
+      { label: '/model interactive options rendered before alt-screen revert' },
+    );
+
+    mainClient.paneContent['p-menu'] = { ansi: baselineMenuClean, clean: baselineMenuClean };
+    await panel.waitFor({ state: 'hidden', timeout: 6000 });
+    await page.waitForTimeout(450);
+    assert.equal(
+      await panel.isVisible(),
+      false,
+      'Panel must auto-dismiss on revert to baselineClean instead of spinning on Waiting output',
+    );
+
+    // 2b. Pi /model with bottom ──────── divider + ~/repo footer -> options stay clickable
+    const piFooterMenu = [
+      'Select model',
+      '❯ 1. anthropic/claude-sonnet-4 ✔',
+      '  2. openai/gpt-5.4',
+      'Enter to select · Esc to cancel',
+      '────────────────────────────────────────',
+      '~/repo',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: piFooterMenu, clean: piFooterMenu };
+    await panel.waitFor({ state: 'visible', timeout: 8000 });
+    await waitFor(
+      async () => (await panel.locator('[data-testid="interactive-menu-option"]').count()) === 2,
+      { label: 'Pi /model with bottom divider and ~/repo footer renders 2 clickable options' },
+    );
+    const piOptions = panel.locator('[data-testid="interactive-menu-option"]');
+    assert.ok((await piOptions.nth(0).innerText()).includes('anthropic/claude-sonnet-4'));
+    assert.ok((await piOptions.nth(1).innerText()).includes('openai/gpt-5.4'));
+    await piOptions.nth(1).click();
+    await waitFor(
+      async () =>
+        mainClient.calls.some(
+          (c) => c.method === 'sendKeys' && Array.isArray(c.args[1]) && c.args[1].includes('Down'),
+        ),
+      { label: 'Clicking Pi /model option #2 sends Down key' },
+    );
+
+    // 2c. OpenCode single-line "Help   esc/enter" -> Interactive badge and Esc button appear
+    const openCodeHelp = 'Help   esc/enter';
+    mainClient.paneContent['p-menu'] = { ansi: openCodeHelp, clean: openCodeHelp };
+    await waitFor(
+      async () => {
+        const text = await panel.innerText();
+        return text.includes('Help') && text.includes('Interactive');
+      },
+      { label: 'OpenCode single-line Help renders with Interactive badge' },
+    );
+    await panel.getByRole('button', { name: 'Esc', exact: true }).waitFor({ state: 'visible' });
+
+    // 2d. Claude AskUserQuestion with internal ──── divider -> title 'Choose an option', heading, 4 options
+    const askUserMenu = [
+      '────────────────────────────────────────────────',
+      '← ☐ Scope  ✔ Submit →',
+      'Which fixes should we apply?',
+      '❯ 1. Fix all',
+      '  2. Fix P0 only',
+      '  3. Type something.',
+      '────────────────────────────',
+      '  4. Chat about this',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: askUserMenu, clean: askUserMenu };
+    await waitFor(
+      async () => {
+        const t = await panel.innerText();
+        const cnt = await panel.locator('[data-testid="interactive-menu-option"]').count();
+        return t.includes('Choose an option') && cnt === 4;
+      },
+      { label: 'Claude AskUserQuestion shows Choose an option and all 4 options across internal divider' },
+    );
+    const askHeader = panel.locator('[data-testid="interactive-panel-list"] div.font-semibold', {
+      hasText: 'Which fixes should we apply?',
+    });
+    await askHeader.waitFor({ state: 'visible' });
+    const askOptions = panel.locator('[data-testid="interactive-menu-option"]');
+    assert.equal(await askOptions.count(), 4);
+    assert.ok((await askOptions.nth(0).innerText()).includes('1. Fix all'));
+    assert.ok((await askOptions.nth(1).innerText()).includes('2. Fix P0 only'));
+    assert.ok((await askOptions.nth(2).innerText()).includes('3. Type something.'));
+    assert.ok((await askOptions.nth(3).innerText()).includes('4. Chat about this'));
+
+    // 2e. Claude Bash command permission dialog -> 'Approval' card preserves Bash command + npm test & 1. Yes / 2. No
+    const bashPermMenu = [
+      '────────────────────────────',
+      'Bash command',
+      '  npm test',
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+      'Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: bashPermMenu, clean: bashPermMenu };
+    await waitFor(
+      async () => {
+        const t = await panel.innerText();
+        return t.includes('Approval') && t.includes('Bash command') && t.includes('npm test');
+      },
+      { label: 'Claude Bash permission dialog shows Approval title + Bash command + npm test' },
+    );
+    const permOptions = panel.locator('[data-testid="interactive-menu-option"]');
+    assert.equal(await permOptions.count(), 2);
+    assert.ok((await permOptions.nth(0).innerText()).includes('1. Yes'));
+    assert.ok((await permOptions.nth(1).innerText()).includes('2. No'));
+
+    // 2f. 320x568 iPhone SE with "This session" ('s') present -> Esc button fits completely inside panel & viewport
+    const sessionOnlyMenu = [
+      'Select model',
+      '❯ 1. Model Prime ✔',
+      '  2. Model Lite',
+      'Enter to set as default · s to use this session only · Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: sessionOnlyMenu, clean: sessionOnlyMenu };
+
+    seCtx = await createTrackedContext(browser, { viewport: { width: 320, height: 568 } });
+    const sePage = await seCtx.newPage();
+    await sePage.goto(`${mainSrv.baseUrl}/?machine=local&pane=p-menu`, { waitUntil: 'networkidle' });
+    const sePanel = sePage.locator('[data-testid="interactive-command-panel"]');
+    await sePanel.waitFor({ state: 'visible', timeout: 8000 });
+    await sePanel.getByRole('button', { name: 'This session', exact: true }).waitFor({ state: 'visible' });
+    const seEscBtn = sePanel.getByRole('button', { name: 'Esc', exact: true });
+    await seEscBtn.waitFor({ state: 'visible' });
+    const sePanelBox = await sePanel.boundingBox();
+    const seEscBox = await seEscBtn.boundingBox();
+    assert.ok(sePanelBox && seEscBox, 'Expected panel and Esc button bounding boxes on 320x568');
+    assert.ok(
+      seEscBox.x >= sePanelBox.x - 1 &&
+        seEscBox.x + seEscBox.width <= sePanelBox.x + sePanelBox.width + 1 &&
+        seEscBox.x + seEscBox.width <= 320.5,
+      `Expected Esc button inside panel & 320px viewport (escRight=${seEscBox.x + seEscBox.width}, panelRight=${sePanelBox.x + sePanelBox.width})`,
+    );
+    await assertNoHorizontalOverflow(sePage, 320);
+    seCtx.assertNoErrors();
+    await seCtx.context.close();
+    seCtx = null;
+
+    // 2g. Assistant prose mentioning "/model", "esc/enter", and numbered/bulleted lists above an
+    // idle "❯" prompt must NEVER false-trigger a phantom InteractiveCommandPanel!
+    const proseFalsePositive = [
+      '3. 9 个 P1 体验缺陷',
+      '- Pi /model 与 OpenCode Help (InteractiveCommandPanel.tsx)：忽略 ~/repo 底部页脚分割线；单行 Help   esc/enter 正确进入交互态。',
+      '4. 8 个 P2 细节打磨',
+      '- 错 Token 精准报 "Invalid token"；320px 窄屏操作栏不裁切 Esc；$50 金额不闪技能弹窗。',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      'bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: proseFalsePositive, clean: proseFalsePositive };
+    await panel.waitFor({ state: 'hidden', timeout: 6000 });
+    await page.waitForTimeout(350);
+    assert.equal(
+      await page.locator('[data-testid="interactive-command-panel"]').count(),
+      0,
+      'Completed assistant prose mentioning esc/enter must not trigger a phantom interactive panel',
+    );
+
+    // Reset p-menu to baseline so interactive panel is out of the way for composer tests
+    mainClient.paneContent['p-menu'] = { ansi: baselineMenuClean, clean: baselineMenuClean };
+    await panel.waitFor({ state: 'hidden', timeout: 6000 });
+
+    // -----------------------------------------------------------------------
+    // 3. Composer, Error Dedup, Shell `> ` stdout, Markdown Callout/DOM sanitization
+    // -----------------------------------------------------------------------
+    // 3a. Under simulated 450px iOS keyboard (--app-height: 394px, --safe-top-effective: 58px),
+    //     open `/` picker -> [role="listbox"] top is below .ios-glass-header bottom
+    await page.evaluate(() => {
+      window.__setMockVV(394, 0, true);
+      document.documentElement.style.setProperty('--app-height', '394px');
+      document.documentElement.style.setProperty('--safe-top-effective', '58px');
+    });
+    await page.waitForTimeout(80);
+
+    const slashBtn = page.locator('button[aria-label="Slash commands and skills"]');
+    await slashBtn.click();
+    const listbox = page.locator('[role="listbox"]');
+    await listbox.waitFor({ state: 'visible' });
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--app-height', '394px');
+      document.documentElement.style.setProperty('--safe-top-effective', '58px');
+    });
+    await page.waitForTimeout(80);
+
+    const headerBox = await page.locator('main .ios-glass-header').first().boundingBox();
+    const listboxBox = await listbox.boundingBox();
+    assert.ok(headerBox && listboxBox, 'Expected header and listbox bounding boxes');
+    assert.ok(
+      listboxBox.y >= headerBox.y + headerBox.height - 2,
+      `Expected listbox top (${listboxBox.y}) below header bottom (${headerBox.y + headerBox.height})`,
+    );
+
+    // 3b. Click Close command suggestions (×) after opening `/` on empty composer -> textarea value is ""
+    await page.locator('button[aria-label="Close command suggestions"]').click();
+    await listbox.waitFor({ state: 'hidden' });
+    assert.equal(
+      await textarea.inputValue(),
+      '',
+      'Closing `/` picker opened from empty composer must leave textarea empty (no stray "/")',
+    );
+
+    // Restore viewport height
+    await page.evaluate(() => {
+      window.__setMockVV(844, 0, true);
+      document.documentElement.style.setProperty('--safe-top-effective', '0px');
+    });
+    await page.waitForTimeout(80);
+
+    // 3c. Typing "costs $50 today" must NOT show [role="listbox"]
+    await textarea.fill('costs $50 today');
+    await page.waitForTimeout(150);
+    assert.equal(
+      await listbox.count(),
+      0,
+      'Currency "$50" must not open skill autocomplete listbox',
+    );
+
+    // 3d & 3f. Navigate to Claude Diagnostics pane -> Error dedup + GitHub Callout & DOM sanitization
+    await page.goto(`${mainSrv.baseUrl}/?machine=local&pane=p-claude`, { waitUntil: 'networkidle' });
+    await waitFor(
+      async () => (await page.locator('main').innerText()).includes('Model deprecated'),
+      { label: 'Claude transcript error rendered' },
+    );
+    await page.waitForTimeout(300);
+
+    // Live terminal "✗ API Error: Model deprecated" matches transcript "Model deprecated" -> exactly 1 ErrorAlertCard
+    const errorCards = page.locator('main button[aria-label="Copy error"]');
+    assert.equal(
+      await errorCards.count(),
+      1,
+      `Expected exactly 1 deduplicated ErrorAlertCard, got ${await errorCards.count()}`,
+    );
+
+    // Single-paragraph GitHub Callout (> [!WARNING]\n> Watch **bold** and `code`) + [bad](javascript:alert(1))
+    const warningCallout = page
+      .locator('main .md-content div', { hasText: 'Warning' })
+      .filter({ has: page.locator('strong', { hasText: 'bold' }) })
+      .filter({ has: page.locator('code', { hasText: 'code' }) })
+      .first();
+    await warningCallout.waitFor({ state: 'visible' });
+    assert.equal(await warningCallout.locator('strong', { hasText: 'bold' }).count(), 1);
+    assert.equal(await warningCallout.locator('code', { hasText: 'code' }).count(), 1);
+
+    const domSanitization = await page.evaluate(() => ({
+      objectNodeAttrs: document.querySelectorAll('[node="[object Object]"]').length,
+      blankHrefBlankTarget: document.querySelectorAll('a[target="_blank"][href=""]').length,
+      jsHrefLinks: document.querySelectorAll('a[href^="javascript:"]').length,
+    }));
+    assert.equal(
+      domSanitization.objectNodeAttrs,
+      0,
+      'Expected zero DOM elements with node="[object Object]"',
+    );
+    assert.equal(
+      domSanitization.blankHrefBlankTarget,
+      0,
+      'Expected zero sanitized links rendered as a[target="_blank"][href=""]',
+    );
+    assert.equal(
+      domSanitization.jsHrefLinks,
+      0,
+      'Expected zero javascript: links in DOM',
+    );
+
+    // 3e. Shell pane stdout "> my-app@1.0.0 start" must NOT render as a right-aligned user prompt bubble
+    await page.goto(`${mainSrv.baseUrl}/?machine=local&pane=p-shell`, { waitUntil: 'networkidle' });
+    await waitFor(
+      async () => (await page.locator('main').innerText()).includes('my-app@1.0.0 start'),
+      { label: 'Shell stdout rendered in main view' },
+    );
+    assert.equal(
+      await page.locator('main .items-end', { hasText: 'my-app@1.0.0 start' }).count(),
+      0,
+      'Shell stdout "> my-app@1.0.0 start" must NOT be rendered as a right-aligned user prompt bubble',
+    );
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    mobileCtx.assertNoErrors();
+
+    // -----------------------------------------------------------------------
+    // 4. Home Sidebar at 1280x800: uncrushed "Herdr" title + Recent/Grouped toggle inside sidebar
+    // -----------------------------------------------------------------------
+    desktopCtx = await createTrackedContext(browser, { viewport: DESKTOP_VIEWPORT });
+    const desktopPage = await desktopCtx.newPage();
+    await desktopPage.goto(mainSrv.baseUrl, { waitUntil: 'networkidle' });
+
+    const sidebar = desktopPage.locator('aside').first();
+    await sidebar.waitFor({ state: 'visible' });
+    const herdrHeading = sidebar.locator('h1', { hasText: 'Herdr' }).first();
+    await herdrHeading.waitFor({ state: 'visible' });
+    const desktopGroupToggle = sidebar
+      .locator('button')
+      .filter({ hasText: /^(Recent|Grouped)$/ })
+      .first();
+    await desktopGroupToggle.waitFor({ state: 'visible' });
+
+    const sidebarBox = await sidebar.boundingBox();
+    const herdrBox = await herdrHeading.boundingBox();
+    const desktopToggleBox = await desktopGroupToggle.boundingBox();
+    assert.ok(sidebarBox && herdrBox && desktopToggleBox, 'Expected desktop sidebar/heading/toggle boxes');
+    assert.ok(
+      herdrBox.width >= 35,
+      `Expected uncrushed "Herdr" heading width >= 35px at 1280x800 (got ${herdrBox.width}px)`,
+    );
+    assert.ok(
+      desktopToggleBox.x >= sidebarBox.x &&
+        desktopToggleBox.x + desktopToggleBox.width <= sidebarBox.x + sidebarBox.width + 0.5,
+      `Expected Recent/Grouped toggle inside sidebar bounds (toggleRight=${desktopToggleBox.x + desktopToggleBox.width}, sidebarRight=${sidebarBox.x + sidebarBox.width})`,
+    );
+
+    await assertNoHorizontalOverflow(desktopPage, DESKTOP_VIEWPORT.width);
+    desktopCtx.assertNoErrors();
+  } finally {
+    if (desktopCtx) await desktopCtx.context.close().catch(() => {});
+    if (seCtx) await seCtx.context.close().catch(() => {});
+    if (mobileCtx) await mobileCtx.context.close().catch(() => {});
+    if (mainApp) await mainApp.close().catch(() => {});
+    if (authCtx) await authCtx.context.close().catch(() => {});
+    if (authApp) await authApp.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
@@ -2778,6 +3458,10 @@ const SUITES = [
   {
     name: 'Slash (/) & Skill ($) Autocomplete Hints + Live /model Interactive Command Panel (390x844)',
     run: runSuite11,
+  },
+  {
+    name: 'Auth Gate, Interactive Panel Edge Cases (AskUserQuestion/Approval/320px), Composer/Markdown/Error Regressions, & Layout/ARIA',
+    run: runSuite12,
   },
 ];
 

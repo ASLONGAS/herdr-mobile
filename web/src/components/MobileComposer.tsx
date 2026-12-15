@@ -93,6 +93,7 @@ function getActiveCommandToken(value: string, cursorPos: number): ActiveCommandM
   const token = match[1];
   const trigger = token[0] as '/' | '$';
   const query = token.slice(1);
+  if (trigger === '$' && /^[0-9]/.test(query)) return null;
   const start = safeCursor - token.length;
   return { trigger, query, start, end: safeCursor };
 }
@@ -204,6 +205,8 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
     const liveComposingRef = useRef(false);
     const lastCompositionEndRef = useRef<{ text: string; ts: number } | null>(null);
     const lastBackspaceTsRef = useRef(0);
+    const insertedBySlashBtnRef = useRef(false);
+    const insertedLeadingSpaceRef = useRef(false);
 
     const isUploading = uploadingCount > 0;
     const isBlocked = pane?.agent_status === 'blocked';
@@ -514,6 +517,8 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
     const applyHintSelection = useCallback(
       (item: CommandHintItem, runImmediately = false) => {
         if (!activeToken) return;
+        insertedBySlashBtnRef.current = false;
+        insertedLeadingSpaceRef.current = false;
         const needsTrailingSpace =
           !runImmediately && (item.trigger === '$' || Boolean(item.argsHint) || item.source !== 'builtin');
         const inserted = `${item.command}${needsTrailingSpace ? ' ' : ''}`;
@@ -600,9 +605,36 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       [activeToken, text]
     );
 
+    const dismissHintMenu = useCallback(() => {
+      if (
+        insertedBySlashBtnRef.current &&
+        activeToken?.trigger === '/' &&
+        activeToken.query === ''
+      ) {
+        const removeStart =
+          insertedLeadingSpaceRef.current &&
+          activeToken.start > 0 &&
+          text[activeToken.start - 1] === ' '
+            ? activeToken.start - 1
+            : activeToken.start;
+        const nextText = text.slice(0, removeStart) + text.slice(activeToken.end);
+        setText(nextText);
+        setCursorPos(removeStart);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el && document.activeElement === el) {
+            el.setSelectionRange(removeStart, removeStart);
+          }
+        });
+      }
+      insertedBySlashBtnRef.current = false;
+      insertedLeadingSpaceRef.current = false;
+      setHintDismissed(true);
+    }, [activeToken, text]);
+
     const handleToggleCommandPicker = useCallback(() => {
       if (showHintMenu) {
-        setHintDismissed(true);
+        dismissHintMenu();
         return;
       }
       if (activeToken) {
@@ -610,8 +642,10 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
         textareaRef.current?.focus();
         return;
       }
+      insertedBySlashBtnRef.current = true;
+      insertedLeadingSpaceRef.current = text.length > 0 && !/\s$/.test(text);
       switchHintTrigger('/');
-    }, [showHintMenu, activeToken, switchHintTrigger]);
+    }, [showHintMenu, activeToken, switchHintTrigger, dismissHintMenu, text]);
 
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -987,14 +1021,14 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setHintDismissed(true)}
+                      onClick={dismissHintMenu}
                       aria-label="Close command suggestions"
                       className="flex h-6 w-6 items-center justify-center rounded-lg text-zinc-500 hover:bg-white/[0.07] hover:text-zinc-200"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                  <div className="max-h-[min(220px,32dvh)] overflow-y-auto py-1">
+                  <div className="max-h-[min(220px,max(96px,calc(var(--app-height,100dvh)-var(--safe-top-effective,0px)-220px)))] overflow-y-auto py-1">
                     {matchingHints.map((item, idx) => {
                       const isActive = idx === hintIndex;
                       return (
@@ -1077,6 +1111,8 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                   rows={1}
                   value={text}
                   onChange={(e) => {
+                    insertedBySlashBtnRef.current = false;
+                    insertedLeadingSpaceRef.current = false;
                     setText(e.target.value);
                     setCursorPos(e.target.selectionStart ?? e.target.value.length);
                     setHintDismissed(false);
