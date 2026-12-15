@@ -2443,8 +2443,23 @@ async function runSuite11(browser) {
     const page = await ctx.newPage();
     await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
 
-    // Open Pi session on mobile
+    // Open Pi session on mobile and verify full-width 2-row MobileComposer (textarea >= 300px, zero placeholder clip!)
     await page.locator('aside [role="button"]', { hasText: 'Pi Session' }).click();
+
+    const textarea = page.locator('textarea');
+    await textarea.waitFor({ state: 'visible' });
+    const composerBox = await textarea.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: r.width, height: r.height, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+    });
+    assert.ok(
+      composerBox.width >= 300,
+      `Expected full-width mobile textarea >= 300px on 390px viewport (got ${composerBox.width}px)`,
+    );
+    assert.ok(
+      composerBox.scrollHeight <= composerBox.clientHeight + 2,
+      `Expected unclipped resting textarea height (scrollHeight=${composerBox.scrollHeight}, clientHeight=${composerBox.clientHeight})`,
+    );
 
     const slashBtn = page.locator('button[aria-label="Slash commands and skills"]');
     await slashBtn.waitFor({ state: 'visible' });
@@ -2455,7 +2470,6 @@ async function runSuite11(browser) {
     assert.ok((await listbox.innerText()).includes('/model'), 'Expected /model in slash hints');
 
     // Filter to /mo and trigger Run /model directly from the hint popup
-    const textarea = page.locator('textarea');
     await textarea.fill('/mo');
     const runModelBtn = page.locator('button[aria-label="Run /model"]');
     await runModelBtn.waitFor({ state: 'visible' });
@@ -2474,6 +2488,12 @@ async function runSuite11(browser) {
     const panelText = await panel.innerText();
     assert.ok(!panelText.includes('MUST NOT appear'), 'Old scrollback leaked into /model card');
     assert.ok(!panelText.includes('bypass permissions'), 'Status bar footer leaked into /model card');
+    // Must NOT also render the raw /model terminal screen as a duplicate Markdown list below the card on fresh panes!
+    assert.equal(
+      await page.locator('main .md-content ol').count(),
+      0,
+      'Duplicate raw Markdown numbered list rendered alongside InteractiveCommandCard',
+    );
 
     // Verify NO nested scroll container traps iOS touch scrolling inside the /model card
     const listScrollMeta = await panel.locator('[data-testid="interactive-panel-list"]').evaluate((el) => {
@@ -2557,17 +2577,41 @@ async function runSuite11(browser) {
       { label: 'Clicking top ↑ row sent exact 7x Up jump' },
     );
 
-    // Clicking the already-selected option (#9) sends Enter, "This session" sends 's', and top-right × sends Escape & closes without bouncing back!
-    await page.waitForTimeout(200);
-    await options.nth(7).scrollIntoViewIfNeeded();
-    await options.nth(7).click();
+    // Test full auto-dismiss lifecycle: selecting a model ("Enter" -> terminal exits /model to normal prompt) MUST auto-close the /model card and return to normal Chat!
+    const origSendKeys = client.sendKeys.bind(client);
+    client.sendKeys = async (paneId, keys) => {
+      await origSendKeys(paneId, keys);
+      if (keys.includes('Enter')) {
+        const completedText = [
+          '❯ /model',
+          '  ⎿  Set model to Model Nine',
+          '────────────────────────────────────────────────────────',
+          '❯ ',
+        ].join('\n');
+        client.paneContent[paneId] = { ansi: completedText, clean: completedText };
+      }
+    };
+
+    // Tap "This session" ('s') first (while still interactive), then tap the selected option (#9 -> sends 'Enter')
     await page.waitForTimeout(200);
     await panel.getByRole('button', { name: 'This session', exact: true }).click();
     await page.waitForTimeout(200);
+    await options.nth(7).scrollIntoViewIfNeeded();
+    await options.nth(7).click();
+
+    // Panel MUST auto-dismiss back to normal Chat view once TUI exits /model!
+    await panel.waitFor({ state: 'hidden', timeout: 5000 });
+    await page.waitForTimeout(450);
+    assert.equal(await panel.isVisible(), false, 'Panel must stay closed after model selection completes');
+
+    // Verify top-right × also closes cleanly without bouncing back when /model is opened a second time!
+    await textarea.fill('/model');
+    await page.locator('button[aria-label="Run /model"]').click();
+    await panel.waitFor({ state: 'visible', timeout: 8000 });
+    await page.waitForTimeout(300);
     await panel.locator('button[aria-label="Dismiss command output"]').scrollIntoViewIfNeeded();
     await panel.locator('button[aria-label="Dismiss command output"]').click();
     await panel.waitFor({ state: 'hidden', timeout: 3000 });
-    // Stay hidden even before terminal updates (no auto-detect bounce-back!)
     await page.waitForTimeout(300);
     assert.equal(await panel.isVisible(), false, 'Panel bounced back after clicking top-right ×');
 
@@ -2585,13 +2629,27 @@ async function runSuite11(browser) {
       { label: 'Interactive card sent Down, Up, Enter, s, and Escape (from × button)' },
     );
 
-    // Test $ skill autocomplete hint popup and selection insertion
+    // Test $ skill autocomplete hint popup, selection insertion, and normal follow-up message submission
     await textarea.fill('$e2e');
     await listbox.waitFor({ state: 'visible' });
     const skillOption = listbox.locator('[role="option"]', { hasText: '$e2e-skill' }).first();
     await skillOption.waitFor({ state: 'visible' });
     await skillOption.locator('button').first().click();
     assert.equal(await textarea.inputValue(), '$e2e-skill ');
+
+    await textarea.fill('hello after model switch');
+    await waitFor(async () => (await textarea.inputValue()) === 'hello after model switch', {
+      label: 'Composer reflects follow-up text before Send click',
+    });
+    await page.waitForTimeout(100);
+    await page.locator('button[aria-label="Send message"]').click();
+    await waitFor(
+      async () =>
+        client.calls.some(
+          (c) => c.method === 'promptAgent' && c.args[1] === 'hello after model switch',
+        ),
+      { label: 'Normal follow-up message sent cleanly after /model' },
+    );
 
     await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
     ctx.assertNoErrors();

@@ -4302,7 +4302,10 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
           type: 'user',
           uuid: 'cmd-2',
           timestamp: '2026-12-15T06:00:04Z',
-          message: { content: '<local-command-stdout>Kept model as `Claude Opus 5.5`</local-command-stdout>' },
+          message: {
+            content:
+              '<local-command-stdout>Set model to `Claude Opus 5.5`\x1b[2m\x1b[22m\n\x1b[2m     ANTHROPIC_MODEL is set to \x1b[22m`Sonnet`</local-command-stdout>',
+          },
         }),
       ].join('\n'),
       'cl-err-1',
@@ -4313,7 +4316,10 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
     assert.equal(claudeChat.messages[2].isError, true);
     assert.match(claudeChat.messages[2].text, /Overloaded \(529\)/);
     assert.equal(claudeChat.messages[3].role, 'assistant');
-    assert.equal(claudeChat.messages[3].text, 'Kept model as `Claude Opus 5.5`');
+    assert.equal(
+      claudeChat.messages[3].text,
+      'Set model to `Claude Opus 5.5`\nANTHROPIC_MODEL is set to `Sonnet`',
+    );
 
     // 4. Codex: event_msg error & stream_error
     const codexChat = parseCodexJsonlContent(

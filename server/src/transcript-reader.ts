@@ -632,9 +632,17 @@ function stripClaudeUserNoise(raw: string): string {
 function extractClaudeLocalCommandStdout(raw: string): string | null {
   const match = raw.match(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/i);
   if (!match) return null;
+  // Strip ANSI codes and trim per-line leading spaces (prevents 4+ space indented lines rendering as code blocks)
   // eslint-disable-next-line no-control-regex
-  const cleaned = match[1].replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '').trim();
-  return cleaned || null;
+  const cleaned = match[1]
+    .replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  if (!cleaned || cleaned === '(no content)') return null;
+  return cleaned;
 }
 
 function isClaudeSkippedCommandText(raw: string): boolean {

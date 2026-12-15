@@ -986,7 +986,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                  <div className="max-h-[224px] overflow-y-auto py-1">
+                  <div className="max-h-[min(220px,32dvh)] overflow-y-auto py-1">
                     {matchingHints.map((item, idx) => {
                       const isActive = idx === hintIndex;
                       return (
@@ -1052,8 +1052,8 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                 </div>
               )}
 
-              {/* Clean Single-Row Pill Dock */}
-              <div className="relative flex min-w-0 items-end gap-1 rounded-[26px] border border-white/[0.11] bg-[#141419] py-1.5 pr-1.5 pl-1.5 shadow-sm transition-colors focus-within:border-white/25">
+              {/* Native 2-Row Full-Width Mobile Composer Card (prevents narrow cramped textarea on 390px phones) */}
+              <div className="relative flex min-w-0 flex-col rounded-[22px] border border-white/[0.11] bg-[#141419] px-2.5 pt-2 pb-1.5 shadow-sm transition-colors focus-within:border-white/25">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1063,42 +1063,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                   className="hidden"
                 />
 
-                {/* + Photo Attach inside pill */}
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={!pane || isUploading}
-                  aria-label="Attach photo or screenshot"
-                  title="Attach photo or screenshot"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/[0.05] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white active:scale-95 disabled:opacity-40"
-                >
-                  {isUploading ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-                  ) : (
-                    <Plus className="h-4.5 w-4.5" />
-                  )}
-                </button>
-
-                {/* / Command & $ Skill quick trigger (AI Agent Chat mode) */}
-                {isAgentChatContext && (
-                  <button
-                    type="button"
-                    onClick={handleToggleCommandPicker}
-                    aria-label="Slash commands and skills"
-                    title="Slash commands (/) & skills ($)"
-                    className={`flex h-9 w-8 shrink-0 items-center justify-center rounded-full transition-colors active:scale-95 ${
-                      showHintMenu
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100'
-                    }`}
-                  >
-                    <Slash className="h-4 w-4" />
-                  </button>
-                )}
-
-                {modeToggleButton && <div className="mb-1 flex shrink-0">{modeToggleButton}</div>}
-
-                {/* Auto-grow input (16px on mobile so iOS Safari NEVER auto-zooms) */}
+                {/* Row 1: Full-width auto-grow input (16px on mobile so iOS Safari NEVER auto-zooms) */}
                 <textarea
                   ref={textareaRef}
                   rows={1}
@@ -1109,13 +1074,15 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                     setHintDismissed(false);
                   }}
                   onSelect={(e) => {
+                    if (textareaComposingRef.current) return;
                     setCursorPos(e.currentTarget.selectionStart ?? text.length);
                   }}
                   onCompositionStart={() => {
                     textareaComposingRef.current = true;
                   }}
-                  onCompositionEnd={() => {
+                  onCompositionEnd={(e) => {
                     textareaComposingRef.current = false;
+                    setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
                   }}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
@@ -1134,56 +1101,93 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                           : 'Message, /cmd, or $skill…'
                   }
                   disabled={!pane}
-                  className={`max-h-[128px] min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-snug text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 sm:text-[14px] ${
+                  className={`max-h-[128px] min-h-[36px] w-full resize-none bg-transparent px-1.5 py-1 text-[16px] leading-snug text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 sm:text-[14px] ${
                     isTerminalContext ? 'font-mono' : ''
                   }`}
                 />
 
-                {sentFeedback && !isBlocked && (
-                  <span
-                    className={`pointer-events-none mb-2 shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${feedbackBadgeClass}`}
-                  >
-                    {sentFeedback}
-                  </span>
-                )}
+                {/* Row 2: Compact toolbar (+ / Cmd-Live / ⚡ / ⌨ on left, Send ↑ on right) */}
+                <div className="mt-0.5 flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={!pane || isUploading}
+                      aria-label="Attach photo or screenshot"
+                      title="Attach photo or screenshot"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/[0.05] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white active:scale-95 disabled:opacity-40"
+                    >
+                      {isUploading ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                      ) : (
+                        <Plus className="h-4 w-4" />
+                      )}
+                    </button>
 
-                {/* Compact slide-out drawers triggers */}
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setManualActionsOpen((v) => !v)}
-                    aria-label="Quick approvals"
-                    title="Quick approvals"
-                    className={`flex h-9 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
-                      showApprovalBar
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
-                    }`}
-                  >
-                    <Zap className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowQuickKeys((v) => !v)}
-                    aria-label="Toggle terminal keys"
-                    title="Terminal keys"
-                    className={`flex h-9 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
-                      showQuickKeys
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
-                    }`}
-                  >
-                    <Keyboard className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmit()}
-                    disabled={!canSend}
-                    aria-label="Send message"
-                    className="ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-all hover:bg-white active:scale-90 disabled:bg-zinc-800 disabled:text-zinc-600"
-                  >
-                    <ArrowUp className="h-4.5 w-4.5 stroke-[2.5]" />
-                  </button>
+                    {isAgentChatContext && (
+                      <button
+                        type="button"
+                        onClick={handleToggleCommandPicker}
+                        aria-label="Slash commands and skills"
+                        title="Slash commands (/) & skills ($)"
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                          showHintMenu
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100'
+                        }`}
+                      >
+                        <Slash className="h-4 w-4" />
+                      </button>
+                    )}
+
+                    {modeToggleButton && <div className="mx-0.5 flex shrink-0">{modeToggleButton}</div>}
+
+                    <button
+                      type="button"
+                      onClick={() => setManualActionsOpen((v) => !v)}
+                      aria-label="Quick approvals"
+                      title="Quick approvals"
+                      className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                        showApprovalBar
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
+                      }`}
+                    >
+                      <Zap className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickKeys((v) => !v)}
+                      aria-label="Toggle terminal keys"
+                      title="Terminal keys"
+                      className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                        showQuickKeys
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200'
+                      }`}
+                    >
+                      <Keyboard className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {sentFeedback && !isBlocked && (
+                      <span
+                        className={`pointer-events-none shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${feedbackBadgeClass}`}
+                      >
+                        {sentFeedback}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmit()}
+                      disabled={!canSend}
+                      aria-label="Send message"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-all hover:bg-white active:scale-90 disabled:bg-zinc-800 disabled:text-zinc-600"
+                    >
+                      <ArrowUp className="h-4 w-4 stroke-[2.5]" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

@@ -210,6 +210,8 @@ async function readHeadSafe(filePath: string, maxBytes = 2048): Promise<string |
   }
 }
 
+const SCAN_CONCURRENCY = 16;
+
 async function scanSkillsDirectory(
   dirPath: string,
   seen: Map<string, DiscoveredSkill>,
@@ -222,26 +224,34 @@ async function scanSkillsDirectory(
     return;
   }
 
-  for (const entry of entries) {
-    if (seen.size >= MAX_SCANNED_ITEMS) break;
-    if (entry.name.startsWith('.')) continue;
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+  const dirs = entries.filter(
+    (entry) => !entry.name.startsWith('.') && (entry.isDirectory() || entry.isSymbolicLink()),
+  );
 
-    const skillFile = path.join(dirPath, entry.name, 'SKILL.md');
-    const head = await readHeadSafe(skillFile);
-    if (head === null) continue;
+  for (let offset = 0; offset < dirs.length && seen.size < MAX_SCANNED_ITEMS; offset += SCAN_CONCURRENCY) {
+    const batch = dirs.slice(offset, offset + SCAN_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        const head = await readHeadSafe(path.join(dirPath, entry.name, 'SKILL.md'));
+        return { entry, head };
+      }),
+    );
 
-    const meta = parseSkillFrontmatter(head);
-    const rawName = (meta.name || entry.name).trim();
-    if (!rawName || /\s/.test(rawName)) continue;
-    const key = rawName.toLowerCase();
-    if (seen.has(key)) continue;
+    for (const { entry, head } of results) {
+      if (seen.size >= MAX_SCANNED_ITEMS) break;
+      if (head === null) continue;
+      const meta = parseSkillFrontmatter(head);
+      const rawName = (meta.name || entry.name).trim();
+      if (!rawName || /\s/.test(rawName)) continue;
+      const key = rawName.toLowerCase();
+      if (seen.has(key)) continue;
 
-    seen.set(key, {
-      name: rawName,
-      description: shortenDescription(meta.description, 'Local skill'),
-      source: 'skill',
-    });
+      seen.set(key, {
+        name: rawName,
+        description: shortenDescription(meta.description, 'Local skill'),
+        source: 'skill',
+      });
+    }
   }
 }
 
@@ -257,32 +267,45 @@ async function scanMarkdownCommandsDirectory(
     return;
   }
 
-  for (const entry of entries) {
-    if (seen.size >= MAX_SCANNED_ITEMS) break;
-    if (!entry.isFile() || !entry.name.endsWith('.md') || entry.name.startsWith('.')) continue;
+  const files = entries.filter(
+    (entry) => entry.isFile() && entry.name.endsWith('.md') && !entry.name.startsWith('.'),
+  );
 
-    const cmdName = entry.name.slice(0, -3).trim();
-    if (!cmdName || /\s/.test(cmdName)) continue;
-    const key = cmdName.toLowerCase();
-    if (seen.has(key)) continue;
+  for (let offset = 0; offset < files.length && seen.size < MAX_SCANNED_ITEMS; offset += SCAN_CONCURRENCY) {
+    const batch = files.slice(offset, offset + SCAN_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        const cmdName = entry.name.slice(0, -3).trim();
+        if (!cmdName || /\s/.test(cmdName) || seen.has(cmdName.toLowerCase())) {
+          return null;
+        }
+        const head = await readHeadSafe(path.join(dirPath, entry.name));
+        return { cmdName, head };
+      }),
+    );
 
-    const head = await readHeadSafe(path.join(dirPath, entry.name));
-    const meta = head ? parseSkillFrontmatter(head) : {};
-    let desc = meta.description;
-    if (!desc && head) {
-      const firstLine = head
-        .replace(/^---[\s\S]*?---\s*/, '')
-        .split(/\r?\n/)
-        .map((l) => l.replace(/^#+\s*/, '').trim())
-        .find(Boolean);
-      desc = firstLine;
+    for (const item of results) {
+      if (!item || seen.size >= MAX_SCANNED_ITEMS) continue;
+      const key = item.cmdName.toLowerCase();
+      if (seen.has(key)) continue;
+
+      const meta = item.head ? parseSkillFrontmatter(item.head) : {};
+      let desc = meta.description;
+      if (!desc && item.head) {
+        const firstLine = item.head
+          .replace(/^---[\s\S]*?---\s*/, '')
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, '').trim())
+          .find(Boolean);
+        desc = firstLine;
+      }
+
+      seen.set(key, {
+        name: item.cmdName,
+        description: shortenDescription(desc, 'Custom command'),
+        source: 'custom',
+      });
     }
-
-    seen.set(key, {
-      name: cmdName,
-      description: shortenDescription(desc, 'Custom command'),
-      source: 'custom',
-    });
   }
 }
 
