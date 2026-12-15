@@ -2475,6 +2475,31 @@ async function runSuite11(browser) {
     assert.ok(!panelText.includes('MUST NOT appear'), 'Old scrollback leaked into /model card');
     assert.ok(!panelText.includes('bypass permissions'), 'Status bar footer leaked into /model card');
 
+    // Verify NO nested scroll container traps iOS touch scrolling inside the /model card
+    const listScrollMeta = await panel.locator('[data-testid="interactive-panel-list"]').evaluate((el) => {
+      const style = window.getComputedStyle(el);
+      return {
+        overflowY: style.overflowY,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
+    });
+    assert.notEqual(listScrollMeta.overflowY, 'auto', 'Interactive menu list must not use nested overflow-y-auto');
+    assert.notEqual(listScrollMeta.overflowY, 'scroll', 'Interactive menu list must not use nested overflow-y-scroll');
+
+    // Verify outer Chat scroll container scrolls smoothly from top option to bottom option on 390x844 mobile
+    const outerScrollMeta = await page.locator('main .overflow-y-auto').first().evaluate((el) => {
+      el.scrollTop = 0;
+      const atTop = el.scrollTop;
+      el.scrollTop = el.scrollHeight;
+      const atBottom = el.scrollTop;
+      return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, atTop, atBottom };
+    });
+    assert.ok(
+      outerScrollMeta.scrollHeight > outerScrollMeta.clientHeight && outerScrollMeta.atBottom > outerScrollMeta.atTop,
+      `Expected outer Chat container to scroll smoothly across all 10 options (got ${JSON.stringify(outerScrollMeta)})`,
+    );
+
     // All 10 visible options (2..11 including ↑ top & ↓ bottom) must be clickable buttons; effort bar & "+3 models" must NOT be options!
     const options = panel.locator('[data-testid="interactive-menu-option"]');
     assert.equal(await options.count(), 10);
@@ -2482,9 +2507,34 @@ async function runSuite11(browser) {
     assert.ok((await options.nth(0).innerText()).includes('Model Two'), 'Top ↑ row must be clickable');
     assert.ok((await options.nth(9).innerText()).includes('Model Eleven'), 'Bottom ↓ row must be clickable');
 
+    // Test "Scroll up for earlier options" button above ↑ top row (7 to top + 3 = 10x Up)
+    const scrollUpBtn = panel.locator('[data-testid="interactive-scroll-up"]');
+    await scrollUpBtn.scrollIntoViewIfNeeded();
+    await scrollUpBtn.click();
+    await waitFor(
+      async () => {
+        const keyCalls = client.calls.filter((c) => c.method === 'sendKeys').map((c) => c.args[1]);
+        return keyCalls.some((ks) => ks.length === 10 && ks.every((k) => k === 'Up'));
+      },
+      { label: 'Clicking Scroll up sent 10x Up to reveal earlier options' },
+    );
+
+    // Test Effort ←/→ adjustment buttons
+    await page.waitForTimeout(200);
+    await panel.locator('button[aria-label="Increase effort"]').scrollIntoViewIfNeeded();
+    await panel.locator('button[aria-label="Increase effort"]').click();
+    await waitFor(
+      async () => {
+        const sent = client.calls.filter((c) => c.method === 'sendKeys').flatMap((c) => c.args[1]);
+        return sent.includes('Right');
+      },
+      { label: 'Clicking Increase effort sent Right key' },
+    );
+
     // Tapping "Show +3 more models" jumps past bottom edge (2 remaining + 3 = 5x Down) so TUI scrolls immediately!
+    await page.waitForTimeout(200);
     const scrollDownBtn = panel.locator('[data-testid="interactive-scroll-down"]');
-    await scrollDownBtn.waitFor({ state: 'visible' });
+    await scrollDownBtn.scrollIntoViewIfNeeded();
     await scrollDownBtn.click();
     await waitFor(
       async () => {
@@ -2496,6 +2546,7 @@ async function runSuite11(browser) {
 
     // Tapping top "↑ 2. Model Two" (index 0 while index 7 is selected) sends exact 7x Up jump!
     await page.waitForTimeout(200);
+    await options.nth(0).scrollIntoViewIfNeeded();
     await options.nth(0).click();
     await waitFor(
       async () => {

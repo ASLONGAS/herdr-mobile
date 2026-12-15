@@ -977,9 +977,9 @@ function InteractiveCommandCard({
   return (
     <div
       data-testid="interactive-command-panel"
-      className="overflow-hidden rounded-2xl border border-emerald-500/30 bg-[#101218] shadow-lg shadow-black/40"
+      className="rounded-2xl border border-emerald-500/30 bg-[#101218] shadow-lg shadow-black/40"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-emerald-500/[0.07] px-3.5 py-2">
+      <div className="flex items-center justify-between gap-2 rounded-t-2xl border-b border-white/[0.08] bg-emerald-500/[0.07] px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <Terminal className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
           <span className="truncate font-mono text-[12px] font-semibold text-emerald-200">
@@ -1023,7 +1023,7 @@ function InteractiveCommandCard({
           <span>Waiting for {panel.title} output…</span>
         </div>
       ) : (
-        <div className="max-h-[55dvh] touch-pan-y overscroll-contain space-y-1 overflow-y-auto px-3 py-2.5">
+        <div data-testid="interactive-panel-list" className="space-y-1 px-3 py-2.5">
           {panel.items.map((item, i) => {
             if (item.kind === 'header') {
               return (
@@ -1170,7 +1170,7 @@ function InteractiveCommandCard({
       )}
 
       {onSendKeys && panel.isInteractive && (
-        <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/[0.07] bg-black/25 px-3 py-2">
+        <div className="sticky bottom-0 z-10 flex items-center gap-1.5 overflow-x-auto rounded-b-2xl border-t border-white/[0.08] bg-[#0e1016]/95 px-3 py-2 backdrop-blur-md">
           <button
             type="button"
             disabled={sending}
