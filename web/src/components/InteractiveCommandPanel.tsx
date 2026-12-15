@@ -110,6 +110,9 @@ function isShellBootstrap(line: string, brand: string): boolean {
   );
 }
 
+const CLAUDE_TURN_CHROME_RE =
+  /^(?:[✻*⏺]\s+\S.*\bfor\s+\d+\s*[hms]|Thought\s+for\s+\d+\s*[hms])/i;
+
 const PROSE_OR_MARKDOWN_LINE_RE = /^(?:[-*•⏺]\s+|#{1,6}\s+)|[。；：，！？]/;
 
 function isInteractiveHintLine(line: string): boolean {
@@ -170,6 +173,7 @@ function cleanPanelContentLines(slice: string[], brand: string): string[] {
     if (TERMINAL_STATUS_FOOTER_RE.test(trimmed)) continue;
     if (TUI_PLACEHOLDER_PROMPT_RE.test(trimmed)) continue;
     if (BARE_PROMPT_RE.test(trimmed)) continue;
+    if (CLAUDE_TURN_CHROME_RE.test(trimmed)) continue;
     if (trimmed === '↑' || trimmed === '↓') {
       out.push(trimmed);
       continue;
@@ -306,6 +310,23 @@ function parseInteractiveMenuItems(lines: string[]): {
     ) ||
     /^[•●⏺✻⎿└├⚠←]/.test(line);
 
+  // In Claude Code terminals, user prompts ("❯ ...") and assistant replies ("● ...") share the
+  // same leading glyphs as menu cursors. Never treat unnumbered cursor-like lines ABOVE the first
+  // numbered option ("1. ...") as menu options, and only ever allow ONE active cursor per menu!
+  if (allNumberedOptionNumbers.size > 0) {
+    const firstNumIdx = Math.min(...allNumberedOptionNumbers.keys());
+    for (const idx of Array.from(cursorLineIndices)) {
+      if (idx < firstNumIdx) {
+        cursorLineIndices.delete(idx);
+      }
+    }
+  }
+  if (cursorLineIndices.size > 1) {
+    const activeCursorIdx = Math.max(...cursorLineIndices);
+    cursorLineIndices.clear();
+    cursorLineIndices.add(activeCursorIdx);
+  }
+
   const optionLineIndices = new Set<number>(
     hasMenuStructure ? [...cursorLineIndices, ...numberedLineIndices] : []
   );
@@ -422,8 +443,28 @@ function parseInteractiveMenuItems(lines: string[]): {
       items.push({ kind: 'tabs', tabs: tabs.length > 0 ? tabs : [cleanedStrip], hasArrows });
       continue;
     }
-    if (!firstOptionEmitted && (INTERACTIVE_HEADER_RE.test(line) || (line.endsWith('?') && line.length <= 180 && !COMMAND_ECHO_PREFIX_RE.test(line)))) {
-      items.push({ kind: 'header', text: line.replace(/\s{2,}/g, ' · ') });
+    if (
+      !firstOptionEmitted &&
+      (INTERACTIVE_HEADER_RE.test(line) ||
+        (/[?？]$/.test(line) && line.length <= 180 && !COMMAND_ECHO_PREFIX_RE.test(line)))
+    ) {
+      // Merge wrapped 2-3 line questions (e.g. "How does this dialog look on your phone" +
+      // "— and do you want to publish v0.4.2 now?") into ONE bold header instead of monospace boxes.
+      const parts = [line.replace(/\s{2,}/g, ' · ')];
+      if (/[?？]$/.test(line)) {
+        let merged = 0;
+        while (merged < 3 && items.length > 0) {
+          const prevItem = items[items.length - 1];
+          if (prevItem.kind !== 'text' || /^[❯●⏺✻*\-•]/.test(prevItem.text)) break;
+          items.pop();
+          const prevText = prevItem.text.trim();
+          if (prevText) {
+            parts.unshift(prevText);
+            merged++;
+          }
+        }
+      }
+      items.push({ kind: 'header', text: parts.join(' ') });
       continue;
     }
     if (EFFORT_SLIDER_RE.test(line)) {
@@ -598,15 +639,22 @@ function sliceActivePanelFromRaw(
       // Permission confirmation lines like "Do you want to proceed?" sit below the tool
       // title + command preview inside the same divider-bounded box — include that context!
       if (PERMISSION_CONFIRM_HEADER_RE.test(t)) {
-        if (outerDividerIdx >= 0) {
-          startIdx = outerDividerIdx + 1;
-        } else {
-          for (let k = i - 1; k >= Math.max(0, i - 28); k--) {
-            if (HORIZONTAL_DIVIDER_RE.test(windowLines[k])) {
-              startIdx = k + 1;
-              break;
-            }
+        const stopFloor = outerDividerIdx >= 0 ? outerDividerIdx + 1 : Math.max(0, i - 28);
+        for (let k = i - 1; k >= stopFloor; k--) {
+          const prevLine = windowLines[k].replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
+          if (HORIZONTAL_DIVIDER_RE.test(windowLines[k])) {
+            startIdx = k + 1;
+            break;
           }
+          if (ASK_USER_TAB_STRIP_RE.test(prevLine)) {
+            startIdx = k;
+            break;
+          }
+          if (CLAUDE_TURN_CHROME_RE.test(prevLine) || /^[❯●]\s+/.test(prevLine)) {
+            startIdx = k + 1;
+            break;
+          }
+          startIdx = k;
         }
       }
       const cleaned = cleanPanelContentLines(windowLines.slice(startIdx), brand);

@@ -3202,6 +3202,42 @@ async function runSuite12(browser) {
     const lastKeyCall = mainClient.calls.filter((c) => c.method === 'sendKeys').at(-1);
     assert.deepEqual(lastKeyCall?.args?.[1], ['Space']);
 
+    // 2d-live. Real Claude Code divider-less single-question AskUserQuestion right below user "❯ ..."
+    // and assistant "● ..." turns + 2-line wrapped question -> must NEVER turn chat lines into
+    // green options and must merge the 2-line question into ONE bold header!
+    const livePhoneAskUser = [
+      '* Sautéed for 9m 13s · done 11:31 PM',
+      '❯ Pop up an option dialog for me to test',
+      '● Sure, popping a real AskUserQuestion dialog right now!',
+      '  Thought for 1s',
+      '☐ Release',
+      '',
+      'How does this option dialog look on your phone',
+      '— and do you want to publish v0.4.2 now?',
+      '',
+      '❯ 1. Wait for feedback first (Recommended)',
+      '     Keep commit on main for now',
+      '  2. Publish v0.4.2 to npm now',
+      '     Trigger GitHub Actions npm publish immediately',
+      '  3. Just testing mobile UI',
+      '     Just checking the mobile card look and feel',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: livePhoneAskUser, clean: livePhoneAskUser };
+    await waitFor(
+      async () => {
+        const t = await panel.innerText();
+        const cnt = await panel.locator('[data-testid="interactive-menu-option"]').count();
+        return cnt === 3 && t.includes('Wait for feedback first') && !t.includes('Pop up an option dialog');
+      },
+      { label: 'Divider-less AskUserQuestion excludes prior ❯/● chat turns and renders exactly 3 options' },
+    );
+    assert.equal(await panel.locator('[data-testid="interactive-menu-option"][data-selected="true"]').count(), 1);
+    const mergedHeader = panel.locator('[data-testid="interactive-panel-list"] div.font-semibold', {
+      hasText: 'How does this option dialog look on your phone — and do you want to publish v0.4.2 now?',
+    });
+    await mergedHeader.waitFor({ state: 'visible' });
+
     // 2e. Claude Bash command permission dialog -> 'Approval' card preserves Bash command + npm test & 1. Yes / 2. No
     const bashPermMenu = [
       '────────────────────────────',
