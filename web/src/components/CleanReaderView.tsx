@@ -476,7 +476,7 @@ const INTERACTIVE_HEADER_RE =
   /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help$|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b/i;
 
 const INTERACTIVE_HINT_RE =
-  /\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b/i;
+  /\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|←\s*[\/·]?\s*→|\bto\s+adjust\s+(?:effort|thinking)\b|[▌▍▎▏]/i;
 
 const INTERACTIVE_MENU_SIGNAL_RE =
   /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
@@ -577,18 +577,46 @@ function parseInteractiveMenuItems(lines: string[]): {
     }
   }
 
-  // Mark unnumbered sibling option lines directly adjacent to cursor options (e.g., Pi / OpenCode / Copilot)
-  const optionLineIndices = new Set<number>([...cursorLineIndices, ...numberedLineIndices]);
-  if (cursorLineIndices.size > 0 && numberedLineIndices.size === 0) {
-    const isMetaOrChrome = (line: string): boolean =>
-      line === '↑' ||
-      line === '↓' ||
-      INTERACTIVE_HEADER_RE.test(line) ||
-      INTERACTIVE_HINT_RE.test(line) ||
-      COMMAND_ECHO_PREFIX_RE.test(line) ||
-      /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Use arrow|Press|Tip:)/i.test(line) ||
-      /^[⎿└├]/.test(line);
+  const isMetaOrChrome = (line: string): boolean =>
+    line === '↑' ||
+    line === '↓' ||
+    INTERACTIVE_HEADER_RE.test(line) ||
+    INTERACTIVE_HINT_RE.test(line) ||
+    COMMAND_ECHO_PREFIX_RE.test(line) ||
+    /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to filter|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
+      line
+    ) ||
+    /^[⎿└├]/.test(line);
 
+  // Mark unnumbered option lines:
+  //  - If numbered options (e.g. 1..9 in Claude Code) exist, unnumbered lines AFTER the last numbered
+  //    option (items 10, 11, 12...) are real selectable options until a meta/hint/effort line appears.
+  //  - If no numbered options exist (e.g. Pi / OpenCode / Copilot), expand adjacent siblings around cursor rows.
+  const optionLineIndices = new Set<number>([...cursorLineIndices, ...numberedLineIndices]);
+  const wrappedDescLineIndices = new Set<number>();
+
+  if (numberedLineIndices.size > 0) {
+    const sortedNum = Array.from(numberedLineIndices).sort((a, b) => a - b);
+    const firstNum = sortedNum[0];
+    const lastNum = sortedNum[sortedNum.length - 1];
+
+    // Lines between numbered rows (e.g. wrapped description under "2. Sonnet") attach to the previous option
+    for (let i = firstNum + 1; i < lastNum; i++) {
+      if (optionLineIndices.has(i)) continue;
+      if (!isMetaOrChrome(lines[i].trim())) {
+        wrappedDescLineIndices.add(i);
+      }
+    }
+
+    // Unnumbered options after item 9 (items 10+) remain selectable until hitting footer/effort/hint chrome
+    for (let i = lastNum + 1; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (isMetaOrChrome(trimmed)) {
+        break;
+      }
+      optionLineIndices.add(i);
+    }
+  } else if (cursorLineIndices.size > 0) {
     let changed = true;
     while (changed) {
       changed = false;
@@ -609,6 +637,14 @@ function parseInteractiveMenuItems(lines: string[]): {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
+    if (wrappedDescLineIndices.has(i)) {
+      const prev = items[items.length - 1];
+      if (prev && prev.kind === 'option') {
+        const extra = line.replace(/\s{2,}/g, ' ');
+        prev.description = prev.description ? `${prev.description} ${extra}` : extra;
+        continue;
+      }
+    }
     if (line === '↑') {
       items.push({ kind: 'scroll', direction: 'up' });
       continue;
@@ -670,7 +706,7 @@ function sliceActivePanelFromRaw(
   const trimmedLines = stripTrailingStatusChrome(sanitized.split('\n'), brand);
   if (trimmedLines.length === 0) return [];
 
-  const windowStart = Math.max(0, trimmedLines.length - 40);
+  const windowStart = Math.max(0, trimmedLines.length - 65);
   const windowLines = trimmedLines.slice(windowStart);
 
   // Rule 1: Explicit interactive dialog header (e.g. "Select Model and Effort", "Select model", "Help")
@@ -833,7 +869,7 @@ function InteractiveCommandCard({
       const delta = optionIndex - panel.selectedOptionIndex;
       if (delta !== 0) {
         const key = delta > 0 ? 'Down' : 'Up';
-        const steps = Math.min(20, Math.abs(delta));
+        const steps = Math.min(50, Math.abs(delta));
         void sendKeySequence(Array.from({ length: steps }, () => key));
         return;
       }
@@ -890,7 +926,7 @@ function InteractiveCommandCard({
           <span>Waiting for {panel.title} output…</span>
         </div>
       ) : (
-        <div className="max-h-80 space-y-1 overflow-y-auto px-3 py-2.5">
+        <div className="max-h-[55dvh] space-y-1 overflow-y-auto px-3 py-2.5">
           {panel.items.map((item, i) => {
             if (item.kind === 'header') {
               return (
