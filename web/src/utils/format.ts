@@ -62,6 +62,7 @@ const AGENT_ALIASES: Record<string, string> = {
   'devin cli': 'devin',
   'kiro-cli': 'kiro',
   'kiro cli': 'kiro',
+  'π': 'pi',
 };
 
 const AGENT_THEMES: Record<string, AgentMeta> = {
@@ -341,6 +342,7 @@ const KNOWN_AGENT_KEYS = [
 const KNOWN_AI_AGENT_IDS = new Set<string>(KNOWN_AGENT_KEYS);
 
 const GEMINI_TITLE_RE = /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i;
+const PI_TITLE_RE = /^π(?:\s|$|-)/;
 
 const KNOWN_AGENT_MATCHERS: readonly { brand: string; re: RegExp }[] = [
   ...Object.entries(AGENT_ALIASES).map(([alias, brand]) => ({
@@ -396,6 +398,7 @@ export function inferAgentBrandFromText(text?: string | null): AgentBrand | null
   const trimmed = (text || '').trim();
   if (!trimmed) return null;
   if (GEMINI_TITLE_RE.test(trimmed)) return 'gemini';
+  if (PI_TITLE_RE.test(trimmed)) return 'pi';
   for (const matcher of KNOWN_AGENT_MATCHERS) {
     if (matcher.re.test(trimmed)) return matcher.brand;
   }

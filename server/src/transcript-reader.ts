@@ -43,6 +43,8 @@ export interface TranscriptReaderOptions {
   codexSessionsDir?: string;
   copilotSessionStateDir?: string;
   geminiDir?: string;
+  piSessionsDir?: string;
+  opencodeDbPath?: string;
   visibleText?: string;
 }
 
@@ -297,6 +299,87 @@ const GEMINI_SHELL_BOOTSTRAP_RE =
 const GEMINI_STARTUP_CHROME_RE =
   /\bGemini CLI\s+v?\d|\bAuthenticated with\b|\bupdate available\b|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions|Be specific for the best results|Type your message|@path\/to\/file|workspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bShift\+Tab\b|\?\s+for shortcuts\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$|\bCtrl\+[A-Za-z0-9]/i;
 const GEMINI_TITLE_STATUS_RE = /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i;
+const PI_TITLE_RE = /^π(?:\s|$|-)/;
+const OPENCODE_TITLE_RE = /^opencode(?:\s|$|-)/i;
+
+const PI_SHELL_BOOTSTRAP_RE =
+  /^(?:(?:\([^)]+\)\s*)?PS\s+[^>]*>(?:\s*(?:&\s*)?.*)?$|Windows PowerShell\b|PowerShell\s+7\b|Copyright\s*\(C\)\s*Microsoft\b|Loading personal and system profiles\b|[❯›>$]\s*(?:&\s*)?pi(?:\s+.*)?$)/i;
+const PI_STARTUP_CHROME_RE =
+  /^pi\s+v?\d+\.\d+|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^Update Available$|^New version\s+\S+\s+is available\b|^Changelog:\s*https?:\/\/|^Warning:\s+No models available\b|^\d+(?:\.\d+)?%\/\d+\s*\([^)]*\)|^~$/i;
+const PI_RESOURCE_SECTION_RE =
+  /^\[(?:Context|Skills|Skill conflicts|Extensions|Prompts|Themes)\]$/i;
+
+export function isFreshPiScreen(visibleText?: string): boolean {
+  if (!visibleText) return false;
+  const lines = visibleText.split(/\r?\n/);
+  let inResourceSection = false;
+  let inNoModelsWarning = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine
+      .replace(/^\s*[│┃║|]\s?/, '')
+      .replace(/\s?[│┃║|]\s*$/, '')
+      .trim();
+    if (!line) {
+      inResourceSection = false;
+      inNoModelsWarning = false;
+      continue;
+    }
+
+    if (GEMINI_DIVIDER_RE.test(line)) continue;
+    if (/^[❯›>$]\s*$/.test(line)) continue;
+    if (PI_SHELL_BOOTSTRAP_RE.test(line)) {
+      inResourceSection = false;
+      continue;
+    }
+    if (PI_RESOURCE_SECTION_RE.test(line)) {
+      inResourceSection = true;
+      continue;
+    }
+    if (inResourceSection) continue;
+    if (/^Warning:\s+No models available\b/i.test(line)) {
+      inNoModelsWarning = true;
+      continue;
+    }
+    if (inNoModelsWarning && /pi-coding-agent[/\\]docs[/\\](?:providers|models)\.md/i.test(line)) {
+      continue;
+    }
+    inNoModelsWarning = false;
+    if (PI_STARTUP_CHROME_RE.test(line)) continue;
+
+    return false;
+  }
+
+  return true;
+}
+
+const OPENCODE_DIVIDER_RE =
+  /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬│┃║╹╻╸╺╵╷|▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟▔▁\-_=~·•*]+$/;
+const OPENCODE_SHELL_BOOTSTRAP_RE =
+  /^(?:(?:\([^)]+\)\s*)?PS\s+[^>]*>(?:\s*(?:&\s*)?.*)?$|Windows PowerShell\b|PowerShell\s+7\b|Copyright\s*\(C\)\s*Microsoft\b|Loading personal and system profiles\b|[❯›>$]\s*(?:&\s*)?opencode(?:\s+.*)?$)/i;
+const OPENCODE_STARTUP_CHROME_RE =
+  /^Ask anything[….]+|^Build\s*·\s*.*\bOpenCode\b|\btab\s+agents\b.*\bctrl\+p\b|^[●•]\s*Tip\s+Run\s+\/connect\b|^~\s+\d+\.\d+\.\d+$/i;
+
+export function isFreshOpenCodeScreen(visibleText?: string): boolean {
+  if (!visibleText) return false;
+  const lines = visibleText.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine
+      .replace(/^\s*[│┃║|]\s?/, '')
+      .replace(/\s?[│┃║|]\s*$/, '')
+      .trim();
+    if (!line) continue;
+    if (OPENCODE_DIVIDER_RE.test(line)) continue;
+    if (/^[❯›>$]\s*$/.test(line)) continue;
+    if (OPENCODE_SHELL_BOOTSTRAP_RE.test(line)) continue;
+    if (OPENCODE_STARTUP_CHROME_RE.test(line)) continue;
+
+    return false;
+  }
+
+  return true;
+}
 
 export function isFreshGeminiScreen(visibleText?: string): boolean {
   if (!visibleText) return false;
@@ -2380,6 +2463,690 @@ export async function readGeminiTranscript(
   return null;
 }
 
+export function encodePiSessionDir(cwd: string): string {
+  const cleaned = cwd.trim().replace(/[\\/]+$/, '');
+  const safePath = cleaned.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-');
+  return `--${safePath}--`;
+}
+
+function getDefaultPiSessionsDir(): string {
+  const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  const baseDir = customAgentDir || path.join(os.homedir(), '.pi', 'agent');
+  return path.join(baseDir, 'sessions');
+}
+
+function toIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value).toISOString();
+  }
+  return undefined;
+}
+
+function extractPiTextContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const rec = block as Record<string, unknown>;
+    if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+      parts.push(rec.text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+export function parsePiJsonlContent(
+  content: string,
+  fallbackSessionId: string,
+  updatedAt: number = Date.now(),
+): ChatTranscript | null {
+  const rawLines = content.split(/\r?\n/);
+  const entries: Record<string, unknown>[] = [];
+  let sessionId = fallbackSessionId;
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const obj = parsed as Record<string, unknown>;
+      if (obj.type === 'session') {
+        if (typeof obj.id === 'string' && obj.id.trim()) {
+          sessionId = obj.id.trim();
+        }
+        continue;
+      }
+      entries.push(obj);
+    } catch {
+      // Skip malformed line
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  // Follow active tree branch from the latest entry back via parentId if tree IDs are present
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const entry of entries) {
+    if (typeof entry.id === 'string' && entry.id) {
+      byId.set(entry.id, entry);
+    }
+  }
+
+  let orderedEntries: Record<string, unknown>[] = entries;
+  const lastEntry = entries[entries.length - 1];
+  if (typeof lastEntry?.id === 'string' && byId.size > 0) {
+    const branch: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let cursor: Record<string, unknown> | undefined = lastEntry;
+    while (cursor) {
+      const cid = typeof cursor.id === 'string' ? cursor.id : '';
+      if (cid) {
+        if (seen.has(cid)) break;
+        seen.add(cid);
+      }
+      branch.push(cursor);
+      const pid: string = typeof cursor.parentId === 'string' ? cursor.parentId : '';
+      cursor = pid ? byId.get(pid) : undefined;
+    }
+    if (branch.length > 0) {
+      orderedEntries = branch.reverse();
+    }
+  }
+
+  const messages: ChatMessage[] = [];
+  const toolIndex = new Map<string, ChatToolCall>();
+  let msgSeq = 0;
+
+  for (const entry of orderedEntries) {
+    if (entry.type !== 'message') continue;
+    const msg = entry.message;
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+    const m = msg as Record<string, unknown>;
+    const role = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
+    const ts = toIsoTimestamp(entry.timestamp) ?? toIsoTimestamp(m.timestamp);
+    const id = typeof entry.id === 'string' && entry.id ? entry.id : `pi-${++msgSeq}`;
+
+    if (role === 'user') {
+      const text = extractPiTextContent(m.content);
+      if (!text) continue;
+      messages.push({
+        id,
+        role: 'user',
+        text,
+        timestamp: ts,
+      });
+      continue;
+    }
+
+    if (role === 'assistant') {
+      const textParts: string[] = [];
+      const thinkingParts: string[] = [];
+      const tools: ChatToolCall[] = [];
+
+      if (typeof m.content === 'string') {
+        if (m.content.trim()) textParts.push(m.content.trim());
+      } else if (Array.isArray(m.content)) {
+        for (const item of m.content) {
+          if (!item || typeof item !== 'object') continue;
+          const block = item as Record<string, unknown>;
+          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            textParts.push(block.text.trim());
+          } else if (
+            block.type === 'thinking' &&
+            typeof block.thinking === 'string' &&
+            block.thinking.trim()
+          ) {
+            thinkingParts.push(block.thinking.trim());
+          } else if (block.type === 'toolCall') {
+            const name =
+              typeof block.name === 'string' && block.name.trim() ? block.name.trim() : 'tool';
+            const callId =
+              typeof block.id === 'string' && block.id.trim()
+                ? block.id.trim()
+                : `${id}-tool-${tools.length + 1}`;
+            const rawArgs = block.arguments;
+            const inputStr =
+              rawArgs !== undefined
+                ? truncateText(
+                    typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs, null, 2),
+                    MAX_TOOL_INPUT_CHARS,
+                  )
+                : undefined;
+            const toolCall: ChatToolCall = {
+              id: callId,
+              name,
+              summary: summarizeToolCall(name, rawArgs),
+              input: inputStr,
+              status: 'running',
+            };
+            tools.push(toolCall);
+            toolIndex.set(callId, toolCall);
+          }
+        }
+      }
+
+      const text = textParts.join('\n\n').trim();
+      const thinkingRaw = thinkingParts.join('\n\n').trim();
+      const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
+      const model =
+        typeof m.responseModel === 'string' && m.responseModel.trim()
+          ? m.responseModel.trim()
+          : typeof m.model === 'string' && m.model.trim()
+            ? m.model.trim()
+            : undefined;
+
+      if (!text && !thinking && tools.length === 0) continue;
+
+      messages.push({
+        id,
+        role: 'assistant',
+        text,
+        thinking,
+        tools: tools.length > 0 ? tools : undefined,
+        model,
+        timestamp: ts,
+      });
+      continue;
+    }
+
+    if (role === 'toolresult') {
+      const callId = typeof m.toolCallId === 'string' ? m.toolCallId.trim() : '';
+      const target = callId ? toolIndex.get(callId) : undefined;
+      if (target) {
+        const outputText = extractPiTextContent(m.content);
+        if (outputText) {
+          target.output = truncateText(outputText, MAX_TOOL_OUTPUT_CHARS);
+        }
+        target.status = m.isError === true ? 'error' : 'done';
+      }
+    }
+  }
+
+  if (messages.length === 0) return null;
+
+  const capped = messages.length > MAX_MESSAGES ? messages.slice(-MAX_MESSAGES) : messages;
+  const lastPreview = computeLastPreview(capped);
+  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
+
+  return {
+    source: 'pi',
+    sessionId,
+    messages: capped,
+    lastPreview,
+    updatedAt: lastActivityAt,
+  };
+}
+
+async function readOrParsePiFile(
+  filePath: string,
+  fallbackSessionId: string,
+): Promise<ChatTranscript | null> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const cached = transcriptCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.transcript;
+  }
+
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const transcript = parsePiJsonlContent(raw, fallbackSessionId, Math.round(stat.mtimeMs));
+  if (!transcript) return null;
+
+  transcriptCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    transcript,
+    continuedInSessionId: null,
+    titles: new Set(),
+  });
+
+  return transcript;
+}
+
+export async function readPiTranscript(
+  pane: HerdrPane,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const sessionValue =
+    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+
+  // 1. Direct JSONL file path from agent_session
+  if (sessionValue && (pane.agent_session?.kind === 'path' || sessionValue.endsWith('.jsonl'))) {
+    const direct = await readOrParsePiFile(sessionValue, path.basename(sessionValue, '.jsonl'));
+    if (direct) return direct;
+  }
+
+  if (!sessionValue && opts?.visibleText && isFreshPiScreen(opts.visibleText)) {
+    return null;
+  }
+
+  const cwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
+  if (!cwd) return null;
+
+  const sessionsRoot = opts?.piSessionsDir ?? getDefaultPiSessionsDir();
+  const cwdSessionDir = path.join(sessionsRoot, encodePiSessionDir(cwd));
+
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(cwdSessionDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const candidates: Array<{ fullPath: string; name: string; stat: fs.Stats }> = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+    const fullPath = path.join(cwdSessionDir, entry.name);
+    try {
+      const st = await fs.promises.stat(fullPath);
+      if (st.size > 0) {
+        candidates.push({ fullPath, name: entry.name, stat: st });
+      }
+    } catch {
+      // Ignore unreadable file
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+
+  if (sessionValue) {
+    for (const cand of candidates) {
+      if (cand.name.includes(sessionValue)) {
+        const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
+        if (transcript) return transcript;
+      }
+    }
+    for (const cand of candidates.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
+      const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
+      if (transcript && transcript.sessionId === sessionValue) {
+        return transcript;
+      }
+    }
+  }
+
+  if (opts?.visibleText && opts.visibleText.trim()) {
+    for (const cand of candidates.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
+      const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
+      if (transcript && transcriptMatchesVisibleText(transcript, opts.visibleText)) {
+        return transcript;
+      }
+    }
+  }
+
+  const newest = candidates[0];
+  if (sessionValue || Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+    return readOrParsePiFile(newest.fullPath, path.basename(newest.name, '.jsonl'));
+  }
+
+  return null;
+}
+
+export interface OpenCodeMessageRow {
+  id: string;
+  time_created: number;
+  time_updated: number;
+  data: string;
+}
+
+export interface OpenCodePartRow {
+  id: string;
+  message_id: string;
+  time_created: number;
+  time_updated: number;
+  data: string;
+}
+
+function getDefaultOpenCodeDbPath(): string {
+  const xdgData = process.env.XDG_DATA_HOME?.trim();
+  const base = xdgData || path.join(os.homedir(), '.local', 'share');
+  return path.join(base, 'opencode', 'opencode.db');
+}
+
+export function parseOpenCodeSessionRows(
+  sessionId: string,
+  messageRows: OpenCodeMessageRow[],
+  partRows: OpenCodePartRow[],
+  fallbackUpdatedAt: number = Date.now(),
+): ChatTranscript | null {
+  if (messageRows.length === 0) return null;
+
+  const partsByMessage = new Map<string, OpenCodePartRow[]>();
+  for (const part of partRows) {
+    const arr = partsByMessage.get(part.message_id);
+    if (arr) {
+      arr.push(part);
+    } else {
+      partsByMessage.set(part.message_id, [part]);
+    }
+  }
+
+  const messages: ChatMessage[] = [];
+
+  for (const row of messageRows) {
+    let meta: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.data) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      continue;
+    }
+
+    const roleRaw = typeof meta.role === 'string' ? meta.role.trim().toLowerCase() : '';
+    if (roleRaw !== 'user' && roleRaw !== 'assistant') continue;
+
+    const msgParts = partsByMessage.get(row.id) ?? [];
+    const textParts: string[] = [];
+    const thinkingParts: string[] = [];
+    const tools: ChatToolCall[] = [];
+
+    for (const partRow of msgParts) {
+      let part: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(partRow.data) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        part = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const partType = typeof part.type === 'string' ? part.type.trim().toLowerCase() : '';
+      if (partType === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        if (part.ignored !== true && part.synthetic !== true) {
+          textParts.push(part.text.trim());
+        }
+      } else if (
+        (partType === 'reasoning' || partType === 'thinking') &&
+        typeof part.text === 'string' &&
+        part.text.trim()
+      ) {
+        thinkingParts.push(part.text.trim());
+      } else if (partType === 'tool') {
+        const name =
+          (typeof part.tool === 'string' && part.tool.trim()) ||
+          (typeof part.name === 'string' && part.name.trim()) ||
+          'tool';
+        const callId =
+          (typeof part.callID === 'string' && part.callID.trim()) ||
+          (typeof part.callId === 'string' && part.callId.trim()) ||
+          partRow.id;
+        const state =
+          part.state && typeof part.state === 'object' && !Array.isArray(part.state)
+            ? (part.state as Record<string, unknown>)
+            : {};
+        const stateStatus =
+          typeof state.status === 'string' ? state.status.trim().toLowerCase() : '';
+        const status: ChatToolCall['status'] =
+          stateStatus === 'error'
+            ? 'error'
+            : stateStatus === 'completed' || stateStatus === 'done'
+              ? 'done'
+              : 'running';
+
+        const rawInput = state.input;
+        const inputStr =
+          rawInput !== undefined
+            ? truncateText(
+                typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput, null, 2),
+                MAX_TOOL_INPUT_CHARS,
+              )
+            : undefined;
+        const rawOutput =
+          stateStatus === 'error'
+            ? (typeof state.error === 'string' && state.error) || state.output
+            : state.output;
+        const outputStr =
+          rawOutput !== undefined && rawOutput !== null
+            ? truncateText(
+                typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2),
+                MAX_TOOL_OUTPUT_CHARS,
+              )
+            : undefined;
+        const title = typeof state.title === 'string' ? state.title.trim() : '';
+
+        tools.push({
+          id: callId,
+          name,
+          summary: title || summarizeToolCall(name, rawInput),
+          input: inputStr,
+          output: outputStr,
+          status,
+        });
+      }
+    }
+
+    const text = textParts.join('\n\n').trim();
+    const thinkingRaw = thinkingParts.join('\n\n').trim();
+    const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
+    if (!text && !thinking && tools.length === 0) continue;
+
+    const modelObj =
+      meta.model && typeof meta.model === 'object' && !Array.isArray(meta.model)
+        ? (meta.model as Record<string, unknown>)
+        : null;
+    const model =
+      (typeof meta.modelID === 'string' && meta.modelID.trim()) ||
+      (typeof modelObj?.modelID === 'string' && modelObj.modelID.trim()) ||
+      undefined;
+
+    const timeObj =
+      meta.time && typeof meta.time === 'object' && !Array.isArray(meta.time)
+        ? (meta.time as Record<string, unknown>)
+        : null;
+    const tsMs =
+      (typeof timeObj?.completed === 'number' && timeObj.completed) ||
+      (typeof timeObj?.created === 'number' && timeObj.created) ||
+      (typeof row.time_updated === 'number' && row.time_updated) ||
+      (typeof row.time_created === 'number' && row.time_created) ||
+      undefined;
+
+    messages.push({
+      id: row.id,
+      role: roleRaw,
+      text,
+      thinking,
+      tools: tools.length > 0 ? tools : undefined,
+      model,
+      timestamp: toIsoTimestamp(tsMs),
+    });
+  }
+
+  if (messages.length === 0) return null;
+
+  const capped = messages.length > MAX_MESSAGES ? messages.slice(-MAX_MESSAGES) : messages;
+  const lastPreview = computeLastPreview(capped);
+  const lastActivityAt = resolveLastMessageTimestamp(capped, fallbackUpdatedAt);
+
+  return {
+    source: 'opencode',
+    sessionId,
+    messages: capped,
+    lastPreview,
+    updatedAt: lastActivityAt,
+  };
+}
+
+interface NodeSqliteModule {
+  DatabaseSync: new (
+    location: string,
+    options?: { readOnly?: boolean },
+  ) => {
+    prepare(sql: string): { all(...params: unknown[]): unknown[]; get(...params: unknown[]): unknown };
+    close(): void;
+  };
+}
+
+let cachedSqliteModule: NodeSqliteModule | null | undefined;
+
+async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
+  if (cachedSqliteModule !== undefined) {
+    return cachedSqliteModule;
+  }
+  try {
+    const mod = (await import('node:sqlite')) as unknown as NodeSqliteModule;
+    cachedSqliteModule = typeof mod?.DatabaseSync === 'function' ? mod : null;
+  } catch {
+    cachedSqliteModule = null;
+  }
+  return cachedSqliteModule;
+}
+
+export async function readOpenCodeTranscript(
+  pane: HerdrPane,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const sessionValue =
+    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+
+  if (!sessionValue && opts?.visibleText && isFreshOpenCodeScreen(opts.visibleText)) {
+    return null;
+  }
+
+  const dbPath = opts?.opencodeDbPath ?? getDefaultOpenCodeDbPath();
+  let dbStat: fs.Stats;
+  try {
+    dbStat = await fs.promises.stat(dbPath);
+    if (!dbStat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  // Include WAL file mtime/size in cache key since SQLite WAL writes update -wal before main db
+  let walMtime = 0;
+  let walSize = 0;
+  try {
+    const walStat = await fs.promises.stat(`${dbPath}-wal`);
+    walMtime = walStat.mtimeMs;
+    walSize = walStat.size;
+  } catch {
+    // No active WAL file
+  }
+
+  const sqlite = await loadNodeSqlite();
+  if (!sqlite) return null;
+
+  const cwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
+  const targetCwd = cwd ? normalizeFsPath(cwd) : '';
+  const cacheKey = `opencode::${dbPath}::${sessionValue || targetCwd}`;
+  const combinedMtime = Math.max(dbStat.mtimeMs, walMtime);
+  const combinedSize = dbStat.size + walSize;
+
+  const cached = transcriptCache.get(cacheKey);
+  if (cached && cached.mtimeMs === combinedMtime && cached.size === combinedSize) {
+    return cached.transcript;
+  }
+
+  let db: InstanceType<NodeSqliteModule['DatabaseSync']> | null = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+
+    interface SessionRow {
+      id: string;
+      directory: string;
+      time_updated: number;
+    }
+
+    let matchedSessions: SessionRow[] = [];
+    if (sessionValue) {
+      const exact = db
+        .prepare('SELECT id, directory, time_updated FROM session WHERE id = ? LIMIT 1')
+        .get(sessionValue) as SessionRow | undefined;
+      if (exact) {
+        matchedSessions = [exact];
+      }
+    }
+
+    if (matchedSessions.length === 0 && targetCwd) {
+      const recentRows = db
+        .prepare(
+          'SELECT id, directory, time_updated FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 30',
+        )
+        .all() as SessionRow[];
+      matchedSessions = recentRows.filter(
+        (r) => typeof r.directory === 'string' && normalizeFsPath(r.directory) === targetCwd,
+      );
+    }
+
+    if (matchedSessions.length === 0) return null;
+
+    const readSession = (row: SessionRow): ChatTranscript | null => {
+      const msgRows = db!
+        .prepare(
+          'SELECT id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created ASC',
+        )
+        .all(row.id) as OpenCodeMessageRow[];
+      if (msgRows.length === 0) return null;
+      const partRows = db!
+        .prepare(
+          'SELECT id, message_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY time_created ASC',
+        )
+        .all(row.id) as OpenCodePartRow[];
+      return parseOpenCodeSessionRows(
+        row.id,
+        msgRows,
+        partRows,
+        typeof row.time_updated === 'number' ? row.time_updated : Math.round(combinedMtime),
+      );
+    };
+
+    let chosen: ChatTranscript | null = null;
+    if (opts?.visibleText && opts.visibleText.trim() && matchedSessions.length > 1) {
+      for (const s of matchedSessions.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
+        const candidate = readSession(s);
+        if (candidate && transcriptMatchesVisibleText(candidate, opts.visibleText)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!chosen) {
+      const newest = matchedSessions[0];
+      if (sessionValue || Date.now() - newest.time_updated < CWD_FALLBACK_MAX_AGE_MS) {
+        chosen = readSession(newest);
+      }
+    }
+
+    if (!chosen) return null;
+
+    transcriptCache.set(cacheKey, {
+      mtimeMs: combinedMtime,
+      size: combinedSize,
+      transcript: chosen,
+      continuedInSessionId: null,
+      titles: new Set(),
+    });
+    return chosen;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
+
 const transcriptAdapters: TranscriptAdapter[] = [
   {
     id: 'claude',
@@ -2431,6 +3198,20 @@ const transcriptAdapters: TranscriptAdapter[] = [
     match: (agentName: string) => agentName === 'gemini' || agentName.includes('gemini'),
     read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
       return readGeminiTranscript(pane, opts);
+    },
+  },
+  {
+    id: 'pi',
+    match: (agentName: string) => agentName === 'pi' || agentName === 'π',
+    read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
+      return readPiTranscript(pane, opts);
+    },
+  },
+  {
+    id: 'opencode',
+    match: (agentName: string) => agentName === 'opencode' || agentName.includes('opencode'),
+    read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
+      return readOpenCodeTranscript(pane, opts);
     },
   },
 ];
@@ -2485,6 +3266,10 @@ export async function readPaneTranscript(
     ).trim();
     if (GEMINI_TITLE_STATUS_RE.test(title)) {
       agentName = 'gemini';
+    } else if (PI_TITLE_RE.test(title)) {
+      agentName = 'pi';
+    } else if (OPENCODE_TITLE_RE.test(title)) {
+      agentName = 'opencode';
     }
   }
 

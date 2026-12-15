@@ -51,18 +51,19 @@ type Block =
 // eslint-disable-next-line no-control-regex
 const STRAY_ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PURE_BORDER_RE =
-  /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬│┃║|▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟▔▁\-_=~·•*]+$/;
+  /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬│┃║╹╻╸╺╵╷|▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟▔▁\-_=~·•*]+$/;
 const BLOCK_ART_CHAR_RE = /[▀▄█▌▐░▒▓▘▝▙▚▛▜▞▟]/;
 const COPILOT_TAB_BAR_RE =
   /^Current\s{2,}Sessions(?:\s{2,}Issues|\s{2,}Pull requests|\s{2,}Gists|\b)/i;
 const LONG_RULE_RE = /[─━═]{6,}/g;
 const PROMPT_RE = /^(?:[❯›>]|PS\s+[^>]+>|\$)\s+(.+)$/;
 const TUI_PLACEHOLDER_PROMPT_RE =
-  /^[❯›>$]\s*(?:Type your message|Ask anything|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
+  /^[❯›>$]?\s*(?:Type your message|Ask anything[….]+|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 const TIPS_HEADER_RE = /^Tips for getting started:?$/i;
+const PI_RESOURCE_SECTION_HEADER_RE = /^\[(?:Context|Skills|Skill conflicts|Extensions|Prompts|Themes)\]$/i;
 const AI_TUI_CHROME_RE =
-  /\bGemini CLI\s+v?\d|OpenAI Codex\s*\(v|\bCopilot\s+v\d|\bClaude Code\s+v\d|\bAuthenticated with\s+|\bupdate available\b|\bupdate successful\b|new version will be used|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions,\s*edit code,?\s*or run commands|Be specific for the best results|\bWelcome back\b|^Getting started\b|\?\s+for shortcuts\b|\bShift\+Tab\b|\bCtrl\+[A-Za-z0-9]|\bworkspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bbypass permissions\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$/i;
+  /\bGemini CLI\s+v?\d|OpenAI Codex\s*\(v|\bCopilot\s+v\d|\bClaude Code\s+v\d|^pi\s+v?\d+\.\d+|\bAuthenticated with\s+|\bupdate available\b|\bupdate successful\b|^new version\s+\S+\s+is available\b|^changelog:\s*https?:\/\/|new version will be used|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions,\s*edit code,?\s*or run commands|Be specific for the best results|\bWelcome back\b|^Getting started\b|\?\s+for shortcuts\b|\bShift\+Tab\b|\bCtrl\+[A-Za-z0-9]|\btab\s+agents\b.*\bctrl\+p\b|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^Build\s*·\s*.*\bOpenCode\b|^[●•]\s*Tip\s+Run\s+\/connect\b|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^\d+(?:\.\d+)?%\/\d+\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|\bworkspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bbypass permissions\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$/i;
 const WIDE_STATUS_FOOTER_RE =
   /\bno sandbox\b|\bworkspace\s*\(\/directory\)|\bbranch\b.*\bsandbox\b|\bsandbox\b.*\bbranch\b/i;
 const GEMINI_READY_TITLE_RE = /^[◇✦]\s*Ready\b/i;
@@ -192,6 +193,7 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
   let i = 0;
   let blankStreak = 0;
   let inTipsBlock = false;
+  let inPiResourceSection = false;
 
   while (i < lines.length) {
     const rawLine = lines[i];
@@ -201,6 +203,9 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
       blankStreak++;
       if (blankStreak > 1) {
         inTipsBlock = false;
+      }
+      if (inPiResourceSection) {
+        inPiResourceSection = false;
       }
       if (blankStreak <= 1) {
         const last = blocks[blocks.length - 1];
@@ -292,6 +297,15 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
           continue;
         }
         inTipsBlock = false;
+      }
+      if (PI_RESOURCE_SECTION_HEADER_RE.test(cleanTrimmed)) {
+        inPiResourceSection = true;
+        i++;
+        continue;
+      }
+      if (inPiResourceSection) {
+        i++;
+        continue;
       }
       if (AI_TUI_CHROME_RE.test(cleanTrimmed) || WIDE_STATUS_FOOTER_RE.test(cleanTrimmed)) {
         i++;

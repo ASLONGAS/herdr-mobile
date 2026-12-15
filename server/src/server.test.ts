@@ -31,11 +31,16 @@ import { createAppServer, type AppServerInstance, type AppServerOptions } from '
 import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
+  encodePiSessionDir,
   hasTranscriptAdapterFor,
   isFreshGeminiScreen,
+  isFreshOpenCodeScreen,
+  isFreshPiScreen,
   listTranscriptAdapterIds,
   parseClaudeJsonlContent,
   parseGeminiSessionJson,
+  parseOpenCodeSessionRows,
+  parsePiJsonlContent,
   readClaudeTranscript,
   readCodexTranscript,
   readPaneTranscript,
@@ -3872,6 +3877,332 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('parses Pi JSONL (with branching, thinking, tools) via built-in pi TranscriptAdapter and guards fresh startup screen', async () => {
+    clearTranscriptCaches();
+    assert.equal(hasTranscriptAdapterFor('pi'), true);
+    assert.ok(listTranscriptAdapterIds().includes('pi'));
+    assert.equal(encodePiSessionDir('C:\\Users\\Alice\\repo'), '--C--Users-Alice-repo--');
+    assert.equal(encodePiSessionDir('/home/alice/repo/'), '--home-alice-repo--');
+
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-pi-test-'));
+    try {
+      const piSessionsDir = path.join(tmpRoot, 'sessions');
+      const repoCwd = path.join(tmpRoot, 'demo-repo');
+      const cwdSessionDir = path.join(piSessionsDir, encodePiSessionDir(repoCwd));
+      await fs.promises.mkdir(cwdSessionDir, { recursive: true });
+      await fs.promises.mkdir(repoCwd, { recursive: true });
+
+      const jsonlLines = [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'pi-sess-42',
+          timestamp: '2026-12-15T01:00:00Z',
+          cwd: repoCwd,
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: '2026-12-15T01:00:01Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'Check package.json' }], timestamp: 1797296401000 },
+        }),
+        // Abandoned sibling branch entry (should be excluded when following leaf m4 -> m3 -> m2 -> m1)
+        JSON.stringify({
+          type: 'message',
+          id: 'm-abandoned',
+          parentId: 'm1',
+          timestamp: '2026-12-15T01:00:02Z',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Abandoned draft' }], model: 'gpt-5', timestamp: 1797296402000 },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm2',
+          parentId: 'm1',
+          timestamp: '2026-12-15T01:00:03Z',
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            content: [
+              { type: 'thinking', thinking: 'Reading package.json to inspect scripts.' },
+              { type: 'toolCall', id: 'tc-1', name: 'read', arguments: { path: 'package.json' } },
+            ],
+            timestamp: 1797296403000,
+          },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm3',
+          parentId: 'm2',
+          timestamp: '2026-12-15T01:00:04Z',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'tc-1',
+            toolName: 'read',
+            content: [{ type: 'text', text: '{"name":"demo-repo"}' }],
+            isError: false,
+            timestamp: 1797296404000,
+          },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm4',
+          parentId: 'm3',
+          timestamp: '2026-12-15T01:00:06Z',
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            content: [{ type: 'text', text: 'The package name is **demo-repo**.' }],
+            timestamp: 1797296406000,
+          },
+        }),
+      ].join('\n');
+
+      const direct = parsePiJsonlContent(jsonlLines, 'fallback', 1700000000000);
+      assert.ok(direct);
+      assert.equal(direct.source, 'pi');
+      assert.equal(direct.sessionId, 'pi-sess-42');
+      assert.equal(direct.messages.length, 3);
+      assert.equal(direct.messages[0].text, 'Check package.json');
+      assert.equal(direct.messages[1].thinking, 'Reading package.json to inspect scripts.');
+      assert.equal(direct.messages[1].tools?.[0].status, 'done');
+      assert.match(direct.messages[1].tools?.[0].output ?? '', /demo-repo/);
+      assert.equal(direct.messages[2].text, 'The package name is **demo-repo**.');
+      assert.equal(direct.updatedAt, Date.parse('2026-12-15T01:00:06Z'));
+
+      await fs.promises.writeFile(
+        path.join(cwdSessionDir, '2026-12-15T01-00-00Z_pi-sess-42.jsonl'),
+        jsonlLines,
+        'utf8',
+      );
+
+      const freshPiScreen = [
+        `(base) PS ${repoCwd}> & pi`,
+        ' pi v0.73.1',
+        ' escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more',
+        ' Press ctrl+o to show full startup help and loaded resources.',
+        ' Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.',
+        '[Context]',
+        '  AGENTS.md',
+        '[Skills]',
+        '  arxiv, wiki',
+        '',
+        ' Update Available',
+        ' New version 1.10.0 is available. Run pi update',
+        '~',
+        '0.0%/0 (auto)                                  unknown',
+      ].join('\n');
+      assert.equal(isFreshPiScreen(freshPiScreen), true);
+
+      // Pane recognized purely from Greek pi title "π - demo-repo" even when pane.agent is undefined
+      const piPaneWithoutAgent = {
+        pane_id: 'w8:p1',
+        cwd: repoCwd,
+        terminal_title_stripped: 'π - demo-repo',
+      };
+
+      const freshResult = await readPaneTranscript(piPaneWithoutAgent, {
+        piSessionsDir,
+        visibleText: freshPiScreen,
+      });
+      assert.equal(freshResult, null);
+
+      const activeResult = await readPaneTranscript(piPaneWithoutAgent, {
+        piSessionsDir,
+        visibleText: 'Check package.json\nThe package name is demo-repo.',
+      });
+      assert.ok(activeResult);
+      assert.equal(activeResult.source, 'pi');
+      assert.equal(activeResult.sessionId, 'pi-sess-42');
+      assert.equal(activeResult.lastPreview, 'The package name is demo-repo.');
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('parses OpenCode SQLite messages/parts via built-in opencode TranscriptAdapter with fresh-screen guard', async () => {
+    clearTranscriptCaches();
+    assert.equal(hasTranscriptAdapterFor('opencode'), true);
+    assert.ok(listTranscriptAdapterIds().includes('opencode'));
+
+    const freshOpenCodeScreen = [
+      '█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█',
+      '█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀',
+      '▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀',
+      '┃  Ask anything… "Fix a TODO in the codebase"',
+      '┃  Build · Big Pickle OpenCode',
+      '╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+      'tab agents  ctrl+p commands',
+      '● Tip Run /connect to add an AI provider and start coding',
+      '~   1.19.6',
+    ].join('\n');
+    assert.equal(isFreshOpenCodeScreen(freshOpenCodeScreen), true);
+    assert.equal(isFreshOpenCodeScreen('User: Fix login bug\nAssistant: Updated auth.ts'), false);
+
+    const parsed = parseOpenCodeSessionRows(
+      'ses_oc_1',
+      [
+        {
+          id: 'msg_1',
+          time_created: 1797297000000,
+          time_updated: 1797297000000,
+          data: JSON.stringify({ role: 'user' }),
+        },
+        {
+          id: 'msg_2',
+          time_created: 1797297001000,
+          time_updated: 1797297005000,
+          data: JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4-5', time: { created: 1797297001000, completed: 1797297005000 } }),
+        },
+      ],
+      [
+        {
+          id: 'prt_1',
+          message_id: 'msg_1',
+          time_created: 1797297000000,
+          time_updated: 1797297000000,
+          data: JSON.stringify({ type: 'text', text: 'Summarize server.ts' }),
+        },
+        {
+          id: 'prt_2',
+          message_id: 'msg_2',
+          time_created: 1797297002000,
+          time_updated: 1797297002000,
+          data: JSON.stringify({ type: 'reasoning', text: 'Inspecting server entry point.' }),
+        },
+        {
+          id: 'prt_3',
+          message_id: 'msg_2',
+          time_created: 1797297003000,
+          time_updated: 1797297004000,
+          data: JSON.stringify({
+            type: 'tool',
+            callID: 'call_1',
+            tool: 'read',
+            state: {
+              status: 'completed',
+              title: 'Read server.ts',
+              input: { filePath: 'server/src/server.ts' },
+              output: 'export function createAppServer()',
+            },
+          }),
+        },
+        {
+          id: 'prt_4',
+          message_id: 'msg_2',
+          time_created: 1797297005000,
+          time_updated: 1797297005000,
+          data: JSON.stringify({ type: 'text', text: 'It exposes **createAppServer()**.' }),
+        },
+      ],
+      1797297005000,
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.source, 'opencode');
+    assert.equal(parsed.sessionId, 'ses_oc_1');
+    assert.equal(parsed.messages.length, 2);
+    assert.equal(parsed.messages[1].model, 'claude-sonnet-4-5');
+    assert.equal(parsed.messages[1].thinking, 'Inspecting server entry point.');
+    assert.equal(parsed.messages[1].tools?.[0].summary, 'Read server.ts');
+    assert.equal(parsed.messages[1].tools?.[0].status, 'done');
+    assert.equal(parsed.lastPreview, 'It exposes createAppServer().');
+    assert.equal(parsed.updatedAt, 1797297005000);
+
+    // End-to-end SQLite read when node:sqlite is available (Node 22.5+)
+    let sqliteMod: { DatabaseSync?: new (p: string) => { exec(s: string): void; close(): void } } | null = null;
+    try {
+      sqliteMod = (await import('node:sqlite')) as unknown as {
+        DatabaseSync?: new (p: string) => { exec(s: string): void; close(): void };
+      };
+    } catch {
+      sqliteMod = null;
+    }
+
+    if (sqliteMod?.DatabaseSync) {
+      const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-opencode-db-'));
+      try {
+        const dbPath = path.join(tmpRoot, 'opencode.db');
+        const repoCwd = path.join(tmpRoot, 'project');
+        await fs.promises.mkdir(repoCwd, { recursive: true });
+
+        const now = Date.now();
+        const db = new sqliteMod.DatabaseSync(dbPath);
+        db.exec(`
+          CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+          CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+          CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+        `);
+        const esc = (s: string) => s.replace(/'/g, "''");
+        db.exec(`
+          INSERT INTO session (id, directory, time_updated, time_archived) VALUES ('ses_live_1', '${esc(repoCwd)}', ${now}, NULL);
+          INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('m_u1', 'ses_live_1', ${now - 2000}, ${now - 2000}, '{"role":"user"}');
+          INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('m_a1', 'ses_live_1', ${now - 1000}, ${now}, '{"role":"assistant","modelID":"gpt-5"}');
+          INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('p_u1', 'm_u1', 'ses_live_1', ${now - 2000}, ${now - 2000}, '{"type":"text","text":"Hello OpenCode"}');
+          INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('p_a1', 'm_a1', 'ses_live_1', ${now - 1000}, ${now}, '{"type":"text","text":"Ready to help!"}');
+        `);
+        db.close();
+
+        const ocPane = { pane_id: 'w8:p2', agent: 'opencode', cwd: repoCwd };
+        const skippedFresh = await readPaneTranscript(ocPane, {
+          opencodeDbPath: dbPath,
+          visibleText: freshOpenCodeScreen,
+        });
+        assert.equal(skippedFresh, null);
+
+        const loaded = await readPaneTranscript(ocPane, {
+          opencodeDbPath: dbPath,
+          visibleText: 'Hello OpenCode\nReady to help!',
+        });
+        assert.ok(loaded);
+        assert.equal(loaded.source, 'opencode');
+        assert.equal(loaded.sessionId, 'ses_live_1');
+        assert.equal(loaded.messages.length, 2);
+        assert.equal(loaded.lastPreview, 'Ready to help!');
+      } finally {
+        clearTranscriptCaches();
+        await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('falls back to pane.send_input when agent.prompt fails with agent_not_ready (e.g. launching Pi)', async () => {
+    const mock = new MockHerdrClient();
+    const sentInputs: Array<{ paneId: string; text?: string; keys?: string[] }> = [];
+    mock.sendInput = async (paneId, opts) => {
+      sentInputs.push({ paneId, ...opts });
+    };
+    mock.failAgentPromptWith = new HerdrRpcError(
+      'agent_not_ready',
+      'agent w8:p1 is not an active named agent',
+    );
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/pane/w8%3Ap1/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '/hotkeys', useAgentPrompt: true }),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { ok: boolean; method: string };
+      assert.equal(body.ok, true);
+      assert.equal(body.method, 'pane.send_text');
+      assert.equal(sentInputs.length, 1);
+      assert.deepEqual(sentInputs[0], {
+        paneId: 'w8:p1',
+        text: '/hotkeys',
+        keys: ['enter'],
+      });
+    } finally {
+      await app.close();
     }
   });
 });

@@ -237,7 +237,7 @@ const PREVIEW_CHROME_RE =
   /^(?:[▸►>]+\s*)?(?:bypass permissions|accept edits|plan mode|shift\+tab to cycle|\[OMC#|ctx:\[|branch:|esc to interrupt|[❯›>]\s*$|\|\s*$)/i;
 
 const PREVIEW_BANNER_NOISE_RE =
-  /update available|update successful|new version will be used|see full release notes|openai codex \(v|\bcopilot v|\bgemini cli\s+v?\d|\bauthenticated with\b|attempting to automatically update|installed with npm|type your message|workspace\s*\(\/directory\)|\bno sandbox\b|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/help for more information|create gemini\.md|ask coding questions|be specific for the best results|\b\d+\s+skills?\b|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S|^(?:\([^)]+\)\s*)?ps\s+[^>]*>\s*(?:&\s+\S|(?:claude|codex|copilot|gemini|opencode|cursor|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi|kilo|hermes|qodercli|letta)\b)|^windows powershell\b|^powershell\s+7\b|^loading personal and system profiles\b/i;
+  /update available|update successful|new version\s+\S+\s+is available|new version will be used|see full release notes|^changelog:\s*https?:\/\/|openai codex \(v|\bcopilot v|\bgemini cli\s+v?\d|^pi\s+v?\d+\.\d+|\bauthenticated with\b|attempting to automatically update|installed with npm|type your message|ask anything[….]+|tab agents\s+ctrl\+p|^[●•]\s*tip\s+run\s+\/connect\b|^build\s*·\s*.*\bopencode\b|escape interrupt\s*·|press ctrl\+o to show full startup help|pi can explain its own features|^(?:fd|ripgrep)\s+not found\.\s*downloading|^failed to download (?:fd|ripgrep):|^\d+(?:\.\d+)?%\/\d+\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^\[(?:context|skills|skill conflicts)\]$|\bcollision:$|workspace\s*\(\/directory\)|\bno sandbox\b|getting started|use the tabs above|current\s+sessions\s+issues|detected azure devops|failed to load|administrator-managed setting|welcome back|tips for getting started|\/help for more information|create gemini\.md|ask coding questions|be specific for the best results|\b\d+\s+skills?\b|\/model\s+[—–-]|\/model to change|\/experimental|check for mistakes|shift\+tab|ctx:\[|·\s*\d+%\s+left\b|\?\s+for shortcuts\b|^run powershell\b|^directory:\s+\S|^(?:\([^)]+\)\s*)?ps\s+[^>]*>\s*(?:&\s+\S|(?:claude|codex|copilot|gemini|opencode|cursor|kimi|qwen|grok|devin|cline|droid|amp|kiro|pi|kilo|hermes|qodercli|letta)\b)|^windows powershell\b|^powershell\s+7\b|^loading personal and system profiles\b/i;
 
 function extractPreviewLine(text: string): string {
   const cleaned = stripAnsi(text).replace(/\r/g, '');
@@ -280,7 +280,9 @@ function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
   if (
     agentName.includes('codex') ||
     agentName.includes('copilot') ||
-    agentName.includes('gemini')
+    agentName.includes('gemini') ||
+    agentName === 'pi' ||
+    agentName.includes('opencode')
   ) {
     return true;
   }
@@ -289,7 +291,11 @@ function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
     (typeof pane.terminal_title === 'string' && pane.terminal_title) ||
     ''
   ).trim();
-  return /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i.test(title);
+  return (
+    /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i.test(title) ||
+    /^π(?:\s|$|-)/.test(title) ||
+    /^opencode(?:\s|$|-)/i.test(title)
+  );
 }
 
 function isAgentPromptFallbackError(err: unknown): boolean {
@@ -298,6 +304,7 @@ function isAgentPromptFallbackError(err: unknown): boolean {
     const msg = err.message.toLowerCase();
     if (
       code.includes('agent_not_found') ||
+      code.includes('agent_not_ready') ||
       code.includes('no_agent') ||
       code.includes('not_an_agent') ||
       code.includes('agent_blocked') ||
@@ -305,6 +312,8 @@ function isAgentPromptFallbackError(err: unknown): boolean {
       msg.includes('no agent') ||
       msg.includes('agent not found') ||
       msg.includes('not an agent') ||
+      msg.includes('not an active named agent') ||
+      msg.includes('not ready') ||
       msg.includes('blocked')
     ) {
       return true;
@@ -313,8 +322,10 @@ function isAgentPromptFallbackError(err: unknown): boolean {
     const msg = err.message.toLowerCase();
     if (
       msg.includes('agent_not_found') ||
+      msg.includes('agent_not_ready') ||
       msg.includes('no_agent') ||
       msg.includes('no agent') ||
+      msg.includes('not an active named agent') ||
       msg.includes('agent_blocked')
     ) {
       return true;
