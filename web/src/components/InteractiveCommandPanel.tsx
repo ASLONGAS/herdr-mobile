@@ -44,7 +44,7 @@ const PURE_BORDER_RE =
 const COPILOT_TAB_BAR_RE =
   /^Current\s{2,}Sessions(?:\s{2,}Issues|\s{2,}Pull requests|\s{2,}Gists|\b)/i;
 const TUI_PLACEHOLDER_PROMPT_RE =
-  /^[❯›>$]?\s*(?:Type your message|Ask anything[….]+|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
+  /^[❯›>$]?\s*(?:Type your message|Ask\s+(?:[A-Za-z]+\s+to\s+do\s+)?anything[….!]*|Ask\s+(?:Codex|Claude|Copilot|Gemini|Pi|OpenCode)\b|Ask a question|Send a message|Enter (?:a |your )?(?:message|prompt)|Try\s+"|@path\/to\/file)/i;
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 
 const INTERACTIVE_HEADER_RE =
@@ -62,7 +62,10 @@ const INTERACTIVE_MENU_SIGNAL_RE =
   /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
 const TERMINAL_STATUS_FOOTER_RE =
-  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys/i;
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~[/\\]|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b/i;
+
+const PICKER_CURSOR_EVIDENCE_RE =
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|.*(?:✓|✔|\(current\)|\(default\)|\(recommended\)|\(active\)|\[[^\]]+\]))/i;
 
 const HORIZONTAL_DIVIDER_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘╔╗╚╝▔▁]{8,}/;
 const MENU_CURSOR_LINE_RE = /^(?:❯|›|→|▸|►|●)\s+(.+)$/;
@@ -182,6 +185,8 @@ function parseInteractiveMenuItems(lines: string[]): {
   let hasMoreModelsLine = false;
   let supportsSessionOnlyKey = false;
 
+  let hasPickerCursorEvidence = false;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (/\bs\s+to\s+use\s+this\s+session\s+only\b/i.test(line)) {
@@ -208,8 +213,12 @@ function parseInteractiveMenuItems(lines: string[]): {
       continue;
     }
     if (COMMAND_ECHO_PREFIX_RE.test(line)) continue;
+    if (TUI_PLACEHOLDER_PROMPT_RE.test(line)) continue;
     if (MENU_CURSOR_LINE_RE.test(line)) {
       cursorLineIndices.add(i);
+      if (PICKER_CURSOR_EVIDENCE_RE.test(line)) {
+        hasPickerCursorEvidence = true;
+      }
     } else if (NUMBERED_OPTION_RE.test(line)) {
       numberedLineIndices.add(i);
       const scrollMatch = line.match(INLINE_SCROLL_NUMBERED_RE);
@@ -219,6 +228,11 @@ function parseInteractiveMenuItems(lines: string[]): {
     }
   }
 
+  // Require positive interactive menu evidence (header, navigation hint, numbered list, or picker cursor metadata)
+  // so a normal idle prompt like "› Ask Codex to do anything" is NEVER mistaken for an interactive menu!
+  const hasMenuStructure =
+    hasHeader || hasHint || numberedLineIndices.size >= 2 || hasPickerCursorEvidence;
+
   const isMetaOrChrome = (line: string): boolean =>
     line === '↑' ||
     line === '↓' ||
@@ -227,15 +241,19 @@ function parseInteractiveMenuItems(lines: string[]): {
     INTERACTIVE_HEADER_RE.test(line) ||
     INTERACTIVE_HINT_RE.test(line) ||
     COMMAND_ECHO_PREFIX_RE.test(line) ||
+    TUI_PLACEHOLDER_PROMPT_RE.test(line) ||
+    TERMINAL_STATUS_FOOTER_RE.test(line) ||
     /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to filter|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
       line
     ) ||
-    /^[⎿└├]/.test(line);
+    /^[•●⏺✻⎿└├⚠←]/.test(line);
 
-  const optionLineIndices = new Set<number>([...cursorLineIndices, ...numberedLineIndices]);
+  const optionLineIndices = new Set<number>(
+    hasMenuStructure ? [...cursorLineIndices, ...numberedLineIndices] : []
+  );
   const wrappedDescLineIndices = new Set<number>();
 
-  if (numberedLineIndices.size > 0) {
+  if (hasMenuStructure && numberedLineIndices.size > 0) {
     const sortedNum = Array.from(numberedLineIndices).sort((a, b) => a - b);
     const firstNum = sortedNum[0];
     const lastNum = sortedNum[sortedNum.length - 1];
@@ -254,7 +272,7 @@ function parseInteractiveMenuItems(lines: string[]): {
       }
       optionLineIndices.add(i);
     }
-  } else if (cursorLineIndices.size > 0) {
+  } else if (hasMenuStructure && cursorLineIndices.size > 0) {
     let changed = true;
     while (changed) {
       changed = false;
@@ -668,7 +686,7 @@ export function InteractiveCommandCard({
           <span>Waiting for {panel.title} output…</span>
         </div>
       ) : (
-        <div data-testid="interactive-panel-list" className="space-y-1 px-3 py-2.5">
+        <div data-testid="interactive-panel-list" className="min-w-0 space-y-1 overflow-x-clip px-3 py-2.5">
           {panel.items.map((item, i) => {
             if (item.kind === 'header') {
               return (
@@ -748,7 +766,7 @@ export function InteractiveCommandCard({
                   data-selected={item.isSelected ? 'true' : 'false'}
                   disabled={sending || !onSendKeys}
                   onClick={() => handleOptionTap(item.optionIndex, item.isSelected)}
-                  className={`flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-all active:scale-[0.99] disabled:opacity-60 ${
+                  className={`flex w-full min-w-0 items-start gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-[0.99] disabled:opacity-60 ${
                     item.isSelected
                       ? 'border-emerald-400/45 bg-emerald-500/[0.14] text-emerald-50 shadow-sm'
                       : 'border-white/[0.06] bg-white/[0.02] text-zinc-200 hover:border-white/15 hover:bg-white/[0.06]'

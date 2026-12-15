@@ -2577,16 +2577,18 @@ async function runSuite11(browser) {
       { label: 'Clicking top ↑ row sent exact 7x Up jump' },
     );
 
-    // Test full auto-dismiss lifecycle: selecting a model ("Enter" -> terminal exits /model to normal prompt) MUST auto-close the /model card and return to normal Chat!
+    // Test full auto-dismiss lifecycle with REAL Codex post-/model idle screen ("› Ask Codex to do anything" + status footer MUST NOT fake-trigger interactive mode!)
     const origSendKeys = client.sendKeys.bind(client);
     client.sendKeys = async (paneId, keys) => {
       await origSendKeys(paneId, keys);
       if (keys.includes('Enter')) {
         const completedText = [
-          '❯ /model',
-          '  ⎿  Set model to Model Nine',
-          '────────────────────────────────────────────────────────',
-          '❯ ',
+          '• Model changed to gpt-6.2-sol xhigh',
+          '• Model changed to gpt-6.1-sol high',
+          '› Ask Codex to do anything',
+          '  GPT-6.1-Sol high · ~\\.codex\\worktrees\\930e\\demo-repo\\src\\Module',
+          '  ← for agents · ? for shortcuts',
+          '  ⚠ 2 warnings · f2 to view',
         ].join('\n');
         client.paneContent[paneId] = { ansi: completedText, clean: completedText };
       }
