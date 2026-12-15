@@ -9,6 +9,7 @@ import {
   renderTerminalQr,
   type TunnelReconnectingEvent,
 } from './tunnel-manager.js';
+import type { TunnelStatus } from './types.js';
 
 interface CliArgs {
   port: number;
@@ -159,6 +160,26 @@ Options:
 `);
 }
 
+async function printTunnelReady(status: TunnelStatus, cli: CliArgs): Promise<void> {
+  if (!status.url) return;
+  const targetUrl =
+    cli.token && cli.publicTunnel
+      ? `${status.url}?token=${encodeURIComponent(cli.token)}`
+      : status.url;
+  console.log(`  Tunnel:  ${status.url}`);
+  if (status.tunnelId) {
+    console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
+  }
+  console.log(`  Mode:    ${status.authMode}`);
+  console.log('');
+  try {
+    const asciiQr = await renderTerminalQr(targetUrl);
+    console.log(asciiQr);
+  } catch {
+    // Ignore QR render errors
+  }
+}
+
 async function main(): Promise<void> {
   const cli = parseArgs(process.argv.slice(2));
   if (cli.help) {
@@ -218,21 +239,29 @@ async function main(): Promise<void> {
     if (cliReady) {
       const status = await app.tunnelManager.start(cli.publicTunnel);
       if (status.url) {
-        const targetUrl =
-          cli.token && cli.publicTunnel
-            ? `${status.url}?token=${encodeURIComponent(cli.token)}`
-            : status.url;
-        console.log(`  Tunnel:  ${status.url}`);
-        if (status.tunnelId) {
-          console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
-        }
-        console.log(`  Mode:    ${status.authMode}`);
-        console.log('');
-        try {
-          const asciiQr = await renderTerminalQr(targetUrl);
-          console.log(asciiQr);
-        } catch {
-          // Ignore QR render errors
+        await printTunnelReady(status, cli);
+      } else if (status.running) {
+        console.log(
+          '  Still connecting to Microsoft Dev Tunnels — QR code will appear as soon as ready...',
+        );
+        let printedLateReady = false;
+        const onLateStatus = (nextStatus: TunnelStatus) => {
+          if (printedLateReady) return;
+          if (nextStatus.url) {
+            printedLateReady = true;
+            app.tunnelManager.off('status', onLateStatus);
+            console.log('');
+            void printTunnelReady(nextStatus, cli);
+          } else if (nextStatus.authRequired) {
+            printedLateReady = true;
+            app.tunnelManager.off('status', onLateStatus);
+            console.error(`  Tunnel failed: ${nextStatus.error ?? 'Authentication required'}`);
+          }
+        };
+        app.tunnelManager.on('status', onLateStatus);
+        const currentStatus = app.tunnelManager.getStatus();
+        if (currentStatus.url) {
+          onLateStatus(currentStatus);
         }
       } else {
         console.error(`  Tunnel failed: ${status.error ?? 'Unknown error'}`);

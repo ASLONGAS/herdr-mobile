@@ -566,7 +566,7 @@ export function parseDevtunnelAuthOutput(output: string): DevtunnelAuthStatus {
 export async function checkDevtunnelAuth(binPath: string): Promise<DevtunnelAuthStatus> {
   try {
     const { stdout, stderr } = await execFileAsync(binPath, ['user', 'show', '--json'], {
-      timeout: 15_000,
+      timeout: 25_000,
       windowsHide: true,
     });
     const parsed = parseDevtunnelAuthOutput(stdout || stderr || '');

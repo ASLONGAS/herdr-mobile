@@ -1286,6 +1286,148 @@ describe('devtunnel URL extraction helper', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('uses zero-preflight fast path and caches CLI/auth resolution when tunnel.json has privatePorts', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-fastpath-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ privateTunnelId: 'fast-1.jpe1', privatePorts: [7681] }) + '\n',
+      'utf8',
+    );
+
+    let ensureBinaryCalls = 0;
+    let checkAuthCalls = 0;
+    const jsonCalls: string[][] = [];
+    const spawnedArgs: Array<readonly string[]> = [];
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      ensureBinaryFn: async () => {
+        ensureBinaryCalls += 1;
+        return { binPath: 'devtunnel', source: 'path', installed: false };
+      },
+      checkAuthFn: async () => {
+        checkAuthCalls += 1;
+        return { loggedIn: true, provider: 'microsoft' };
+      },
+      runJsonFn: async (_binPath, args) => {
+        jsonCalls.push(args);
+        return { data: null, errorText: 'should not be called on fast path', notFound: false };
+      },
+      spawnFn: ((_cmd: string, args: readonly string[] = []) => {
+        spawnedArgs.push(args);
+        return createFakeChildProcess('https://fast-1-7681.jpe1.devtunnels.ms');
+      }) as unknown as typeof spawn,
+    });
+
+    try {
+      const res = await manager.ensureCliReady();
+      assert.equal(res.binPath, 'devtunnel');
+      const auth = await manager.checkCliAuth(res.binPath);
+      assert.equal(auth.loggedIn, true);
+
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.url, 'https://fast-1-7681.jpe1.devtunnels.ms');
+      assert.equal(status.tunnelId, 'fast-1.jpe1');
+      assert.equal(ensureBinaryCalls, 1);
+      assert.equal(checkAuthCalls, 1);
+      assert.deepEqual(jsonCalls, []);
+      assert.deepEqual(spawnedArgs, [['host', 'fast-1.jpe1']]);
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('self-heals when fast-path devtunnel host exits with 404 NotFound by recreating and persisting new tunnel', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-selfheal-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ privateTunnelId: 'stale-1.jpe1', privatePorts: [7681] }) + '\n',
+      'utf8',
+    );
+
+    const jsonCalls: string[][] = [];
+    const spawnedArgs: Array<readonly string[]> = [];
+
+    const mockSpawn = ((_cmd: string, args: readonly string[] = []) => {
+      spawnedArgs.push(args);
+      if (args[1] === 'stale-1.jpe1') {
+        const proc = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(proc, {
+          stdout,
+          stderr,
+          stdin: null,
+          pid: 99998,
+          exitCode: null,
+          killed: false,
+          kill: () => true,
+        });
+        queueMicrotask(() => {
+          stderr.write('Tunnel not found (404)\n');
+          (proc as { exitCode: number | null }).exitCode = 1;
+          proc.emit('exit', 1, null);
+        });
+        return proc;
+      }
+      return createFakeChildProcess('https://fresh-2-7681.jpe1.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const runJsonFn = async (_binPath: string, args: string[]): Promise<DevtunnelJsonResult> => {
+      jsonCalls.push(args);
+      if (args[0] === 'list') {
+        return { data: { tunnels: [] }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'create') {
+        return {
+          data: { tunnel: { tunnelId: 'fresh-2', clusterId: 'jpe1', ports: [] } },
+          errorText: null,
+          notFound: false,
+        };
+      }
+      if (args[0] === 'port' && args[1] === 'create') {
+        return { data: { port: { portNumber: 7681 } }, errorText: null, notFound: false };
+      }
+      return { data: null, errorText: 'unexpected call', notFound: false };
+    };
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      spawnFn: mockSpawn,
+      runJsonFn,
+    });
+
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.url, 'https://fresh-2-7681.jpe1.devtunnels.ms');
+      assert.equal(status.tunnelId, 'fresh-2.jpe1');
+      assert.deepEqual(spawnedArgs, [
+        ['host', 'stale-1.jpe1'],
+        ['host', 'fresh-2.jpe1'],
+      ]);
+      assert.equal(jsonCalls.some((args) => args[0] === 'create'), true);
+      assert.equal(jsonCalls.some((args) => args[0] === 'port' && args[1] === 'create'), true);
+
+      const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.equal(persisted.privateTunnelId, 'fresh-2.jpe1');
+      assert.deepEqual(persisted.privatePorts, [7681]);
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('devtunnel auto-installer and auth onboarding', () => {

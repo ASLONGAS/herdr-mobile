@@ -23,6 +23,8 @@ const execFileAsync = promisify(execFile);
 interface PersistedTunnelConfig {
   privateTunnelId?: string;
   anonymousTunnelId?: string;
+  privatePorts?: number[];
+  anonymousPorts?: number[];
 }
 
 function getDefaultConfigPath(): string {
@@ -131,7 +133,7 @@ export async function runDevtunnelJsonResult(
 ): Promise<DevtunnelJsonResult> {
   try {
     const { stdout, stderr } = await execFileAsync(binPath, args, {
-      timeout: 30_000,
+      timeout: 45_000,
       windowsHide: true,
     });
     const data = parseDevtunnelJsonOutput(stdout);
@@ -343,6 +345,9 @@ export class TunnelManager extends EventEmitter {
   private hasCustomRunJsonFn: boolean;
   private resolvedBinPath: string | null = null;
   private cliSource: DevtunnelBinarySource | null = null;
+  private lastAuthOkAt = 0;
+  private lastAuthBinPath: string | null = null;
+  private lastAuthStatus: DevtunnelAuthStatus | null = null;
   private installing = false;
   private installMessage: string | null = null;
   private authRequired = false;
@@ -428,6 +433,13 @@ export class TunnelManager extends EventEmitter {
   async ensureCliReady(
     onProgress?: (event: DevtunnelInstallProgress) => void,
   ): Promise<DevtunnelResolution> {
+    if (this.resolvedBinPath && this.cliSource) {
+      return {
+        binPath: this.resolvedBinPath,
+        source: this.cliSource,
+        installed: false,
+      };
+    }
     this.installing = true;
     this.installMessage = null;
     let emittedProgress = false;
@@ -454,7 +466,25 @@ export class TunnelManager extends EventEmitter {
 
   async checkCliAuth(binPath?: string): Promise<DevtunnelAuthStatus> {
     const target = binPath ?? this.resolvedBinPath ?? 'devtunnel';
-    return this.checkAuthFn(target);
+    if (
+      this.lastAuthOkAt > 0 &&
+      this.lastAuthBinPath === target &&
+      this.lastAuthStatus &&
+      Date.now() - this.lastAuthOkAt < 60_000
+    ) {
+      return this.lastAuthStatus;
+    }
+    const status = await this.checkAuthFn(target);
+    if (status.loggedIn === true) {
+      this.lastAuthOkAt = Date.now();
+      this.lastAuthBinPath = target;
+      this.lastAuthStatus = status;
+    } else if (status.loggedIn === false) {
+      this.lastAuthOkAt = 0;
+      this.lastAuthBinPath = null;
+      this.lastAuthStatus = null;
+    }
+    return status;
   }
 
   private emitStatus(): void {
@@ -602,7 +632,7 @@ export class TunnelManager extends EventEmitter {
       if (!this.desiredRunning || this.restarting) {
         return;
       }
-      void this.launchHostProcess(this.desiredAnonymous, 25_000, true);
+      void this.launchHostProcess(this.desiredAnonymous, 60_000, true);
     }, delayMs);
     this.reconnectTimer.unref?.();
   }
@@ -629,13 +659,17 @@ export class TunnelManager extends EventEmitter {
       }
 
       this.restarting = false;
-      await this.launchHostProcess(this.desiredAnonymous, 25_000, true);
+      await this.launchHostProcess(this.desiredAnonymous, 60_000, true);
     } finally {
       this.restarting = false;
     }
   }
 
-  private async ensurePersistentTunnel(binPath: string, anonymous: boolean): Promise<string | null> {
+  private async ensurePersistentTunnel(
+    binPath: string,
+    anonymous: boolean,
+    forceVerify = false,
+  ): Promise<string | null> {
     if (!this.persistent) return null;
 
     if (this.spawnFn !== spawn && !this.hasCustomRunJsonFn) {
@@ -643,10 +677,26 @@ export class TunnelManager extends EventEmitter {
     }
 
     const saved = loadPersistedConfig(this.configPath);
-    const savedKey: keyof PersistedTunnelConfig = anonymous ? 'anonymousTunnelId' : 'privateTunnelId';
+    const savedKey: 'anonymousTunnelId' | 'privateTunnelId' = anonymous
+      ? 'anonymousTunnelId'
+      : 'privateTunnelId';
+    const portsKey: 'anonymousPorts' | 'privatePorts' = anonymous
+      ? 'anonymousPorts'
+      : 'privatePorts';
     const label = anonymous ? 'herdr-web-public' : 'herdr-web';
     let tunnelId = this.configuredTunnelId || saved[savedKey] || null;
     let existingInfo: Record<string, unknown> | null = null;
+
+    // Fast path: reuse saved tunnel ID + confirmed port with zero preflight CLI calls
+    if (
+      !forceVerify &&
+      !this.configuredTunnelId &&
+      tunnelId &&
+      Array.isArray(saved[portsKey]) &&
+      saved[portsKey].includes(this.port)
+    ) {
+      return tunnelId;
+    }
 
     // Step A: Verify saved/configured tunnel ID
     if (tunnelId) {
@@ -667,6 +717,7 @@ export class TunnelManager extends EventEmitter {
       if (discoveredId) {
         tunnelId = discoveredId;
         saved[savedKey] = tunnelId;
+        delete saved[portsKey];
         savePersistedConfig(this.configPath, saved);
         const showRes = await this.runJsonFn(binPath, ['show', tunnelId, '--json']);
         if (showRes.data) {
@@ -690,6 +741,7 @@ export class TunnelManager extends EventEmitter {
         if (createdId) {
           tunnelId = createdId;
           saved[savedKey] = tunnelId;
+          delete saved[portsKey];
           savePersistedConfig(this.configPath, saved);
           existingInfo = createdRes.data;
           break;
@@ -707,8 +759,9 @@ export class TunnelManager extends EventEmitter {
     }
 
     // Step D: Ensure the requested port exists on this persistent tunnel
-    if (!hasPortInTunnelJson(existingInfo, this.port)) {
-      await this.runJsonFn(binPath, [
+    let portConfirmed = hasPortInTunnelJson(existingInfo, this.port);
+    if (!portConfirmed) {
+      const portRes = await this.runJsonFn(binPath, [
         'port',
         'create',
         tunnelId,
@@ -718,6 +771,23 @@ export class TunnelManager extends EventEmitter {
         'http',
         '--json',
       ]);
+      if (
+        portRes.data !== null ||
+        (portRes.errorText !== null && /already\s+exists|conflict|409/i.test(portRes.errorText))
+      ) {
+        portConfirmed = true;
+      }
+    }
+
+    if (!this.configuredTunnelId && portConfirmed) {
+      const existingPorts = Array.isArray(saved[portsKey])
+        ? saved[portsKey].filter((p): p is number => typeof p === 'number' && Number.isInteger(p))
+        : [];
+      if (!existingPorts.includes(this.port)) {
+        saved[savedKey] = tunnelId;
+        saved[portsKey] = [...existingPorts, this.port];
+        savePersistedConfig(this.configPath, saved);
+      }
     }
 
     return tunnelId;
@@ -726,6 +796,9 @@ export class TunnelManager extends EventEmitter {
   private setAuthRequiredError(binPath: string, source: DevtunnelBinarySource): void {
     const msCmd = formatDevtunnelLoginCommand(binPath, source, 'microsoft');
     const ghCmd = formatDevtunnelLoginCommand(binPath, source, 'github');
+    this.lastAuthOkAt = 0;
+    this.lastAuthBinPath = null;
+    this.lastAuthStatus = null;
     this.authRequired = true;
     this.loginCommand = msCmd;
     this.loginCommandGithub = ghCmd;
@@ -735,7 +808,7 @@ export class TunnelManager extends EventEmitter {
     this.error = `DevTunnel sign-in required. Run "${msCmd}" (Microsoft) or "${ghCmd}" (GitHub), then retry.`;
   }
 
-  async start(anonymous = false, waitTimeoutMs = 25_000): Promise<TunnelStatus> {
+  async start(anonymous = false, waitTimeoutMs = 60_000): Promise<TunnelStatus> {
     const requestedMode: 'private' | 'anonymous' = anonymous ? 'anonymous' : 'private';
     if (this.child && this.running) {
       if (this.authMode === requestedMode) {
@@ -756,6 +829,8 @@ export class TunnelManager extends EventEmitter {
     anonymous: boolean,
     waitTimeoutMs: number,
     reuseTunnelId: boolean,
+    forceVerify = false,
+    allowStaleRecovery = true,
   ): Promise<TunnelStatus> {
     const requestedMode: 'private' | 'anonymous' = anonymous ? 'anonymous' : 'private';
     this.authMode = requestedMode;
@@ -806,7 +881,7 @@ export class TunnelManager extends EventEmitter {
     let persistentId: string | null = reuseTunnelId ? this.activeTunnelId : null;
     if (!persistentId) {
       try {
-        persistentId = await this.ensurePersistentTunnel(binPath, anonymous);
+        persistentId = await this.ensurePersistentTunnel(binPath, anonymous, forceVerify);
       } catch {
         persistentId = null;
       }
@@ -953,9 +1028,44 @@ export class TunnelManager extends EventEmitter {
       child.on('exit', (code, signal) => {
         if (this.child === child) {
           this.child = null;
-          this.running = false;
           const tail = this.recentOutput.slice(-3).join(' | ');
           const isAuthFailure = code !== 0 && code !== null && isDevtunnelAuthErrorText(tail);
+          const isStaleNotFound =
+            !isAuthFailure &&
+            code !== 0 &&
+            code !== null &&
+            !this.url &&
+            Boolean(persistentId) &&
+            !this.configuredTunnelId &&
+            allowStaleRecovery &&
+            this.desiredRunning &&
+            !this.restarting &&
+            DEVTUNNEL_NOT_FOUND_REGEX.test(tail);
+
+          if (isStaleNotFound) {
+            this.clearWatchdogTimers();
+            this.activeTunnelId = null;
+            const savedKey: 'anonymousTunnelId' | 'privateTunnelId' = anonymous
+              ? 'anonymousTunnelId'
+              : 'privateTunnelId';
+            const portsKey: 'anonymousPorts' | 'privatePorts' = anonymous
+              ? 'anonymousPorts'
+              : 'privatePorts';
+            const saved = loadPersistedConfig(this.configPath);
+            delete saved[savedKey];
+            delete saved[portsKey];
+            savePersistedConfig(this.configPath, saved);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              resolve(this.launchHostProcess(anonymous, waitTimeoutMs, false, true, false));
+            } else {
+              void this.launchHostProcess(anonymous, waitTimeoutMs, false, true, false);
+            }
+            return;
+          }
+
+          this.running = false;
           if (isAuthFailure) {
             this.setAuthRequiredError(binPath, cliSource);
           } else if (!this.error && code !== 0 && code !== null) {
@@ -1021,6 +1131,12 @@ export class TunnelManager extends EventEmitter {
   async stop(): Promise<TunnelStatus> {
     this.desiredRunning = false;
     this.clearTimers();
+
+    if (this.authRequired || (this.error && isDevtunnelAuthErrorText(this.error))) {
+      this.lastAuthOkAt = 0;
+      this.lastAuthBinPath = null;
+      this.lastAuthStatus = null;
+    }
 
     const child = this.child;
     this.child = null;
