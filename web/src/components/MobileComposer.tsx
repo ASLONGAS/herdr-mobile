@@ -493,6 +493,9 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
         }
       }
 
+      if (trimmed.startsWith('/')) {
+        textareaRef.current?.blur();
+      }
       setSending(true);
       try {
         await onSendPrompt(finalPrompt);
@@ -522,6 +525,11 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
           const toSend = nextText.trim();
           if (toSend) {
             setHintDismissed(true);
+            // Dismiss mobile software keyboard when launching an interactive TUI menu (e.g. /model)
+            // so the full screen is available for tapping options and iOS viewport settles cleanly
+            if (item.interactive) {
+              textareaRef.current?.blur();
+            }
             setSending(true);
             void onSendPrompt(toSend)
               .then(() => {
@@ -778,7 +786,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
     ) : null;
 
     return (
-      <div className="shrink-0 border-t border-white/[0.07] bg-[#09090b]/95 px-3 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] backdrop-blur-xl">
+      <div className="shrink-0 border-t border-white/[0.07] bg-[#09090b]/95 px-3 pt-2 pb-[var(--composer-safe-bottom,max(0.6rem,env(safe-area-inset-bottom)))] backdrop-blur-xl">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
           {/* Auto-appearing Approval / Blocked Bar */}
           {showApprovalBar && (

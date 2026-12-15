@@ -2440,6 +2440,34 @@ async function runSuite11(browser) {
     app = srv.app;
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    // Install mock visualViewport to verify iOS keyboard focus/blur resync after /model closes
+    await ctx.context.addInitScript(() => {
+      const state = { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, scale: 1 };
+      const listeners = { resize: new Set(), scroll: new Set() };
+      const mockVV = {
+        get width() { return state.width; },
+        get height() { return state.height; },
+        get offsetTop() { return state.offsetTop; },
+        get offsetLeft() { return state.offsetLeft; },
+        get pageTop() { return state.offsetTop; },
+        get pageLeft() { return state.offsetLeft; },
+        get scale() { return state.scale; },
+        addEventListener(type, fn) { listeners[type]?.add(fn); },
+        removeEventListener(type, fn) { listeners[type]?.delete(fn); },
+      };
+      Object.defineProperty(window, 'visualViewport', {
+        configurable: true,
+        get: () => mockVV,
+      });
+      window.__setMockVV = (height, offsetTop = 0, emit = true) => {
+        state.height = height;
+        state.offsetTop = offsetTop;
+        if (emit) {
+          for (const fn of listeners.resize) fn(new Event('resize'));
+          for (const fn of listeners.scroll) fn(new Event('scroll'));
+        }
+      };
+    });
     const page = await ctx.newPage();
     await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
 
@@ -2630,6 +2658,46 @@ async function runSuite11(browser) {
       },
       { label: 'Interactive card sent Down, Up, Enter, s, and Escape (from × button)' },
     );
+
+    // Simulate iOS Safari silent visualViewport.offsetTop settle on re-focusing composer after /model closes:
+    // iOS shrinks visualViewport to 394px with offsetTop=160, then silently settles offsetTop -> 0 without emitting a final resize!
+    await textarea.blur();
+    await page.evaluate(() => window.__setMockVV(844, 0, true));
+    await page.waitForTimeout(80);
+    await page.evaluate(() => window.__setMockVV(394, 160, true));
+    await textarea.focus();
+    await page.waitForTimeout(40);
+    // Silent iOS snap-back (emit = false!) — useVisualViewport's focus/transition resync MUST catch it!
+    await page.evaluate(() => window.__setMockVV(394, 0, false));
+    await waitFor(
+      async () => {
+        const pos = await page.evaluate(() => {
+          const shell = document.querySelector('.app-shell');
+          const ta = document.querySelector('textarea');
+          if (!shell || !ta) return null;
+          const sr = shell.getBoundingClientRect();
+          const tr = ta.getBoundingClientRect();
+          return {
+            shellTop: Math.round(sr.top),
+            shellBottom: Math.round(sr.bottom),
+            taTop: Math.round(tr.top),
+            taBottom: Math.round(tr.bottom),
+            kbOpen: document.documentElement.dataset.keyboardOpen,
+          };
+        });
+        return Boolean(
+          pos &&
+            pos.kbOpen === 'true' &&
+            pos.shellTop === 0 &&
+            Math.abs(pos.shellBottom - 394) <= 2 &&
+            pos.taTop >= 0 &&
+            pos.taBottom <= 394,
+        );
+      },
+      { label: 'Composer stays locked inside visualViewport after /model exit + silent iOS offsetTop settle' },
+    );
+    await page.evaluate(() => window.__setMockVV(844, 0, true));
+    await page.waitForTimeout(100);
 
     // Test $ skill autocomplete hint popup, selection insertion, and normal follow-up message submission
     await textarea.fill('$e2e');
