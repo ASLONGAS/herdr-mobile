@@ -2356,6 +2356,135 @@ async function runSuite10(browser) {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 11: Slash (/) & Skill ($) Autocomplete Hints + Live /model Panel (390x844)
+// ---------------------------------------------------------------------------
+async function runSuite11(browser) {
+  const tmpDir = makeTempDir('suite11');
+  let app = null;
+  let ctx = null;
+  try {
+    const repoCwd = path.join(tmpDir, 'demo-repo');
+    const skillDir = path.join(repoCwd, '.agents', 'skills', 'e2e-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: e2e-skill\ndescription: Run isolated mobile E2E verification\n---\n',
+      'utf8',
+    );
+
+    const snapshot = {
+      version: '0.9.5',
+      protocol: 22,
+      focused_workspace_id: 'ws-1',
+      focused_tab_id: 't-pi',
+      focused_pane_id: 'p-pi',
+      workspaces: [
+        { workspace_id: 'ws-1', number: 1, label: 'Commands', focused: true, pane_count: 1, tab_count: 1 },
+      ],
+      tabs: [
+        { tab_id: 't-pi', workspace_id: 'ws-1', number: 1, label: 'Pi Session', focused: true, pane_count: 1 },
+      ],
+      panes: [
+        {
+          pane_id: 'p-pi',
+          workspace_id: 'ws-1',
+          tab_id: 't-pi',
+          focused: true,
+          cwd: repoCwd,
+          agent: 'pi',
+          terminal_title_stripped: 'π - demo-repo',
+          agent_status: 'idle',
+          revision: 1,
+        },
+      ],
+      agents: [{ pane_id: 'p-pi', kind: 'pi', status: 'idle' }],
+    };
+
+    const client = new MockHerdrClient(snapshot, {
+      'p-pi': { ansi: 'pi v0.73.1', clean: 'pi v0.73.1' },
+    });
+
+    const origPromptAgent = client.promptAgent.bind(client);
+    client.promptAgent = async (paneId, text) => {
+      await origPromptAgent(paneId, text);
+      if (text.trim() === '/model') {
+        const menuText = [
+          'Select model (↑/↓ to navigate, Enter to select, Esc to cancel)',
+          '→ gpt-5.4 [github-copilot] ✓',
+          '  claude-sonnet-4-5 [anthropic]',
+          '  Model Name: GPT-5.4',
+        ].join('\n');
+        client.paneContent[paneId] = { ansi: menuText, clean: menuText };
+      }
+    };
+
+    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    app = srv.app;
+
+    ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
+    const page = await ctx.newPage();
+    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+
+    // Open Pi session on mobile
+    await page.locator('aside [role="button"]', { hasText: 'Pi Session' }).click();
+
+    const slashBtn = page.locator('button[aria-label="Slash commands and skills"]');
+    await slashBtn.waitFor({ state: 'visible' });
+    await slashBtn.click();
+
+    const listbox = page.locator('[role="listbox"]');
+    await listbox.waitFor({ state: 'visible' });
+    assert.ok((await listbox.innerText()).includes('/model'), 'Expected /model in slash hints');
+
+    // Filter to /mo and trigger Run /model directly from the hint popup
+    const textarea = page.locator('textarea');
+    await textarea.fill('/mo');
+    const runModelBtn = page.locator('button[aria-label="Run /model"]');
+    await runModelBtn.waitFor({ state: 'visible' });
+    await runModelBtn.click();
+
+    // Verify InteractiveCommandCard surfaces live /model picker right inside Chat View
+    const panel = page.locator('[data-testid="interactive-command-panel"]');
+    await panel.waitFor({ state: 'visible', timeout: 8000 });
+    await waitFor(
+      async () => {
+        const t = await panel.innerText();
+        return t.includes('gpt-5.4') && t.includes('claude-sonnet-4-5');
+      },
+      { label: 'Interactive /model panel shows live model list' },
+    );
+
+    // Tap Down -> Select -> Esc touch controls inside the interactive card
+    await panel.locator('button[aria-label="Move selection down"]').click();
+    await panel.getByRole('button', { name: 'Select', exact: true }).click();
+    await panel.getByRole('button', { name: 'Esc', exact: true }).click();
+
+    await waitFor(
+      async () => {
+        const sent = client.calls.filter((c) => c.method === 'sendKeys').flatMap((c) => c.args[1]);
+        return sent.includes('Down') && sent.includes('Enter') && sent.includes('Escape');
+      },
+      { label: 'Interactive card sent Down, Enter, and Escape keys' },
+    );
+
+    // Test $ skill autocomplete hint popup and selection insertion
+    await textarea.fill('$e2e');
+    await listbox.waitFor({ state: 'visible' });
+    const skillOption = listbox.locator('[role="option"]', { hasText: '$e2e-skill' }).first();
+    await skillOption.waitFor({ state: 'visible' });
+    await skillOption.locator('button').first().click();
+    assert.equal(await textarea.inputValue(), '$e2e-skill ');
+
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    ctx.assertNoErrors();
+  } finally {
+    if (ctx) await ctx.context.close().catch(() => {});
+    if (app) await app.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
@@ -2399,6 +2528,10 @@ const SUITES = [
   {
     name: 'Multi-Machine (Local <-> gpu-box identical pane_id w1:p1) & Desktop Master-Detail (1280x800)',
     run: runSuite10,
+  },
+  {
+    name: 'Slash (/) & Skill ($) Autocomplete Hints + Live /model Interactive Command Panel (390x844)',
+    run: runSuite11,
   },
 ];
 

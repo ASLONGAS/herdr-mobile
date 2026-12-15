@@ -230,6 +230,22 @@ export interface AgentsResponse {
   agents: AgentDescriptor[];
 }
 
+export interface CommandHintItem {
+  trigger: '/' | '$';
+  name: string;
+  command: string;
+  description: string;
+  argsHint?: string;
+  source: 'builtin' | 'skill' | 'custom';
+  interactive?: boolean;
+}
+
+export interface CommandsResponse {
+  machineId: string;
+  agent: string;
+  commands: CommandHintItem[];
+}
+
 export type CreateSessionAgentKind = string;
 
 export interface CreateSessionRequest {

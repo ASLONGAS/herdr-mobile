@@ -40,7 +40,7 @@ import {
   getStatusMeta,
 } from './utils/format';
 import { SessionList } from './components/SessionList';
-import { CleanReaderView } from './components/CleanReaderView';
+import { CleanReaderView, type ActiveSlashCommand } from './components/CleanReaderView';
 import { PaneTerminalView } from './components/PaneTerminalView';
 import { RawTuiView, type RawTuiHandle } from './components/RawTuiView';
 import { MobileComposer, type MobileComposerHandle } from './components/MobileComposer';
@@ -163,6 +163,9 @@ export function App() {
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [launchedAgents, setLaunchedAgents] = useState<Record<string, CreateSessionAgentKind>>({});
+  const [activeSlashCommands, setActiveSlashCommands] = useState<
+    Record<string, ActiveSlashCommand>
+  >({});
   const [localPaneActivity, setLocalPaneActivity] = useState<Record<string, number>>(() =>
     loadLocalPaneActivity()
   );
@@ -883,11 +886,42 @@ export function App() {
   const handleSendPrompt = useCallback(
     async (text: string) => {
       if (!activePane) return;
+      const paneKey = `${activeMachineId}:${activePane.pane_id}`;
+      const trimmed = text.trim();
+      if (trimmed.startsWith('/')) {
+        const cmd = trimmed.split(/\s+/)[0] || trimmed;
+        setActiveSlashCommands((prev) => ({
+          ...prev,
+          [paneKey]: {
+            command: cmd,
+            sentAt: Date.now(),
+            baselineClean: activeCleanText,
+          },
+        }));
+      } else {
+        setActiveSlashCommands((prev) => {
+          if (!prev[paneKey]) return prev;
+          const next = { ...prev };
+          delete next[paneKey];
+          return next;
+        });
+      }
       recordPaneInteraction(activeMachineId, activePane.pane_id);
       await sendPrompt(activePane.pane_id, text);
     },
-    [activePane, activeMachineId, recordPaneInteraction, sendPrompt]
+    [activePane, activeMachineId, activeCleanText, recordPaneInteraction, sendPrompt]
   );
+
+  const handleDismissSlashCommand = useCallback(() => {
+    if (!activePane) return;
+    const paneKey = `${activeMachineId}:${activePane.pane_id}`;
+    setActiveSlashCommands((prev) => {
+      if (!prev[paneKey]) return prev;
+      const next = { ...prev };
+      delete next[paneKey];
+      return next;
+    });
+  }, [activePane, activeMachineId]);
 
   const handleSendKeys = useCallback(
     async (keys: string[]) => {
@@ -1266,6 +1300,11 @@ export function App() {
                 fontSize={fontSize}
                 updatedAt={activeOutput?.ts}
                 detectedImages={detectedImages}
+                activeSlashCommand={
+                  activeSlashCommands[`${activeMachineId}:${activePane.pane_id}`] ?? null
+                }
+                onDismissSlashCommand={handleDismissSlashCommand}
+                onSendKeys={handleSendKeys}
                 onOpenImage={handleOpenImage}
                 onQuickPrompt={(text) => void handleSendPrompt(text)}
                 onSwitchToTerm={() => setViewMode('terminal')}
@@ -1338,6 +1377,10 @@ export function App() {
             ref={composerRef}
             pane={activePane}
             tab={activeTab}
+            machineId={activeMachineId}
+            expectedBrand={
+              activePane ? launchedAgents[`${activeMachineId}:${activePane.pane_id}`] : undefined
+            }
             viewMode={viewMode}
             onSendPrompt={handleSendPrompt}
             onSendKeys={handleSendKeys}

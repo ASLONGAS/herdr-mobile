@@ -1,6 +1,7 @@
 import type {
   AgentsResponse,
   CheckImagesResponse,
+  CommandsResponse,
   CreateSessionRequest,
   CreateSessionResponse,
   FoldersResponse,
@@ -185,6 +186,14 @@ export const api = {
     }),
   getFolders: (machine?: string) => request<FoldersResponse>(withMachine('/api/folders', machine)),
   getAgents: (machine?: string) => request<AgentsResponse>(withMachine('/api/agents', machine)),
+  getCommands: (agent: string, cwd?: string, machine?: string) => {
+    const params = new URLSearchParams();
+    if (agent) params.set('agent', agent);
+    if (cwd) params.set('cwd', cwd);
+    if (machine) params.set('machine', machine);
+    const qs = params.toString();
+    return request<CommandsResponse>(qs ? `/api/commands?${qs}` : '/api/commands');
+  },
   createSession: (opts: CreateSessionRequest) =>
     request<CreateSessionResponse>('/api/session/create', {
       method: 'POST',

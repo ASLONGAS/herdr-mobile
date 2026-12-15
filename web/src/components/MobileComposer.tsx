@@ -1,4 +1,12 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowUp,
   Check,
@@ -6,12 +14,14 @@ import {
   Keyboard,
   Loader2,
   Plus,
+  Slash,
+  Sparkles,
   X,
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import type { PaneInfo, TabInfo, ViewMode } from '../types';
-import { getAgentMeta, KEY_TO_ANSI } from '../utils/format';
+import type { CommandHintItem, PaneInfo, TabInfo, ViewMode } from '../types';
+import { getAgentMeta, KEY_TO_ANSI, type AgentBrand } from '../utils/format';
 
 export interface MobileComposerHandle {
   focusInput: () => void;
@@ -52,11 +62,73 @@ function getUploadFileName(file: File): string {
 interface MobileComposerProps {
   pane: PaneInfo | null;
   tab?: TabInfo | null;
+  machineId?: string;
+  expectedBrand?: AgentBrand;
   viewMode: ViewMode;
   onSendPrompt: (text: string) => Promise<void>;
   onSendKeys: (keys: string[]) => Promise<void>;
   onSendText?: (text: string) => Promise<void>;
   onSendRawInput: (data: string) => boolean;
+}
+
+interface ActiveCommandMatch {
+  trigger: '/' | '$';
+  query: string;
+  start: number;
+  end: number;
+}
+
+const commandCatalogClientCache = new Map<string, CommandHintItem[]>();
+
+function getActiveCommandToken(value: string, cursorPos: number): ActiveCommandMatch | null {
+  const safeCursor = Math.max(0, Math.min(cursorPos, value.length));
+  const before = value.slice(0, safeCursor);
+  const after = value.slice(safeCursor);
+  // Only activate when cursor is at the end of a token (whitespace or end of string after)
+  if (after.length > 0 && !/^[\s\n]/.test(after)) {
+    return null;
+  }
+  const match = before.match(/(?:^|[\s\n])([/$][a-zA-Z0-9_.:-]*)$/);
+  if (!match) return null;
+  const token = match[1];
+  const trigger = token[0] as '/' | '$';
+  const query = token.slice(1);
+  const start = safeCursor - token.length;
+  return { trigger, query, start, end: safeCursor };
+}
+
+function filterAndRankCommands(
+  items: CommandHintItem[],
+  trigger: '/' | '$',
+  query: string
+): CommandHintItem[] {
+  const q = query.trim().toLowerCase();
+  const byTrigger = items.filter((item) => item.trigger === trigger);
+  if (!q) {
+    return byTrigger.slice(0, 30);
+  }
+
+  const scored: Array<{ item: CommandHintItem; score: number }> = [];
+  for (const item of byTrigger) {
+    const nameLower = item.name.toLowerCase();
+    const descLower = item.description.toLowerCase();
+    let score = 0;
+    if (nameLower === q) {
+      score = 1000;
+    } else if (nameLower.startsWith(q)) {
+      score = 700 + (item.source === 'builtin' ? 100 : 0);
+    } else if (nameLower.includes(q)) {
+      score = 400 + (item.source === 'builtin' ? 50 : 0);
+    } else if (descLower.includes(q)) {
+      score = 200;
+    }
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
+  return scored.slice(0, 30).map((s) => s.item);
 }
 
 const APPROVAL_KEYS: { label: string; key: string; primary?: boolean; danger?: boolean }[] = [
@@ -95,10 +167,24 @@ const LIVE_KEY_TO_ANSI: Record<'Backspace' | 'Enter' | 'Tab' | 'Escape', string>
 
 export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerProps>(
   function MobileComposer(
-    { pane, tab, viewMode, onSendPrompt, onSendKeys, onSendText, onSendRawInput },
+    {
+      pane,
+      tab,
+      machineId,
+      expectedBrand,
+      viewMode,
+      onSendPrompt,
+      onSendKeys,
+      onSendText,
+      onSendRawInput,
+    },
     ref
   ) {
     const [text, setText] = useState('');
+    const [cursorPos, setCursorPos] = useState(0);
+    const [commandHints, setCommandHints] = useState<CommandHintItem[]>([]);
+    const [hintIndex, setHintIndex] = useState(0);
+    const [hintDismissed, setHintDismissed] = useState(false);
     const [tuiCommand, setTuiCommand] = useState('');
     const [liveMode, setLiveMode] = useState(false);
     const [liveValue, setLiveValue] = useState('');
@@ -121,11 +207,64 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
 
     const isUploading = uploadingCount > 0;
     const isBlocked = pane?.agent_status === 'blocked';
-    const isShellPane = Boolean(pane && getAgentMeta(pane, tab).brand === 'shell');
+    const agentMeta = pane ? getAgentMeta(pane, tab) : null;
+    const effectiveBrand =
+      agentMeta && agentMeta.brand !== 'shell'
+        ? agentMeta.brand
+        : expectedBrand && expectedBrand !== 'shell'
+          ? expectedBrand
+          : 'shell';
+    const isShellPane = Boolean(pane && effectiveBrand === 'shell');
+    const isAgentChatContext = Boolean(pane && !isShellPane && viewMode === 'clean');
     const isTerminalContext = isShellPane || viewMode === 'terminal';
     const canUseLiveMode = viewMode === 'tui' || Boolean(pane && isTerminalContext && onSendText);
     const isLiveActive = canUseLiveMode && liveMode;
     const showApprovalBar = viewMode !== 'tui' && (isBlocked || manualActionsOpen);
+
+    // Load agent slash commands & local skills ($ and /) for autocomplete hints
+    useEffect(() => {
+      if (!pane || isShellPane) {
+        setCommandHints([]);
+        return;
+      }
+      const cacheKey = `${machineId ?? 'local'}::${effectiveBrand}::${pane.cwd ?? ''}`;
+      const cached = commandCatalogClientCache.get(cacheKey);
+      if (cached) {
+        setCommandHints(cached);
+        return;
+      }
+      let cancelled = false;
+      void api
+        .getCommands(effectiveBrand, pane.cwd, machineId)
+        .then((res) => {
+          if (cancelled) return;
+          const list = Array.isArray(res.commands) ? res.commands : [];
+          commandCatalogClientCache.set(cacheKey, list);
+          setCommandHints(list);
+        })
+        .catch(() => {
+          if (!cancelled) setCommandHints([]);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [pane?.pane_id, pane?.cwd, effectiveBrand, isShellPane, machineId]);
+
+    const activeToken = useMemo(() => {
+      if (!isAgentChatContext || hintDismissed) return null;
+      return getActiveCommandToken(text, cursorPos);
+    }, [isAgentChatContext, hintDismissed, text, cursorPos]);
+
+    const matchingHints = useMemo(() => {
+      if (!activeToken || commandHints.length === 0) return [];
+      return filterAndRankCommands(commandHints, activeToken.trigger, activeToken.query);
+    }, [activeToken, commandHints]);
+
+    const showHintMenu = Boolean(activeToken && matchingHints.length > 0);
+
+    useEffect(() => {
+      setHintIndex(0);
+    }, [activeToken?.trigger, activeToken?.query, pane?.pane_id]);
 
     useImperativeHandle(
       ref,
@@ -369,10 +508,139 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       }
     }, [text, attachments, pane, sending, isUploading, onSendPrompt, flashFeedback]);
 
+    const applyHintSelection = useCallback(
+      (item: CommandHintItem, runImmediately = false) => {
+        if (!activeToken) return;
+        const needsTrailingSpace =
+          !runImmediately && (item.trigger === '$' || Boolean(item.argsHint) || item.source !== 'builtin');
+        const inserted = `${item.command}${needsTrailingSpace ? ' ' : ''}`;
+        const nextText =
+          text.slice(0, activeToken.start) + inserted + text.slice(activeToken.end);
+        const nextCaret = activeToken.start + inserted.length;
+
+        if (runImmediately && pane && !sending && !isUploading) {
+          const toSend = nextText.trim();
+          if (toSend) {
+            setHintDismissed(true);
+            setSending(true);
+            void onSendPrompt(toSend)
+              .then(() => {
+                setText('');
+                setCursorPos(0);
+                setAttachments([]);
+                setUploadError(null);
+                if (textareaRef.current) {
+                  textareaRef.current.style.height = '36px';
+                }
+                flashFeedback(item.command);
+              })
+              .finally(() => {
+                setSending(false);
+              });
+            return;
+          }
+        }
+
+        setText(nextText);
+        setCursorPos(nextCaret);
+        setHintDismissed(true);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      },
+      [activeToken, text, pane, sending, isUploading, onSendPrompt, flashFeedback]
+    );
+
+    const switchHintTrigger = useCallback(
+      (nextTrigger: '/' | '$') => {
+        if (activeToken) {
+          const nextText =
+            text.slice(0, activeToken.start) +
+            nextTrigger +
+            activeToken.query +
+            text.slice(activeToken.end);
+          const nextCaret = activeToken.start + 1 + activeToken.query.length;
+          setText(nextText);
+          setCursorPos(nextCaret);
+          setHintDismissed(false);
+          requestAnimationFrame(() => {
+            const el = textareaRef.current;
+            if (el) {
+              el.focus();
+              el.setSelectionRange(nextCaret, nextCaret);
+            }
+          });
+          return;
+        }
+        const prefix = text.length > 0 && !/\s$/.test(text) ? `${text} ` : text;
+        const nextText = `${prefix}${nextTrigger}`;
+        setText(nextText);
+        setCursorPos(nextText.length);
+        setHintDismissed(false);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextText.length, nextText.length);
+          }
+        });
+      },
+      [activeToken, text]
+    );
+
+    const handleToggleCommandPicker = useCallback(() => {
+      if (showHintMenu) {
+        setHintDismissed(true);
+        return;
+      }
+      if (activeToken) {
+        setHintDismissed(false);
+        textareaRef.current?.focus();
+        return;
+      }
+      switchHintTrigger('/');
+    }, [showHintMenu, activeToken, switchHintTrigger]);
+
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if (textareaComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
           return;
+        }
+        if (showHintMenu) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setHintIndex((i) => (i + 1) % matchingHints.length);
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setHintIndex((i) => (i - 1 + matchingHints.length) % matchingHints.length);
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            setHintDismissed(true);
+            return;
+          }
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            const chosen = matchingHints[hintIndex] ?? matchingHints[0];
+            if (chosen) applyHintSelection(chosen, false);
+            return;
+          }
+          if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+            const chosen = matchingHints[hintIndex] ?? matchingHints[0];
+            // If the user already typed the exact full command (e.g. "/model"), Enter submits it directly!
+            if (chosen && text.trim().toLowerCase() !== chosen.command.toLowerCase()) {
+              e.preventDefault();
+              applyHintSelection(chosen, false);
+              return;
+            }
+          }
         }
         if (e.key === 'Enter') {
           const isMetaEnter = e.metaKey || e.ctrlKey;
@@ -385,7 +653,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
           }
         }
       },
-      [handleSubmit, isShellPane]
+      [handleSubmit, isShellPane, showHintMenu, matchingHints, hintIndex, applyHintSelection, text]
     );
 
     const handleLiveCompositionStart = useCallback(() => {
@@ -669,6 +937,121 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                 </div>
               )}
 
+              {/* Floating / & $ Command & Skill Hint Picker */}
+              {showHintMenu && activeToken && (
+                <div
+                  role="listbox"
+                  aria-label="Command suggestions"
+                  className="overflow-hidden rounded-2xl border border-white/12 bg-[#121218]/98 shadow-2xl shadow-black/70 backdrop-blur-xl"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-3 py-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => switchHintTrigger('/')}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                          activeToken.trigger === '/'
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                            : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                        }`}
+                      >
+                        <span className="font-mono">/</span>
+                        <span>Commands</span>
+                      </button>
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => switchHintTrigger('$')}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                          activeToken.trigger === '$'
+                            ? 'bg-violet-500/20 text-violet-300 border border-violet-500/35'
+                            : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                        }`}
+                      >
+                        <span className="font-mono">$</span>
+                        <span>Skills</span>
+                      </button>
+                      <span className="text-[10.5px] text-zinc-500">
+                        {matchingHints.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setHintDismissed(true)}
+                      aria-label="Close command suggestions"
+                      className="flex h-6 w-6 items-center justify-center rounded-lg text-zinc-500 hover:bg-white/[0.07] hover:text-zinc-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="max-h-[224px] overflow-y-auto py-1">
+                    {matchingHints.map((item, idx) => {
+                      const isActive = idx === hintIndex;
+                      return (
+                        <div
+                          key={`${item.trigger}${item.name}`}
+                          role="option"
+                          aria-selected={isActive}
+                          className={`flex items-center gap-2 px-2.5 py-1.5 transition-colors ${
+                            isActive ? 'bg-white/[0.09]' : 'hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyHintSelection(item, false)}
+                            className="flex min-w-0 flex-1 flex-col text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`font-mono text-[12.5px] font-semibold ${
+                                  item.trigger === '$' ? 'text-violet-300' : 'text-emerald-300'
+                                }`}
+                              >
+                                {item.command}
+                              </span>
+                              {item.argsHint && (
+                                <span className="truncate font-mono text-[11px] text-zinc-500">
+                                  {item.argsHint}
+                                </span>
+                              )}
+                              {item.interactive && (
+                                <span className="shrink-0 rounded border border-emerald-500/25 bg-emerald-500/10 px-1 py-0.2 text-[9.5px] font-medium text-emerald-300">
+                                  menu
+                                </span>
+                              )}
+                              {item.source === 'skill' && item.trigger === '/' && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-violet-500/25 bg-violet-500/10 px-1 py-0.2 text-[9.5px] font-medium text-violet-300">
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  skill
+                                </span>
+                              )}
+                            </div>
+                            <span className="truncate text-[11.5px] text-zinc-400">
+                              {item.description}
+                            </span>
+                          </button>
+                          {item.trigger === '/' && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => applyHintSelection(item, true)}
+                              aria-label={`Run ${item.command}`}
+                              title={`Run ${item.command}`}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 active:scale-95"
+                            >
+                              <CornerDownLeft className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Clean Single-Row Pill Dock */}
               <div className="relative flex min-w-0 items-end gap-1 rounded-[26px] border border-white/[0.11] bg-[#141419] py-1.5 pr-1.5 pl-1.5 shadow-sm transition-colors focus-within:border-white/25">
                 <input
@@ -696,6 +1079,23 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                   )}
                 </button>
 
+                {/* / Command & $ Skill quick trigger (AI Agent Chat mode) */}
+                {isAgentChatContext && (
+                  <button
+                    type="button"
+                    onClick={handleToggleCommandPicker}
+                    aria-label="Slash commands and skills"
+                    title="Slash commands (/) & skills ($)"
+                    className={`flex h-9 w-8 shrink-0 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                      showHintMenu
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100'
+                    }`}
+                  >
+                    <Slash className="h-4 w-4" />
+                  </button>
+                )}
+
                 {modeToggleButton && <div className="mb-1 flex shrink-0">{modeToggleButton}</div>}
 
                 {/* Auto-grow input (16px on mobile so iOS Safari NEVER auto-zooms) */}
@@ -703,7 +1103,14 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                   ref={textareaRef}
                   rows={1}
                   value={text}
-                  onChange={(e) => setText(e.target.value)}
+                  onChange={(e) => {
+                    setText(e.target.value);
+                    setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                    setHintDismissed(false);
+                  }}
+                  onSelect={(e) => {
+                    setCursorPos(e.currentTarget.selectionStart ?? text.length);
+                  }}
                   onCompositionStart={() => {
                     textareaComposingRef.current = true;
                   }}
@@ -724,7 +1131,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                         ? 'Select a session…'
                         : isShellPane
                           ? 'Run command in shell…'
-                          : 'Message…'
+                          : 'Message, /cmd, or $skill…'
                   }
                   disabled={!pane}
                   className={`max-h-[128px] min-h-[36px] min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-snug text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 sm:text-[14px] ${

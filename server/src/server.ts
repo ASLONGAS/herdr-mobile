@@ -7,6 +7,7 @@ import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
 import { ArchiveManager } from './archive-manager.js';
 import { AuthManager } from './auth.js';
+import { discoverAgentCommands } from './command-catalog.js';
 import { HerdrClient, HerdrRpcError } from './herdr-client.js';
 import {
   ImageUploadError,
@@ -1995,6 +1996,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           snapshot: snap,
         });
         sendJson(res, 200, { machineId: machine.id, agents });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/commands') {
+        const { machine } = await resolveMachineClient(extractRequestedMachineId(url));
+        const agent = (url.searchParams.get('agent') ?? '').trim();
+        const cwd = (url.searchParams.get('cwd') ?? '').trim();
+        const commands = await discoverAgentCommands({
+          agent,
+          cwd,
+          includeLocalSkills: machine.isLocal,
+        });
+        sendJson(res, 200, { machineId: machine.id, agent, commands });
         return;
       }
 

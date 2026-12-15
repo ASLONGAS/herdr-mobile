@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
+  ArrowUp,
   Check,
   ChevronRight,
   Copy,
+  CornerDownLeft,
   Download,
   ExternalLink,
   Folder,
@@ -13,6 +15,7 @@ import {
   Sparkles,
   Terminal,
   TerminalSquare,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, ChatTranscript, DetectedImage, PaneInfo } from '../types';
@@ -27,6 +30,12 @@ import {
 import { formatBytes } from '../utils/images';
 import { MarkdownContent } from './MarkdownContent';
 
+export interface ActiveSlashCommand {
+  command: string;
+  sentAt: number;
+  baselineClean: string;
+}
+
 interface CleanReaderViewProps {
   clean: string;
   chat?: ChatTranscript | null;
@@ -36,6 +45,9 @@ interface CleanReaderViewProps {
   fontSize: number;
   updatedAt?: number;
   detectedImages: DetectedImage[];
+  activeSlashCommand?: ActiveSlashCommand | null;
+  onDismissSlashCommand?: () => void;
+  onSendKeys?: (keys: string[]) => Promise<void> | void;
   onOpenImage: (img: DetectedImage) => void;
   onQuickPrompt?: (text: string) => void;
   onSwitchToTerm?: () => void;
@@ -433,6 +445,247 @@ function ErrorAlertCard({
   );
 }
 
+interface InteractivePanelData {
+  title: string;
+  lines: string[];
+  waiting: boolean;
+  isAutoDetected: boolean;
+  signature: string;
+}
+
+const INTERACTIVE_MENU_SIGNAL_RE =
+  /^(?:→|❯|▸)\s+\S+(?:.*✓|\s+\[[^\]]+\]|\s+\d+\.)|^Model Name:\s*\S+|\b(?:Select|Choose|Pick)\s+(?:a\s+)?(?:model|provider|theme|session|reasoning|effort)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\benter\s+to\s+(?:select|confirm)\b.*\besc\b|\bpress\s+esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+
+const INTERACTIVE_FOOTER_SKIP_RE =
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$/i;
+
+function sanitizeCommandOutputLines(raw: string, brand: string): string[] {
+  if (!raw) return [];
+  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
+  const rawLines = sanitized.split('\n');
+  const out: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (PURE_BORDER_RE.test(trimmed) || COPILOT_TAB_BAR_RE.test(trimmed)) continue;
+    if (isShellBootstrapLine(trimmed, brand)) continue;
+    if (INTERACTIVE_FOOTER_SKIP_RE.test(trimmed)) continue;
+    if (TUI_PLACEHOLDER_PROMPT_RE.test(trimmed)) continue;
+    // Strip heavy outer box-bar padding while keeping internal table bars & selection arrows intact
+    const cleaned = rawLine
+      .replace(/^\s{2,}/, (m) => (m.length > 6 ? '' : m))
+      .replace(/\s+$/, '');
+    if (!cleaned.trim() || PURE_BORDER_RE.test(cleaned.trim())) continue;
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function extractInteractiveCommandPanel(
+  clean: string,
+  brand: string,
+  activeSlashCommand?: ActiveSlashCommand | null
+): InteractivePanelData | null {
+  const currentLines = sanitizeCommandOutputLines(clean, brand);
+
+  if (activeSlashCommand) {
+    const unchanged = clean.trim() === activeSlashCommand.baselineClean.trim();
+    if (unchanged) {
+      return {
+        title: activeSlashCommand.command,
+        lines: [],
+        waiting: true,
+        isAutoDetected: false,
+        signature: `wait:${activeSlashCommand.command}:${activeSlashCommand.sentAt}`,
+      };
+    }
+
+    const baseLines = sanitizeCommandOutputLines(activeSlashCommand.baselineClean, brand);
+    let diffLines: string[] = [];
+    if (baseLines.length > 0 && currentLines.length > 0) {
+      let prefix = 0;
+      const limit = Math.min(baseLines.length, currentLines.length);
+      while (prefix < limit && baseLines[prefix] === currentLines[prefix]) {
+        prefix++;
+      }
+      diffLines = currentLines.slice(prefix);
+    }
+
+    const chosen = (diffLines.length > 0 ? diffLines : currentLines).slice(-36);
+    if (chosen.length === 0) return null;
+    return {
+      title: activeSlashCommand.command,
+      lines: chosen,
+      waiting: false,
+      isAutoDetected: false,
+      signature: `cmd:${activeSlashCommand.command}:${chosen.join('\n')}`,
+    };
+  }
+
+  // Auto-detect active interactive TUI menus/dialogs even after reload or desktop invocation
+  const tail = currentLines.slice(-28);
+  const firstSignalIdx = tail.findIndex((line) => INTERACTIVE_MENU_SIGNAL_RE.test(line.trim()));
+  if (firstSignalIdx === -1) return null;
+
+  const startIdx = Math.max(0, firstSignalIdx - 3);
+  const slice = tail.slice(startIdx);
+  if (slice.length === 0) return null;
+  const inferredTitle = slice.some((l) => /model/i.test(l))
+    ? '/model'
+    : slice.some((l) => /\bhelp\b/i.test(l))
+      ? '/help'
+      : 'Interactive Menu';
+
+  return {
+    title: inferredTitle,
+    lines: slice,
+    waiting: false,
+    isAutoDetected: true,
+    signature: `auto:${slice.join('\n')}`,
+  };
+}
+
+function InteractiveCommandCard({
+  panel,
+  onSendKeys,
+  onDismiss,
+  onSwitchToTerm,
+}: {
+  panel: InteractivePanelData;
+  onSendKeys?: (keys: string[]) => Promise<void> | void;
+  onDismiss: () => void;
+  onSwitchToTerm?: () => void;
+}) {
+  const [sendingKey, setSendingKey] = useState<string | null>(null);
+
+  const handleKey = async (key: string, dismissAfter = false) => {
+    if (!onSendKeys) return;
+    setSendingKey(key);
+    try {
+      await onSendKeys([key]);
+      if (dismissAfter) {
+        onDismiss();
+      }
+    } finally {
+      window.setTimeout(() => setSendingKey((cur) => (cur === key ? null : cur)), 160);
+    }
+  };
+
+  return (
+    <div
+      data-testid="interactive-command-panel"
+      className="overflow-hidden rounded-2xl border border-emerald-500/30 bg-[#101218] shadow-lg shadow-black/40"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-emerald-500/[0.07] px-3.5 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          <span className="truncate font-mono text-[12px] font-semibold text-emerald-200">
+            {panel.title}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+            Live
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {onSwitchToTerm && (
+            <button
+              type="button"
+              onClick={onSwitchToTerm}
+              className="rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[10.5px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              Term
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss command output"
+            className="flex h-6 w-6 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {panel.waiting ? (
+        <div className="flex items-center gap-2 px-3.5 py-3 text-xs text-zinc-400">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+          <span>Waiting for {panel.title} output…</span>
+        </div>
+      ) : (
+        <div className="max-h-72 overflow-x-auto overflow-y-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-zinc-200">
+          {panel.lines.map((line, i) => {
+            const trimmed = line.trim();
+            const isSelected = /^(?:→|❯|▸)\s+/.test(trimmed);
+            return (
+              <div
+                key={i}
+                className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md px-1.5 py-0.5 ${
+                  isSelected
+                    ? 'bg-emerald-500/15 font-semibold text-emerald-200'
+                    : 'text-zinc-300'
+                }`}
+              >
+                {line}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {onSendKeys && (
+        <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/[0.07] bg-black/25 px-3 py-2">
+          <button
+            type="button"
+            disabled={sendingKey !== null}
+            onClick={() => void handleKey('Up')}
+            aria-label="Move selection up"
+            className="inline-flex h-8 min-w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 text-zinc-100 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={sendingKey !== null}
+            onClick={() => void handleKey('Down')}
+            aria-label="Move selection down"
+            className="inline-flex h-8 min-w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 text-zinc-100 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={sendingKey !== null}
+            onClick={() => void handleKey('Enter')}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 transition-all hover:bg-emerald-400 active:scale-95 disabled:opacity-50"
+          >
+            <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />
+            <span>Select</span>
+          </button>
+          <button
+            type="button"
+            disabled={sendingKey !== null}
+            onClick={() => void handleKey('Tab')}
+            className="inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#171820] px-2.5 font-mono text-xs font-medium text-zinc-200 transition-all hover:border-white/25 hover:bg-[#1f202a] active:scale-95 disabled:opacity-50"
+          >
+            Tab
+          </button>
+          <button
+            type="button"
+            disabled={sendingKey !== null}
+            onClick={() => void handleKey('Escape', true)}
+            className="ml-auto inline-flex h-8 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/12 px-2.5 font-mono text-xs font-medium text-rose-200 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
+          >
+            Esc
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function extractLiveTerminalTail(raw: string): string[] {
   if (!raw) return [];
   const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
@@ -738,6 +991,9 @@ export function CleanReaderView({
   tabLabel,
   fontSize,
   detectedImages,
+  activeSlashCommand,
+  onDismissSlashCommand,
+  onSendKeys,
   onOpenImage,
   onQuickPrompt,
   onSwitchToTerm,
@@ -746,6 +1002,7 @@ export function CleanReaderView({
   const pinnedRef = useRef(true);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [copiedBlockIndex, setCopiedBlockIndex] = useState<number | null>(null);
+  const [dismissedAutoSig, setDismissedAutoSig] = useState<string | null>(null);
 
   const agentMeta = getAgentMeta(pane, tabLabel ? { label: tabLabel } : undefined);
   const inferredTabBrand: AgentBrand | null = useMemo(
@@ -908,7 +1165,14 @@ export function CleanReaderView({
       const id = requestAnimationFrame(() => scrollToBottom(false));
       return () => cancelAnimationFrame(id);
     }
-  }, [clean, chatSignature, detectedImages.length, pane.agent_status, scrollToBottom]);
+  }, [
+    clean,
+    chatSignature,
+    detectedImages.length,
+    pane.agent_status,
+    activeSlashCommand?.sentAt,
+    scrollToBottom,
+  ]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -957,12 +1221,33 @@ export function CleanReaderView({
     });
   }, [liveTerminalErrors, hasChat, chat]);
 
+  const rawInteractivePanel = useMemo(
+    () => (isAiAgent ? extractInteractiveCommandPanel(clean, effectiveBrand, activeSlashCommand) : null),
+    [isAiAgent, clean, effectiveBrand, activeSlashCommand]
+  );
+
+  const interactivePanel = useMemo(() => {
+    if (!rawInteractivePanel) return null;
+    if (rawInteractivePanel.isAutoDetected && rawInteractivePanel.signature === dismissedAutoSig) {
+      return null;
+    }
+    return rawInteractivePanel;
+  }, [rawInteractivePanel, dismissedAutoSig]);
+
+  const handleDismissInteractivePanel = useCallback(() => {
+    if (rawInteractivePanel?.isAutoDetected) {
+      setDismissedAutoSig(rawInteractivePanel.signature);
+    }
+    onDismissSlashCommand?.();
+  }, [rawInteractivePanel, onDismissSlashCommand]);
+
   const showWelcomeCanvas =
     !hasChat &&
     isAiAgent &&
     !isBlocked &&
     detectedImages.length === 0 &&
     liveTerminalErrors.length === 0 &&
+    !interactivePanel &&
     (hasDedicatedAdapter || !hasConversationBlocks);
   const startingUp = showWelcomeCanvas && !isWorking && cleanIsBooting;
   const welcomeTitle = activeTheme.displayName;
@@ -1089,6 +1374,16 @@ export function CleanReaderView({
                   ))}
                 </div>
               </div>
+            )}
+
+            {/* Live /command output & interactive TUI menu card (e.g. /model, /status, /help) */}
+            {interactivePanel && (
+              <InteractiveCommandCard
+                panel={interactivePanel}
+                onSendKeys={onSendKeys}
+                onDismiss={handleDismissInteractivePanel}
+                onSwitchToTerm={onSwitchToTerm}
+              />
             )}
 
             {/* Live terminal-only errors not yet written to transcript */}
@@ -1227,7 +1522,7 @@ export function CleanReaderView({
               </button>
             )}
           </div>
-        ) : blocks.length === 0 && detectedImages.length === 0 ? (
+        ) : blocks.length === 0 && detectedImages.length === 0 && !interactivePanel ? (
           <div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center text-zinc-500">
             <TerminalSquare className="mb-2.5 h-7 w-7 text-zinc-600" />
             <p className="text-sm font-medium text-zinc-300">Ready for your message</p>
@@ -1241,6 +1536,14 @@ export function CleanReaderView({
             className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 pt-[calc(var(--safe-top-effective,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16"
             style={{ fontSize: `${Math.max(13, Math.min(18, fontSize + 1))}px` }}
           >
+            {interactivePanel && (
+              <InteractiveCommandCard
+                panel={interactivePanel}
+                onSendKeys={onSendKeys}
+                onDismiss={handleDismissInteractivePanel}
+                onSwitchToTerm={onSwitchToTerm}
+              />
+            )}
             {blocks.map((block, idx) => {
               const attachedBlockImages = blockImageMap.get(idx);
 

@@ -9,6 +9,11 @@ import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { ArchiveManager } from './archive-manager.js';
 import {
+  clearCommandCatalogCache,
+  discoverAgentCommands,
+  parseSkillFrontmatter,
+} from './command-catalog.js';
+import {
   ensureDevtunnelBinary,
   formatDevtunnelLoginCommand,
   getDevtunnelDownloadSpec,
@@ -4351,5 +4356,95 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
     assert.equal(geminiChat.messages.length, 2);
     assert.equal(geminiChat.messages[1].isError, true);
     assert.match(geminiChat.messages[1].text, /403 Permission denied/);
+  });
+
+  it('discovers per-agent / commands & local $ skills via command-catalog and GET /api/commands', async () => {
+    clearCommandCatalogCache();
+
+    const parsedMeta = parseSkillFrontmatter(
+      [
+        '---',
+        'name: code-review',
+        'description: >',
+        '  Review the current diff for bugs',
+        '  and correctness issues.',
+        '---',
+        '# Code Review',
+      ].join('\n'),
+    );
+    assert.equal(parsedMeta.name, 'code-review');
+    assert.equal(parsedMeta.description, 'Review the current diff for bugs and correctness issues.');
+
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-cmd-catalog-'));
+    try {
+      const fakeHome = path.join(tmpRoot, 'home');
+      const repoCwd = path.join(tmpRoot, 'repo');
+      await fs.promises.mkdir(path.join(repoCwd, '.claude', 'commands'), { recursive: true });
+      await fs.promises.mkdir(path.join(repoCwd, '.agents', 'skills', 'deploy-check'), { recursive: true });
+      await fs.promises.mkdir(path.join(fakeHome, '.codex', 'skills', 'ship-it'), { recursive: true });
+
+      await fs.promises.writeFile(
+        path.join(repoCwd, '.claude', 'commands', 'release-notes.md'),
+        '---\ndescription: Draft changelog from recent commits\n---\nGenerate release notes.',
+        'utf8',
+      );
+      await fs.promises.writeFile(
+        path.join(repoCwd, '.agents', 'skills', 'deploy-check', 'SKILL.md'),
+        '---\nname: deploy-check\ndescription: Verify deployment health\n---\n',
+        'utf8',
+      );
+      await fs.promises.writeFile(
+        path.join(fakeHome, '.codex', 'skills', 'ship-it', 'SKILL.md'),
+        '---\nname: ship-it\ndescription: Build, test, and tag release\n---\n',
+        'utf8',
+      );
+
+      const piCommands = await discoverAgentCommands({
+        agent: 'pi',
+        cwd: repoCwd,
+        homeDir: fakeHome,
+      });
+      assert.ok(piCommands.some((c) => c.command === '/model' && c.interactive === true));
+      assert.ok(piCommands.some((c) => c.command === '/hotkeys' && c.source === 'builtin'));
+      assert.ok(piCommands.some((c) => c.command === '/release-notes' && c.source === 'custom'));
+      assert.ok(piCommands.some((c) => c.command === '/deploy-check' && c.source === 'skill'));
+      assert.ok(piCommands.some((c) => c.command === '$deploy-check' && c.trigger === '$'));
+      assert.ok(piCommands.some((c) => c.command === '$ship-it' && c.trigger === '$'));
+
+      const codexCommands = await discoverAgentCommands({
+        agent: 'codex',
+        cwd: repoCwd,
+        homeDir: fakeHome,
+      });
+      assert.ok(codexCommands.some((c) => c.command === '/approvals' && c.interactive === true));
+      assert.ok(codexCommands.some((c) => c.command === '$ship-it' && c.description === 'Build, test, and tag release'));
+
+      // Verify REST endpoint GET /api/commands
+      const mock = new MockHerdrClient();
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+      });
+      const { port } = await app.start();
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/commands?agent=claude`);
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          machineId: string;
+          agent: string;
+          commands: Array<{ command: string; trigger: string }>;
+        };
+        assert.equal(body.machineId, 'local');
+        assert.equal(body.agent, 'claude');
+        assert.ok(body.commands.some((c) => c.command === '/model'));
+        assert.ok(body.commands.some((c) => c.command === '/compact'));
+      } finally {
+        await app.close();
+      }
+    } finally {
+      clearCommandCatalogCache();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

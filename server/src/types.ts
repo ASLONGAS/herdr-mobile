@@ -130,6 +130,16 @@ export interface AgentDescriptor {
   source: 'manifest' | 'builtin';
 }
 
+export interface CommandHintItem {
+  trigger: '/' | '$';
+  name: string;
+  command: string;
+  description: string;
+  argsHint?: string;
+  source: 'builtin' | 'skill' | 'custom';
+  interactive?: boolean;
+}
+
 export interface HerdrEvent {
   type?: string;
   event?: string;
