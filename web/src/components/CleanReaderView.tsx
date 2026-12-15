@@ -46,6 +46,7 @@ type Block =
   | { type: 'diff'; lines: string[] }
   | { type: 'code'; lang?: string; content: string }
   | { type: 'tool'; marker: string; text: string; tone: 'success' | 'error' | 'accent' | 'neutral' }
+  | { type: 'error'; text: string }
   | { type: 'text'; lines: string[] };
 
 // eslint-disable-next-line no-control-regex
@@ -63,7 +64,9 @@ const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 const TIPS_HEADER_RE = /^Tips for getting started:?$/i;
 const PI_RESOURCE_SECTION_HEADER_RE = /^\[(?:Context|Skills|Skill conflicts|Extensions|Prompts|Themes)\]$/i;
 const AI_TUI_CHROME_RE =
-  /\bGemini CLI\s+v?\d|OpenAI Codex\s*\(v|\bCopilot\s+v\d|\bClaude Code\s+v\d|^pi\s+v?\d+\.\d+|\bAuthenticated with\s+|\bupdate available\b|\bupdate successful\b|^new version\s+\S+\s+is available\b|^changelog:\s*https?:\/\/|new version will be used|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions,\s*edit code,?\s*or run commands|Be specific for the best results|\bWelcome back\b|^Getting started\b|\?\s+for shortcuts\b|\bShift\+Tab\b|\bCtrl\+[A-Za-z0-9]|\btab\s+agents\b.*\bctrl\+p\b|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^Build\s*·\s*.*\bOpenCode\b|^[●•]\s*Tip\s+Run\s+\/connect\b|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^\d+(?:\.\d+)?%\/\d+\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|\bworkspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bbypass permissions\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$/i;
+  /\bGemini CLI\s+v?\d|OpenAI Codex\s*\(v|\bCopilot\s+v\d|\bClaude Code\s+v\d|^pi\s+v?\d+\.\d+|\bAuthenticated with\s+|\bupdate available\b|\bupdate successful\b|^new version\s+\S+\s+is available\b|^changelog:\s*https?:\/\/|new version will be used|Attempting to automatically update|Installed with npm|See full release notes|Create GEMINI\.md|\/help for more information|Ask coding questions,\s*edit code,?\s*or run commands|Be specific for the best results|\bWelcome back\b|^Getting started\b|\?\s+for shortcuts\b|\bShift\+Tab\b|\bCtrl\+[A-Za-z0-9]|\btab\s+agents\b.*\bctrl\+p\b|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^Build\s*·\s*.*\bOpenCode\b|^[●•]\s*Tip\s+Run\s+\/connect\b|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|\bworkspace\s*\(\/directory\)|\bno sandbox\b|\bauto mode on\b|\bbypass permissions\b|\bcontext left\b|(?:^|\s)\/model(?:\s|$)|^\d+\s+skills?$/i;
+const LIVE_ERROR_LINE_RE =
+  /^(?:[✖✗✘■●!⚠]\s*)?(?:API\s+)?(?:Error|Fatal|Request failed|Authentication failed|Rate limit exceeded|Permission denied|Unauthorized|Invalid API key)\s*[:\-]\s*\S+/i;
 const WIDE_STATUS_FOOTER_RE =
   /\bno sandbox\b|\bworkspace\s*\(\/directory\)|\bbranch\b.*\bsandbox\b|\bsandbox\b.*\bbranch\b/i;
 const GEMINI_READY_TITLE_RE = /^[◇✦]\s*Ready\b/i;
@@ -320,6 +323,12 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
       continue;
     }
 
+    if (isAiAgent && LIVE_ERROR_LINE_RE.test(cleanTrimmed)) {
+      blocks.push({ type: 'error', text: cleanTrimmed });
+      i++;
+      continue;
+    }
+
     const toolMatch = cleanTrimmed.match(TOOL_LINE_RE);
     if (toolMatch) {
       const marker = toolMatch[1];
@@ -347,6 +356,81 @@ function parseCleanTranscript(raw: string, isAiAgent = false, brand = ''): Block
   }
 
   return blocks;
+}
+
+function extractLiveTerminalErrors(raw: string): string[] {
+  if (!raw) return [];
+  const sanitized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(STRAY_ANSI_RE, '');
+  const lines = sanitized.split('\n');
+  const tailLines = lines.slice(-28);
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of tailLines) {
+    const cleaned = normalizeTuiLine(rawLine).trim();
+    if (!cleaned || PURE_BORDER_RE.test(cleaned)) continue;
+    if (AI_TUI_CHROME_RE.test(cleaned)) continue;
+    if (!LIVE_ERROR_LINE_RE.test(cleaned)) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push(cleaned);
+    }
+  }
+
+  return found.slice(-3);
+}
+
+function ErrorAlertCard({
+  text,
+  model,
+  label = 'Error',
+}: {
+  text: string;
+  model?: string;
+  label?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  return (
+    <div className="rounded-2xl border border-rose-500/35 bg-rose-500/[0.09] px-3.5 py-3 text-rose-100 shadow-sm">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span className="text-[11.5px] font-semibold tracking-wide text-rose-300 uppercase">
+            {label}
+          </span>
+          {model && (
+            <span className="truncate rounded-md border border-rose-400/20 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-200/80">
+              {model}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          aria-label="Copy error"
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg border border-rose-400/20 bg-black/25 px-2 text-[10.5px] font-medium text-rose-200 transition-colors hover:bg-black/40"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap text-rose-100/95 break-words [overflow-wrap:anywhere]">
+        {text}
+      </p>
+    </div>
+  );
 }
 
 function extractLiveTerminalTail(raw: string): string[] {
@@ -854,11 +938,31 @@ export function CleanReaderView({
     () => isStartingUp(clean, effectiveBrand, pane.terminal_title_stripped),
     [clean, effectiveBrand, pane.terminal_title_stripped]
   );
+  const liveTerminalErrors = useMemo(
+    () => (isAiAgent ? extractLiveTerminalErrors(clean) : []),
+    [isAiAgent, clean]
+  );
+
+  // Deduplicate live terminal errors against the most recent chat messages so we never double-render
+  const unshownTerminalErrors = useMemo(() => {
+    if (liveTerminalErrors.length === 0) return [];
+    if (!hasChat || !chat) return liveTerminalErrors;
+    const recentChatText = chat.messages
+      .slice(-3)
+      .map((m) => m.text.toLowerCase())
+      .join('\n');
+    return liveTerminalErrors.filter((errLine) => {
+      const normalized = errLine.replace(/^error\s*:\s*/i, '').trim().toLowerCase();
+      return !recentChatText.includes(normalized);
+    });
+  }, [liveTerminalErrors, hasChat, chat]);
+
   const showWelcomeCanvas =
     !hasChat &&
     isAiAgent &&
     !isBlocked &&
     detectedImages.length === 0 &&
+    liveTerminalErrors.length === 0 &&
     (hasDedicatedAdapter || !hasConversationBlocks);
   const startingUp = showWelcomeCanvas && !isWorking && cleanIsBooting;
   const welcomeTitle = activeTheme.displayName;
@@ -943,12 +1047,15 @@ export function CleanReaderView({
                     </div>
                   )}
 
-                  {/* Assistant Markdown Prose (no heavy box around prose) */}
-                  {msg.text.trim() && (
-                    <div style={{ fontSize: `${readerFontPx}px` }}>
-                      <MarkdownContent content={msg.text} className="text-[1em]" />
-                    </div>
-                  )}
+                  {/* Assistant Error Card or Markdown Prose */}
+                  {msg.text.trim() &&
+                    (msg.isError ? (
+                      <ErrorAlertCard text={msg.text} model={msg.model} />
+                    ) : (
+                      <div style={{ fontSize: `${readerFontPx}px` }}>
+                        <MarkdownContent content={msg.text} className="text-[1em]" />
+                      </div>
+                    ))}
 
                   {/* Inline images referenced in this turn */}
                   {attachedImages && (
@@ -981,6 +1088,15 @@ export function CleanReaderView({
                     <InlineImageCard key={img.id} image={img} onOpen={onOpenImage} />
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Live terminal-only errors not yet written to transcript */}
+            {unshownTerminalErrors.length > 0 && (
+              <div className="space-y-2">
+                {unshownTerminalErrors.map((errText, idx) => (
+                  <ErrorAlertCard key={`live-err-${idx}`} text={errText} label="Agent Error" />
+                ))}
               </div>
             )}
 
@@ -1139,6 +1255,14 @@ export function CleanReaderView({
                         <ImageCardRow images={attachedBlockImages} onOpenImage={onOpenImage} />
                       </div>
                     )}
+                  </div>
+                );
+              }
+
+              if (block.type === 'error') {
+                return (
+                  <div key={idx}>
+                    <ErrorAlertCard text={block.text} label="Agent Error" />
                   </div>
                 );
               }

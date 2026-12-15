@@ -193,6 +193,7 @@ export interface ChatMessage {
   tools?: ChatToolCall[];
   model?: string;
   timestamp?: string;
+  isError?: boolean;
 }
 
 export interface ChatTranscript {

@@ -38,6 +38,8 @@ import {
   isFreshPiScreen,
   listTranscriptAdapterIds,
   parseClaudeJsonlContent,
+  parseCodexJsonlContent,
+  parseCopilotEventsJsonl,
   parseGeminiSessionJson,
   parseOpenCodeSessionRows,
   parsePiJsonlContent,
@@ -4204,5 +4206,150 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
     } finally {
       await app.close();
     }
+  });
+
+  it('surfaces API/session/turn errors with isError=true across all 6 built-in agents', () => {
+    // 1. Pi: assistant with empty content[] + stopReason='error' + errorMessage
+    const piChat = parsePiJsonlContent(
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 'pi-err-1', timestamp: '2026-12-15T06:29:15Z', cwd: '/repo' }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: '2026-12-15T06:29:26Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm2',
+          parentId: 'm1',
+          timestamp: '2026-12-15T06:29:27Z',
+          message: {
+            role: 'assistant',
+            content: [],
+            model: 'gpt-5.4',
+            stopReason: 'error',
+            errorMessage: '400 The requested model "gpt-5.4" has been deprecated and is no longer available.',
+          },
+        }),
+      ].join('\n'),
+      'pi-err-1',
+      1797316167000,
+    );
+    assert.ok(piChat);
+    assert.equal(piChat.messages.length, 2);
+    assert.equal(piChat.messages[1].isError, true);
+    assert.match(piChat.messages[1].text, /400 The requested model "gpt-5\.4" has been deprecated/);
+    assert.match(piChat.lastPreview, /^Error: 400 The requested model/);
+
+    // 2. OpenCode: assistant with empty parts + meta.error (APIError)
+    const ocChat = parseOpenCodeSessionRows(
+      'oc-err-1',
+      [
+        { id: 'm1', time_created: 1000, time_updated: 1000, data: JSON.stringify({ role: 'user' }) },
+        {
+          id: 'm2',
+          time_created: 2000,
+          time_updated: 2000,
+          data: JSON.stringify({
+            role: 'assistant',
+            modelID: 'gpt-5.4',
+            error: { name: 'APIError', data: { statusCode: 401, message: 'Invalid API key' } },
+          }),
+        },
+      ],
+      [
+        { id: 'p1', message_id: 'm1', time_created: 1000, time_updated: 1000, data: JSON.stringify({ type: 'text', text: 'hello' }) },
+      ],
+      2000,
+    );
+    assert.ok(ocChat);
+    assert.equal(ocChat.messages.length, 2);
+    assert.equal(ocChat.messages[1].isError, true);
+    assert.match(ocChat.messages[1].text, /401 Invalid API key/);
+
+    // 3. Claude: isApiErrorMessage + system/api_error
+    const { transcript: claudeChat } = parseClaudeJsonlContent(
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', timestamp: '2026-12-15T06:00:00Z', message: { content: 'ping' } }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a1',
+          isApiErrorMessage: true,
+          timestamp: '2026-12-15T06:00:01Z',
+          message: { id: 'msg-err', model: 'claude-opus-4-6', content: [{ type: 'text', text: 'API Error: 429 rate_limit_error' }] },
+        }),
+        JSON.stringify({
+          type: 'system',
+          subtype: 'api_error',
+          uuid: 's1',
+          timestamp: '2026-12-15T06:00:02Z',
+          error: { message: 'Overloaded (529)' },
+        }),
+      ].join('\n'),
+      'cl-err-1',
+      1797314402000,
+    );
+    assert.equal(claudeChat.messages.length, 3);
+    assert.equal(claudeChat.messages[1].isError, true);
+    assert.equal(claudeChat.messages[2].isError, true);
+    assert.match(claudeChat.messages[2].text, /Overloaded \(529\)/);
+
+    // 4. Codex: event_msg error & stream_error
+    const codexChat = parseCodexJsonlContent(
+      [
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: '2026-12-15T06:00:00Z',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'fix build' }] },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-15T06:00:02Z',
+          payload: { type: 'error', message: '400 Model deprecated' },
+        }),
+      ].join('\n'),
+      'cx-err-1',
+      1797314402000,
+    );
+    assert.equal(codexChat.messages.length, 2);
+    assert.equal(codexChat.messages[1].isError, true);
+    assert.match(codexChat.messages[1].text, /400 Model deprecated/);
+
+    // 5. Copilot: session.error event
+    const copilotChat = parseCopilotEventsJsonl(
+      [
+        JSON.stringify({ type: 'user.message', id: 'u1', timestamp: '2026-12-15T06:00:00Z', data: { content: 'run tests' } }),
+        JSON.stringify({
+          type: 'session.error',
+          id: 'e1',
+          timestamp: '2026-12-15T06:00:03Z',
+          data: { message: 'Quota exceeded for selected model' },
+        }),
+      ].join('\n'),
+      'cp-err-1',
+      1797314403000,
+    );
+    assert.equal(copilotChat.messages.length, 2);
+    assert.equal(copilotChat.messages[1].isError, true);
+    assert.match(copilotChat.messages[1].text, /Quota exceeded/);
+
+    // 6. Gemini: type='error' message in session JSON
+    const geminiChat = parseGeminiSessionJson(
+      JSON.stringify({
+        sessionId: 'gem-err-1',
+        messages: [
+          { id: 'u1', type: 'user', timestamp: '2026-12-15T06:00:00Z', content: 'hello' },
+          { id: 'e1', type: 'error', timestamp: '2026-12-15T06:00:02Z', content: '403 Permission denied on API key' },
+        ],
+      }),
+      'gem-err-1',
+      1797314402000,
+    );
+    assert.ok(geminiChat);
+    assert.equal(geminiChat.messages.length, 2);
+    assert.equal(geminiChat.messages[1].isError, true);
+    assert.match(geminiChat.messages[1].text, /403 Permission denied/);
   });
 });

@@ -22,6 +22,7 @@ export interface ChatMessage {
   tools?: ChatToolCall[];
   model?: string;
   timestamp?: string;
+  isError?: boolean;
 }
 
 export interface ChatTranscript {
@@ -305,7 +306,7 @@ const OPENCODE_TITLE_RE = /^opencode(?:\s|$|-)/i;
 const PI_SHELL_BOOTSTRAP_RE =
   /^(?:(?:\([^)]+\)\s*)?PS\s+[^>]*>(?:\s*(?:&\s*)?.*)?$|Windows PowerShell\b|PowerShell\s+7\b|Copyright\s*\(C\)\s*Microsoft\b|Loading personal and system profiles\b|[❯›>$]\s*(?:&\s*)?pi(?:\s+.*)?$)/i;
 const PI_STARTUP_CHROME_RE =
-  /^pi\s+v?\d+\.\d+|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^Update Available$|^New version\s+\S+\s+is available\b|^Changelog:\s*https?:\/\/|^Warning:\s+No models available\b|^\d+(?:\.\d+)?%\/\d+\s*\([^)]*\)|^~$/i;
+  /^pi\s+v?\d+\.\d+|\bescape\s+interrupt\b.*\/ commands|Press ctrl\+o to show full startup help|Pi can explain its own features and look up its docs|^(?:fd|ripgrep)\s+not found\.\s*Downloading\.\.\.|^Failed to download (?:fd|ripgrep):|^Update Available$|^New version\s+\S+\s+is available\b|^Changelog:\s*https?:\/\/|^Warning:\s+No models available\b|^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~$/i;
 const PI_RESOURCE_SECTION_RE =
   /^\[(?:Context|Skills|Skill conflicts|Extensions|Prompts|Themes)\]$/i;
 
@@ -678,13 +679,71 @@ function stripMarkdownForPreview(text: string): string {
     .trim();
 }
 
+function extractErrorText(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : '';
+  const data =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null;
+
+  const statusCode =
+    typeof data?.statusCode === 'number'
+      ? data.statusCode
+      : typeof obj.statusCode === 'number'
+        ? obj.statusCode
+        : typeof obj.status === 'number'
+          ? obj.status
+          : null;
+
+  const directMsg =
+    (typeof data?.message === 'string' && data.message.trim()) ||
+    (typeof obj.message === 'string' && obj.message.trim()) ||
+    (typeof obj.errorMessage === 'string' && obj.errorMessage.trim()) ||
+    (typeof obj.detail === 'string' && obj.detail.trim()) ||
+    (typeof obj.reason === 'string' && obj.reason.trim()) ||
+    '';
+
+  if (directMsg) {
+    if (statusCode && !directMsg.startsWith(String(statusCode))) {
+      return `${statusCode} ${directMsg}`;
+    }
+    if (name && name !== 'Error' && !directMsg.toLowerCase().includes(name.toLowerCase())) {
+      return `${name}: ${directMsg}`;
+    }
+    return directMsg;
+  }
+
+  if (obj.error !== undefined && obj.error !== raw) {
+    const nested = extractErrorText(obj.error);
+    if (nested) return nested;
+  }
+
+  if (name) return name;
+  return null;
+}
+
+function formatErrorDisplayText(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return 'Error: Request failed';
+  return /^error\b\s*[:\-]/i.test(trimmed) ? trimmed : `Error: ${trimmed}`;
+}
+
 function computeLastPreview(messages: ChatMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.text && msg.text.trim()) {
       const cleaned = stripMarkdownForPreview(msg.text);
       if (cleaned) {
-        return truncateText(cleaned, MAX_PREVIEW_CHARS);
+        const preview = msg.isError ? formatErrorDisplayText(cleaned) : cleaned;
+        return truncateText(preview, MAX_PREVIEW_CHARS);
       }
     }
     if (msg.tools && msg.tools.length > 0) {
@@ -742,11 +801,35 @@ export function parseClaudeJsonlContent(
     }
 
     if (entry.isSidechain === true) continue;
+    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+
+    // Surface top-level Claude API / system errors (e.g., type: 'error' or system subtype: 'api_error')
+    if (
+      type === 'error' ||
+      (type === 'system' &&
+        (entry.subtype === 'api_error' || entry.level === 'error' || entry.error !== undefined))
+    ) {
+      const errText =
+        extractErrorText(entry.error) ??
+        extractErrorText(entry.message) ??
+        (typeof entry.content === 'string' && entry.content.trim() ? entry.content.trim() : null);
+      if (errText) {
+        const id = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : `err-${++seq}`;
+        messages.push({
+          id,
+          role: 'assistant',
+          text: formatErrorDisplayText(errText),
+          isError: true,
+          ...(timestamp ? { timestamp } : {}),
+        });
+      }
+      continue;
+    }
+
     if (!type || CLAUDE_SKIP_TYPES.has(type) || type.startsWith('api-request')) {
       continue;
     }
 
-    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
     const messageObj =
       entry.message && typeof entry.message === 'object'
         ? (entry.message as Record<string, unknown>)
@@ -864,6 +947,16 @@ export function parseClaudeJsonlContent(
           }
         }
       }
+
+      const apiErrText =
+        extractErrorText(entry.error) ?? extractErrorText(messageObj.error);
+      if (entry.isApiErrorMessage === true || apiErrText) {
+        targetMsg.isError = true;
+        if (apiErrText && !targetMsg.text.includes(apiErrText)) {
+          const formatted = formatErrorDisplayText(apiErrText);
+          targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${formatted}` : formatted;
+        }
+      }
     }
   }
 
@@ -890,7 +983,7 @@ export function parseClaudeJsonlContent(
   };
 }
 
-function parseCodexJsonlContent(
+export function parseCodexJsonlContent(
   rawContent: string,
   sessionId: string,
   updatedAt: number,
@@ -920,6 +1013,50 @@ function parseCodexJsonlContent(
       const model = (entry.payload as Record<string, unknown>).model;
       if (typeof model === 'string' && model) {
         currentModel = model;
+      }
+      continue;
+    }
+
+    // Surface Codex error / stream_error / turn_aborted events
+    if (entryType === 'error') {
+      const errText = extractErrorText(entry.payload ?? entry);
+      if (errText) {
+        messages.push({
+          id: `err-${++seq}`,
+          role: 'assistant',
+          text: formatErrorDisplayText(errText),
+          isError: true,
+          ...(currentModel ? { model: currentModel } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        });
+        currentAssistant = null;
+      }
+      continue;
+    }
+
+    if (entryType === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
+      const evPayload = entry.payload as Record<string, unknown>;
+      const evType = typeof evPayload.type === 'string' ? evPayload.type.trim().toLowerCase() : '';
+      if (evType === 'error' || evType === 'stream_error' || evType === 'turn_aborted') {
+        const errText = extractErrorText(evPayload);
+        // Skip empty / generic user-interrupts without an actionable error message
+        const isUserInterrupt =
+          evType === 'turn_aborted' &&
+          typeof evPayload.reason === 'string' &&
+          /^(?:interrupted|user_cancelled|cancelled_by_user)$/i.test(evPayload.reason.trim()) &&
+          !evPayload.message &&
+          !evPayload.error;
+        if (errText && !isUserInterrupt) {
+          messages.push({
+            id: `err-${++seq}`,
+            role: 'assistant',
+            text: formatErrorDisplayText(errText),
+            isError: true,
+            ...(currentModel ? { model: currentModel } : {}),
+            ...(timestamp ? { timestamp } : {}),
+          });
+          currentAssistant = null;
+        }
       }
       continue;
     }
@@ -1324,6 +1461,37 @@ export function parseCopilotEventsJsonl(
           }
         }
       }
+      continue;
+    }
+
+    // Surface Copilot session / turn / API errors
+    if (
+      type === 'session.error' ||
+      type === 'assistant.error' ||
+      type === 'assistant.turn_error' ||
+      type === 'error' ||
+      type.endsWith('.error')
+    ) {
+      if (currentAssistant?.tools) {
+        for (const tool of currentAssistant.tools) {
+          if (tool.status === 'running') {
+            tool.status = 'error';
+          }
+        }
+      }
+      const errText = extractErrorText(data ?? entry);
+      if (errText) {
+        const id = (typeof entry.id === 'string' && entry.id) || `err-${++seq}`;
+        messages.push({
+          id,
+          role: 'assistant',
+          text: formatErrorDisplayText(errText),
+          isError: true,
+          ...(timestamp ? { timestamp } : {}),
+        });
+        currentAssistant = null;
+      }
+      continue;
     }
   }
 
@@ -2159,10 +2327,14 @@ export function parseGeminiSessionJson(
       .toLowerCase();
 
     let role: 'user' | 'assistant' | null = null;
+    let isErrorMsg = rec.isError === true || rec.error !== undefined;
     if (rawType === 'user') {
       role = 'user';
     } else if (rawType === 'gemini' || rawType === 'assistant' || rawType === 'model') {
       role = 'assistant';
+    } else if (rawType === 'error') {
+      role = 'assistant';
+      isErrorMsg = true;
     }
     if (!role) continue;
 
@@ -2173,7 +2345,13 @@ export function parseGeminiSessionJson(
     const timestamp =
       typeof rec.timestamp === 'string' && rec.timestamp.trim() ? rec.timestamp.trim() : undefined;
     const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : undefined;
-    const text = extractTextFromContent(rec.content).trim();
+    let text = extractTextFromContent(rec.content).trim();
+    if (isErrorMsg) {
+      const errDetail = extractErrorText(rec.error) ?? extractErrorText(rec.message) ?? text;
+      if (errDetail) {
+        text = formatErrorDisplayText(errDetail);
+      }
+    }
 
     if (role === 'user') {
       if (!text) continue;
@@ -2247,6 +2425,7 @@ export function parseGeminiSessionJson(
       ...(tools.length > 0 ? { tools } : {}),
       ...(model ? { model } : {}),
       ...(timestamp ? { timestamp } : {}),
+      ...(isErrorMsg ? { isError: true } : {}),
     });
   }
 
@@ -2630,7 +2809,7 @@ export function parsePiJsonlContent(
         }
       }
 
-      const text = textParts.join('\n\n').trim();
+      const rawText = textParts.join('\n\n').trim();
       const thinkingRaw = thinkingParts.join('\n\n').trim();
       const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
       const model =
@@ -2639,6 +2818,17 @@ export function parsePiJsonlContent(
           : typeof m.model === 'string' && m.model.trim()
             ? m.model.trim()
             : undefined;
+
+      const stopReason = typeof m.stopReason === 'string' ? m.stopReason.trim().toLowerCase() : '';
+      const errDetail = extractErrorText(m.errorMessage) ?? extractErrorText(m.error);
+      const isError = stopReason === 'error' || Boolean(errDetail);
+      let text = rawText;
+      if (isError) {
+        const formatted = formatErrorDisplayText(errDetail ?? 'Request failed');
+        text = text ? `${text}\n\n${formatted}` : formatted;
+      } else if (stopReason === 'aborted' && !text && !thinking && tools.length === 0) {
+        text = 'Error: Request aborted';
+      }
 
       if (!text && !thinking && tools.length === 0) continue;
 
@@ -2650,6 +2840,7 @@ export function parsePiJsonlContent(
         tools: tools.length > 0 ? tools : undefined,
         model,
         timestamp: ts,
+        ...(isError || stopReason === 'aborted' ? { isError: true } : {}),
       });
       continue;
     }
@@ -2934,9 +3125,16 @@ export function parseOpenCodeSessionRows(
       }
     }
 
-    const text = textParts.join('\n\n').trim();
+    const rawText = textParts.join('\n\n').trim();
     const thinkingRaw = thinkingParts.join('\n\n').trim();
     const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
+    const errDetail = roleRaw === 'assistant' ? extractErrorText(meta.error) : null;
+    const isError = Boolean(errDetail);
+    let text = rawText;
+    if (errDetail) {
+      const formatted = formatErrorDisplayText(errDetail);
+      text = text ? `${text}\n\n${formatted}` : formatted;
+    }
     if (!text && !thinking && tools.length === 0) continue;
 
     const modelObj =
@@ -2967,6 +3165,7 @@ export function parseOpenCodeSessionRows(
       tools: tools.length > 0 ? tools : undefined,
       model,
       timestamp: toIsoTimestamp(tsMs),
+      ...(isError ? { isError: true } : {}),
     });
   }
 
