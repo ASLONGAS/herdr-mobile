@@ -519,7 +519,77 @@ export function isFreshGeminiScreen(visibleText?: string): boolean {
   return true;
 }
 
+const CODEX_BANNER_RE = /^(?:>_\s*)?OpenAI Codex\b/i;
+// Composer placeholders Codex rotates through on an empty prompt.
+const CODEX_PLACEHOLDER_PROMPT_RE =
+  /^(?:Ask Codex to do anything|Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Run \/review on my current changes|Use \/skills to list available skills)$/i;
+const CODEX_STARTUP_CHROME_RE =
+  /^(?:model:\s|directory:\s|update available\b|see full release notes\b|run\s+(?:powershell|npm|brew|bun|pnpm|yarn)\b|to get started\b|you are using openai codex\b|⚠|\/[a-z][\w-]*\s+[-–—]\s)/i;
+const CODEX_FOOTER_RE = /\d+%\s+(?:context\s+)?left\b|\?\s+for shortcuts\b|\bfor agents\b/i;
+const CODEX_DIVIDER_RE = /^[\s─━═╭╮╰╯┌┐└┘│┃║]+$/;
+
+/**
+ * True only when every visible line is Codex startup chrome (banner box, update notice, tips,
+ * placeholder composer, footer) AND a banner or placeholder positively identifies a new session.
+ * Any other text (prose, code, diffs, tool output) means a conversation is on screen.
+ */
 export function isFreshCodexScreen(visibleText?: string): boolean {
+  if (!visibleText) return false;
+  let hasContent = false;
+  let hasStartupEvidence = false;
+  let inTip = false;
+  for (const rawLine of visibleText.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/^\s*[│┃║]\s?/, '')
+      .replace(/\s?[│┃║]\s*$/, '')
+      .trim();
+    if (!line) {
+      inTip = false;
+      continue;
+    }
+    hasContent = true;
+    if (CODEX_DIVIDER_RE.test(line)) continue;
+    if (CODEX_BANNER_RE.test(line)) {
+      hasStartupEvidence = true;
+      continue;
+    }
+    const prompt = /^[›❯>]\s*(.*)$/.exec(line);
+    if (prompt) {
+      const text = prompt[1].trim();
+      if (!text) continue;
+      if (CODEX_PLACEHOLDER_PROMPT_RE.test(text)) {
+        hasStartupEvidence = true;
+        continue;
+      }
+      return false;
+    }
+    if (/^tip:/i.test(line)) {
+      inTip = true;
+      continue;
+    }
+    if (inTip && /^\s{2,}\S/.test(rawLine)) continue;
+    inTip = false;
+    const chrome = line.replace(/^[•●]\s+/, '');
+    if (CODEX_STARTUP_CHROME_RE.test(chrome)) continue;
+    if (CODEX_FOOTER_RE.test(line)) continue;
+    if (line.includes('·') && extractCodexStatusBarCwd(line)) continue;
+    return false;
+  }
+  // A blank viewport (Codex still booting) has nothing to attach a chat to.
+  return !hasContent || hasStartupEvidence;
+}
+
+/** Codex `/resume` or `/fork` session picker: its rows are other sessions' titles. */
+export function isCodexSessionPickerScreen(visibleText?: string): boolean {
+  return Boolean(
+    visibleText &&
+      /^\s*(?:Resume|Fork) (?:a )?(?:previous )?(?:session|conversation|thread)\b/im.test(visibleText) &&
+      /\benter\s+(?:to\s+)?(?:resume|fork|select)\b/i.test(visibleText),
+  );
+}
+
+// Copilot's legacy fresh-screen heuristic (prompt-only screens); Codex uses isFreshCodexScreen.
+function isFreshPromptOnlyScreen(visibleText?: string): boolean {
   if (!visibleText) return false;
   const lines = visibleText.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -2746,11 +2816,7 @@ export async function findCodexSessionFileByCwd(
     return null;
   }
   // Picker rows are titles from other sessions, not evidence of a completed switch.
-  if (
-    visibleText &&
-    /^\s*(?:Resume|Fork) (?:a )?(?:previous )?(?:session|conversation|thread)\b/im.test(visibleText) &&
-    /\benter\s+(?:to\s+)?(?:resume|fork|select)\b/i.test(visibleText)
-  ) {
+  if (isCodexSessionPickerScreen(visibleText)) {
     return null;
   }
 
@@ -3005,7 +3071,7 @@ async function findCopilotSessionFileByCwd(
   const targetCwd = normalizeFsPath(cwd);
   if (!targetCwd) return null;
 
-  if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
+  if (visibleText !== undefined && isFreshPromptOnlyScreen(visibleText)) {
     return null;
   }
 
@@ -4288,6 +4354,9 @@ const transcriptAdapters: TranscriptAdapter[] = [
     read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
       const agentSession = pane.agent_session;
       const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+      // A positively identified welcome banner means a new conversation, even when Herdr still
+      // reports the previous session's metadata.
+      if (opts?.visibleText?.trim() && isFreshCodexScreen(opts.visibleText)) return null;
       if (value) {
         const bySession = await readCodexTranscript(value, agentSession?.kind, opts);
         // If the user ran `/resume` inside Codex, Herdr's cached `agent_session` may still point

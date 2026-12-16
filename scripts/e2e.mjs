@@ -1659,6 +1659,23 @@ async function runSuite5(browser) {
   }
 }
 
+// Shared by the transcript continuity and full-screen picker checks.
+const CODEX_RESUME_PICKER = [
+  ' Resume a previous session',
+  '',
+  ' Filter:  Cwd  All    Status:  Active  Archived    Sort:  Updated  Created',
+  '',
+  ' Type to search',
+  '',
+  '    21m ago     Fix gateway catalog model check',
+  '  › 15d ago     Add streaming compression benchmarks',
+  '    30d ago     Refactor SSH tunnel reconnection',
+  ...Array.from({ length: 30 }, () => ''),
+  '────────────────────────────────────────────────────────────────────── 2 / 3 · 100% ─',
+  ' enter resume   ctrl+a archive   esc exit   ctrl+c exit   tab focus sort/filter   ←/→ change option',
+  ' ctrl+o comfortable view   ctrl+t transcript   ctrl+e expand   ↑/↓ browse',
+].join('\n');
+
 // ---------------------------------------------------------------------------
 // Suite 6: Structured Transcripts for Claude, Codex (cwd fallback), & Copilot (events.jsonl)
 // ---------------------------------------------------------------------------
@@ -1843,9 +1860,13 @@ async function runSuite6(browser) {
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
-    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    const [socket] = await Promise.all([
+      page.waitForEvent('websocket', (ws) => new URL(ws.url()).pathname === '/ws/herdr'),
+      page.goto(srv.baseUrl, { waitUntil: 'networkidle' }),
+    ]);
 
     const main = page.locator('main');
+    const back = main.getByRole('button', { name: 'Back to sessions' });
 
     // Check Claude
     await page.locator('aside [role="button"]', { hasText: 'Claude Task' }).click();
@@ -1854,18 +1875,61 @@ async function runSuite6(browser) {
     assert.ok((await main.textContent())?.includes('Structured Claude transcript verified.'));
 
     // Check Codex (cwd fallback without agent_session)
-    await page.locator('button[aria-label="Back to sessions"]').click();
-    await page.locator('aside [role="button"]', { hasText: 'Codex Task' }).click();
-    await main.locator('.md-content strong', { hasText: 'Codex' }).waitFor({ state: 'visible' });
+    await back.click();
+    const codexCard = page.locator('aside [role="button"]', { hasText: 'Codex Task' });
+    const codexReply = main.locator('.md-content strong', { hasText: 'Codex' });
+    const codexPreview = 'Structured Codex transcript verified.';
+    await codexCard.click();
+    await codexReply.waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Codex$/ }).waitFor({ state: 'visible' });
     const codexDom = await main.textContent();
     assert.ok(codexDom.includes('hello codex'));
-    assert.ok(codexDom.includes('Structured Codex transcript verified.'));
+    assert.ok(codexDom.includes(codexPreview));
     assert.ok(!codexDom.includes('HIDDEN_WRAPPER_JUNK'), 'Codex wrapper leaked');
     assert.ok(!codexDom.includes('OpenAI Codex (v0.1.0)'), 'Codex raw banner leaked');
 
+    // Wait for the actual changed viewport before testing continuity, not the previous render.
+    const showCodex = async (clean) => {
+      const received = socket.waitForEvent('framereceived', ({ payload }) => {
+        const msg = JSON.parse(String(payload));
+        return msg.type === 'pane_output' && msg.paneId === 'p-codex' && msg.clean === clean;
+      });
+      client.paneContent['p-codex'] = { ansi: clean, clean };
+      await received;
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.ok(await codexReply.isVisible(), 'Codex viewport change displaced the structured reply');
+      assert.ok((await main.textContent()).includes('hello codex'), 'Codex lost the original prompt');
+    };
+    await showCodex([
+      ...Array.from({ length: 37 }, (_, i) => `  + const sample${i} = ${i};`),
+      '› Ask Codex to do anything',
+      `  gpt-5-codex · ${cwdCodex} · Main [default]`,
+    ].join('\n'));
+    await main.locator('textarea').fill('/resume');
+    await main.getByRole('button', { name: 'Send message' }).click();
+    await waitFor(() => client.calls.some((c) =>
+      c.method === 'promptAgent' && c.args[0] === 'p-codex' && c.args[1] === '/resume'
+    ), { label: 'Codex received /resume' });
+    await showCodex(CODEX_RESUME_PICKER);
+    const picker = main.getByTestId('interactive-command-panel');
+    await picker.getByText('Resume a previous session').waitFor();
+
+    // A changed title proves Home rendered a fresh preview snapshot during the picker.
+    await back.click();
+    client.snapshot.tabs[1].label = 'Codex Task (browsing)';
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await codexCard.getByText('Codex Task (browsing)', { exact: true }).waitFor();
+    assert.ok((await codexCard.innerText()).includes(codexPreview), 'Picker replaced the Home preview');
+    await codexCard.click();
+    await picker.getByRole('button', { name: 'Dismiss command output' }).click();
+    await waitFor(() => client.calls.some((c) =>
+      c.method === 'sendKeys' && c.args[0] === 'p-codex' && c.args[1].includes('Escape')
+    ), { label: 'Dismissing /resume sent Escape to Codex' });
+    await showCodex(codexVisible);
+    await picker.waitFor({ state: 'hidden' });
+
     // Check Copilot (events.jsonl with memory skip + tool pill)
-    await page.locator('button[aria-label="Back to sessions"]').click();
+    await back.click();
     await page.locator('aside [role="button"]', { hasText: 'Copilot Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Copilot' }).waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Copilot$/ }).waitFor({ state: 'visible' });
@@ -3476,22 +3540,7 @@ async function runSuite12(browser) {
     // 2h. Real Codex `/resume` full-screen picker with 30 blank padding rows, bottom progress
     // divider ("──── 2 / 3 · 100% ─"), and multi-shortcut footer renders `/resume` title and ALL
     // 3 clickable session rows (never chopped off by the bottom footer divider!)
-    const codexResumePicker = [
-      ' Resume a previous session',
-      '',
-      ' Filter:  Cwd  All    Status:  Active  Archived    Sort:  Updated  Created',
-      '',
-      ' Type to search',
-      '',
-      '    21m ago     Fix gateway catalog model check',
-      '  › 15d ago     Add streaming compression benchmarks',
-      '    30d ago     Refactor SSH tunnel reconnection',
-      ...Array.from({ length: 30 }, () => ''),
-      '────────────────────────────────────────────────────────────────────── 2 / 3 · 100% ─',
-      ' enter resume   ctrl+a archive   esc exit   ctrl+c exit   tab focus sort/filter   ←/→ change option',
-      ' ctrl+o comfortable view   ctrl+t transcript   ctrl+e expand   ↑/↓ browse',
-    ].join('\n');
-    mainClient.paneContent['p-menu'] = { ansi: codexResumePicker, clean: codexResumePicker };
+    mainClient.paneContent['p-menu'] = { ansi: CODEX_RESUME_PICKER, clean: CODEX_RESUME_PICKER };
     await panel.waitFor({ state: 'visible', timeout: 6000 });
     await waitFor(
       async () => {

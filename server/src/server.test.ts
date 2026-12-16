@@ -46,6 +46,7 @@ import {
   encodePiSessionDir,
   extractCodexStatusBarCwd,
   hasTranscriptAdapterFor,
+  isFreshCodexScreen,
   isFreshGeminiScreen,
   isFreshOpenCodeScreen,
   isFreshPiScreen,
@@ -6070,6 +6071,236 @@ describe('Codex /resume cross-CWD, old date folders, stale agent_session, and ad
         await readPaneTranscript(paneWithoutSession, { codexSessionsDir, visibleText: picker }),
         null,
       );
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the resolved Codex chat and preview while /resume or /fork pickers are open, and only treats real banners as fresh', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-picker-'));
+    const codexSessionsDir = path.join(tmpRoot, 'sessions');
+    const dayDir = path.join(codexSessionsDir, '2026', '12', '17');
+    const repoCwd = path.join(tmpRoot, 'repo');
+    await fs.promises.mkdir(dayDir, { recursive: true });
+
+    const writeSession = async (
+      id: string,
+      prompt: string,
+      reply: string,
+      ageMs: number,
+    ): Promise<void> => {
+      const filePath = path.join(dayDir, `rollout-2026-12-17T09-00-00-${id}.jsonl`);
+      const lines = [
+        { timestamp: '2026-12-17T01:00:00.000Z', type: 'session_meta', payload: { id, cwd: repoCwd } },
+        {
+          timestamp: '2026-12-17T01:00:01.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] },
+        },
+        {
+          timestamp: '2026-12-17T01:00:02.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] },
+        },
+      ];
+      await fs.promises.writeFile(filePath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      const ts = new Date(Date.now() - ageMs);
+      await fs.promises.utimes(filePath, ts, ts);
+    };
+
+    try {
+      // Target chat (older) plus a newer same-cwd chat that a cwd fallback would wrongly pick.
+      await writeSession(
+        'target-chat',
+        'Refactor the pane poller',
+        'Poller refactor finished.\n\nThe poller now keeps the previous transcript while the picker is open.\nconst keepPreviousTranscript = true;\n- removed stale fallback branch',
+        60_000,
+      );
+      await writeSession('newer-chat', 'Add streaming compression benchmarks', 'Benchmarks added.', 5_000);
+      await writeSession('stale-agent-chat', 'Say hello', 'Hello there from the stale session.', 120_000);
+
+      const footer = `  gpt-5.4 high · 100% left · ${repoCwd}`;
+      // Long unbulleted assistant tail (bullet scrolled off) above the placeholder composer.
+      const longTail = [
+        '  The poller now keeps the previous transcript while the picker is open.',
+        '  const keepPreviousTranscript = true;',
+        '  - removed stale fallback branch',
+        '',
+        '› Ask Codex to do anything',
+        footer,
+      ].join('\n');
+      const realBanner = [
+        '╭────────────────────────────────────────────╮',
+        '│ >_ OpenAI Codex (v0.120.0)                 │',
+        '│                                            │',
+        '│ model:     gpt-5.4 high   /model to change │',
+        `│ directory: ${repoCwd} │`,
+        '╰────────────────────────────────────────────╯',
+        '',
+        '  Tip: Use /fork to branch the current conversation into a new',
+        '  thread without losing the original.',
+        '',
+        '› Ask Codex to do anything',
+        '',
+        footer,
+      ].join('\n');
+      const picker = [
+        ' Resume a previous session',
+        '  1m ago    Refactor the pane poller',
+        '› 5s ago    Add streaming compression benchmarks',
+        ' enter resume   ctrl+a archive   esc exit',
+      ].join('\n');
+      const forkPicker = picker.replace('Resume a previous session', 'Fork a previous session').replace('enter resume', 'enter fork');
+
+      assert.equal(isFreshCodexScreen(longTail), false, 'assistant prose/code/diff is not a fresh banner');
+      assert.equal(isFreshCodexScreen('  + added line\n  - removed line\n› Ask Codex to do anything\n' + footer), false);
+      assert.equal(isFreshCodexScreen(realBanner), true);
+      assert.equal(isFreshCodexScreen(picker), false);
+
+      const standalone = await readPaneTranscript(
+        { pane_id: 'p', agent: 'codex', cwd: repoCwd },
+        { codexSessionsDir, visibleText: longTail },
+      );
+      assert.equal(standalone?.sessionId, 'rollout-2026-12-17T09-00-00-target-chat');
+
+      const mock = new MockHerdrClient();
+      mock.snapshot.panes = [
+        { pane_id: 'pane-cx', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'codex', cwd: repoCwd, pid: 101 },
+        {
+          pane_id: 'pane-stale',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-1',
+          agent: 'codex',
+          cwd: repoCwd,
+          pid: 102,
+          agent_session: { agent: 'codex', kind: 'id', value: 'stale-agent-chat' },
+        },
+        { pane_id: 'pane-cold', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'codex', cwd: repoCwd, pid: 103 },
+      ];
+      mock.snapshot.agents = [];
+      const setScreen = (paneId: string, text: string) => {
+        mock.paneContent[paneId] = { ansi: text, clean: text };
+      };
+      setScreen('pane-cx', longTail);
+      setScreen('pane-stale', longTail);
+      setScreen('pane-cold', picker);
+
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        previewRefreshMs: 0,
+        transcriptReaderOptions: { codexSessionsDir },
+      });
+      const { port } = await app.start();
+      const base = `http://127.0.0.1:${port}`;
+      const previews = async () =>
+        ((await (await fetch(`${base}/api/snapshot`)).json()) as { previews: Record<string, string> }).previews;
+      const chatOf = async (paneId: string) =>
+        ((await (await fetch(`${base}/api/pane/${paneId}/messages`)).json()) as {
+          chat: { sessionId: string; lastPreview: string } | null;
+        }).chat;
+      const targetId = 'rollout-2026-12-17T09-00-00-target-chat';
+      try {
+        let pv = await previews();
+        assert.equal((await chatOf('pane-cx'))?.sessionId, targetId);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+        const targetPreview = pv['pane-cx'];
+        assert.ok(targetPreview);
+        // Cold picker: no mapping => no unrelated chat and no picker row text in the preview.
+        assert.equal(await chatOf('pane-cold'), null);
+        assert.equal(pv['pane-cold'], '');
+
+        // Opening /resume (and /fork) keeps the same pane's resolved chat across HTTP and Home previews.
+        for (const screen of [picker, forkPicker]) {
+          setScreen('pane-cx', screen);
+          setScreen('pane-stale', screen);
+          pv = await previews();
+          assert.equal(pv['pane-cx'], targetPreview);
+          assert.equal(pv['pane-stale'], targetPreview, 'stale agent_session must not replace the resumed chat');
+          assert.equal((await chatOf('pane-cx'))?.sessionId, targetId);
+          assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+        }
+
+        // A blank read neither remembers nor forgets.
+        setScreen('pane-stale', '');
+        await chatOf('pane-stale');
+        setScreen('pane-stale', picker);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+
+        // A terminal identity change invalidates the mapping.
+        mock.snapshot.panes[0].pid = 201;
+        pv = await previews();
+        assert.equal(await chatOf('pane-cx'), null);
+        assert.equal(pv['pane-cx'], '');
+
+        // A pane leaving the snapshot drops its mapping, even if the same id/identity returns.
+        const stalePane = mock.snapshot.panes[1];
+        mock.snapshot.panes = mock.snapshot.panes.filter((p) => p !== stalePane);
+        await previews();
+        mock.snapshot.panes.push(stalePane);
+        await previews();
+        assert.equal((await chatOf('pane-stale'))?.sessionId, 'stale-agent-chat');
+
+        // Leaving the picker resumes normal resolution.
+        setScreen('pane-stale', longTail);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+
+        // A positively identified welcome banner serves neither the stale Herdr session nor the
+        // newest same-cwd chat, and clears the remembered mapping.
+        setScreen('pane-stale', realBanner);
+        setScreen('pane-cold', realBanner);
+        pv = await previews();
+        assert.equal(pv['pane-stale'], '');
+        assert.equal(pv['pane-cold'], '');
+        assert.equal(await chatOf('pane-stale'), null);
+        assert.equal(await chatOf('pane-cold'), null);
+        setScreen('pane-stale', picker);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, 'stale-agent-chat');
+      } finally {
+        await app.close();
+      }
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a cold Copilot welcome screen from loading the newest same-cwd chat', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-copilot-cold-'));
+    const copilotSessionStateDir = path.join(tmpRoot, 'copilot-session-state');
+    const repoCwd = path.join(tmpRoot, 'repo');
+    const sessionDir = path.join(copilotSessionStateDir, 'copilot-previous');
+    await fs.promises.mkdir(sessionDir, { recursive: true });
+    try {
+      const events = [
+        { type: 'session.start', id: 'e0', timestamp: '2026-12-17T01:00:00Z', data: { context: { cwd: repoCwd } } },
+        { type: 'user.message', id: 'e1', timestamp: '2026-12-17T01:00:01Z', data: { messageId: 'u1', content: 'Fix the flaky build' } },
+        { type: 'assistant.message', id: 'e2', timestamp: '2026-12-17T01:00:02Z', data: { content: 'The build is fixed.' } },
+      ];
+      await fs.promises.writeFile(
+        path.join(sessionDir, 'events.jsonl'),
+        events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const pane = { pane_id: 'pane-copilot', agent: 'copilot', cwd: repoCwd };
+      const welcome = [
+        ' GitHub Copilot v0.0.380',
+        ' Describe a task to get started.',
+        '',
+        ' Tip: /model Select AI model',
+        '',
+        '❯ ',
+        ` ${repoCwd}    gpt-5 (1x)`,
+      ].join('\n');
+      assert.equal(await readPaneTranscript(pane, { copilotSessionStateDir, visibleText: welcome }), null);
+      const active = await readPaneTranscript(pane, {
+        copilotSessionStateDir,
+        visibleText: '❯ Fix the flaky build\n● The build is fixed.\n❯ ',
+      });
+      assert.equal(active?.lastPreview, 'The build is fixed.');
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
