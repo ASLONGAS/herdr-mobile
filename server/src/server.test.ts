@@ -5615,6 +5615,83 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
     }
   });
 
+  it('coalesces overlapping JSONL reads into one shared snapshot without redundant tail reads', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-coalesce-'));
+    const file = path.join(tmpRoot, 'rollout-coalesce.jsonl');
+    const row = (content: string) => JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content },
+    }) + '\n';
+    const read = () => readCodexTranscript(file, 'path', { codexSessionsDir: tmpRoot });
+    const originalOpen = fs.promises.open;
+    let opens = 0;
+    // When set, the next open of `file` signals `onGate` and waits for `gate` (holds a read in flight).
+    let gate: Promise<void> | null = null;
+    let onGate = () => {};
+    fs.promises.open = ((...args: Parameters<typeof originalOpen>) => {
+      if (path.resolve(String(args[0])) !== path.resolve(file)) return originalOpen(...args);
+      opens++;
+      const held = gate;
+      gate = null;
+      if (!held) return originalOpen(...args);
+      onGate();
+      return held.then(() => originalOpen(...args));
+    }) as typeof originalOpen;
+    try {
+      // A >3 MB file with too few visible messages takes the bounded 3 MB + 16 MB expansion path.
+      const filler = JSON.stringify({ type: 'event_msg', payload: { type: 'noise', blob: 'z'.repeat(4096) } });
+      await fs.promises.writeFile(
+        file,
+        row('first') + `${filler}\n`.repeat(Math.ceil((3.5 * 1024 * 1024) / filler.length)),
+      );
+
+      // Cold overlapping readers: one bounded tail parse, one shared immutable snapshot.
+      opens = 0;
+      const cold = await Promise.all(Array.from({ length: 6 }, read));
+      assert.equal(opens, 2, 'one 3 MB tail read plus one 16 MB expansion, not one per reader');
+      for (const result of cold) assert.equal(result, cold[0]);
+      assert.deepEqual(cold[0]?.messages.map((m) => m.text), ['first']);
+
+      // Overlapping readers after an append: a single incremental chunk read, no full fallback.
+      await fs.promises.appendFile(file, row('second'));
+      opens = 0;
+      const appended = await Promise.all(Array.from({ length: 6 }, read));
+      assert.equal(opens, 1, 'race-losing readers must not fall back to the whole tail');
+      for (const result of appended) assert.equal(result, appended[0]);
+      assert.notEqual(appended[0], cold[0]);
+      assert.deepEqual(appended[0]?.messages.map((m) => m.text), ['first', 'second']);
+      assert.deepEqual(cold[0]?.messages.map((m) => m.text), ['first'], 'published snapshot stays immutable');
+
+      // A reader that sees a newer append while another read is held in flight must not get the
+      // older snapshot, and must catch up incrementally rather than re-reading the whole tail.
+      await fs.promises.appendFile(file, row('third'));
+      let release = () => {};
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      const gateHit = new Promise<void>((resolve) => { onGate = resolve; });
+      const inFlight = read();
+      await gateHit;
+      await fs.promises.appendFile(file, row('fourth'));
+      opens = 0;
+      const newer = read();
+      release();
+      assert.deepEqual((await inFlight)?.messages.map((m) => m.text), ['first', 'second', 'third']);
+      assert.deepEqual((await newer)?.messages.map((m) => m.text), ['first', 'second', 'third', 'fourth']);
+      assert.equal(opens, 1);
+
+      // Rewrite/truncation still falls back to a fresh parse.
+      await fs.promises.writeFile(file, row('rewritten'));
+      const rewritten = await Promise.all(Array.from({ length: 3 }, read));
+      for (const result of rewritten) {
+        assert.deepEqual(result?.messages.map((m) => m.text), ['rewritten']);
+      }
+    } finally {
+      fs.promises.open = originalOpen;
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('reads >3MB Claude JSONL from tail window, handles split UTF-8 incremental appends, and falls back on rewrite/shrink', async () => {
     clearTranscriptCaches();
     const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-tail-inc-'));

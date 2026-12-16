@@ -170,6 +170,42 @@ const sessionHeadCwdCache = new Map<string, CachedHeadCwd>();
 const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
 const remoteTranscriptInFlight = new Map<string, Promise<ChatTranscript | null>>();
 
+// One local JSONL parse per file at a time: overlapping callers wait, re-stat, and then reuse the
+// cache or incremental cursor instead of losing the cursor race and re-reading a 3-16 MB tail.
+// Cached ChatTranscript objects are shared across polls that diff them with isDeepStrictEqual,
+// so they must never be mutated after publishing.
+const localTranscriptReadInFlight = new Map<string, Promise<void>>();
+
+async function coalesceLocalTranscriptRead<T>(
+  filePath: string,
+  read: (stat: fs.Stats) => Promise<T | null>,
+): Promise<T | null> {
+  for (;;) {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+      if (!stat.isFile()) return null;
+    } catch {
+      return null;
+    }
+    const flight = localTranscriptReadInFlight.get(filePath);
+    if (flight) {
+      await flight;
+      continue;
+    }
+    const result = read(stat);
+    const done = result.then(() => undefined, () => undefined);
+    localTranscriptReadInFlight.set(filePath, done);
+    try {
+      return await result;
+    } finally {
+      if (localTranscriptReadInFlight.get(filePath) === done) {
+        localTranscriptReadInFlight.delete(filePath);
+      }
+    }
+  }
+}
+
 const TITLE_LOOKUP_TTL_MS = 3000;
 const REMOTE_TRANSCRIPT_TTL_MS = 4000;
 const CWD_FALLBACK_MAX_AGE_MS = 12 * 3600 * 1000;
@@ -335,6 +371,7 @@ export function clearTranscriptCaches(): void {
   titleLookupCache.clear();
   sessionHeadCwdCache.clear();
   remoteTranscriptCache.clear();
+  localTranscriptReadInFlight.clear();
 }
 
 export function normalizeFsPath(p: string): string {
@@ -2018,18 +2055,20 @@ async function findClaudeSessionFile(
   return null;
 }
 
-async function readOrParseClaudeFile(
+function readOrParseClaudeFile(
   filePath: string,
   sessionId: string,
 ): Promise<CachedTranscriptEntry | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseClaudeFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseClaudeFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<CachedTranscriptEntry | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached;
@@ -2524,18 +2563,20 @@ async function readCodexSessionIdFromHead(filePath: string, size: number): Promi
   return null;
 }
 
-async function readOrParseCodexFile(
+function readOrParseCodexFile(
   filePath: string,
   sessionId: string,
 ): Promise<ChatTranscript | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseCodexFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseCodexFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<ChatTranscript | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached.transcript;
@@ -2852,18 +2893,20 @@ export async function readCodexTranscriptByCwd(
   return readOrParseCodexFile(filePath, path.basename(filePath, '.jsonl'));
 }
 
-async function readOrParseCopilotFile(
+function readOrParseCopilotFile(
   filePath: string,
   sessionId: string,
 ): Promise<ChatTranscript | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseCopilotFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseCopilotFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<ChatTranscript | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached.transcript;
