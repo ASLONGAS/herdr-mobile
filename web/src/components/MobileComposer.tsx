@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -59,8 +60,33 @@ function getUploadFileName(file: File): string {
   return `screenshot-${Date.now()}.${ext}`;
 }
 
+interface Draft {
+  text: string;
+  attachments: UploadedAttachment[];
+  uploadingCount: number;
+  uploadError: string | null;
+  sending: boolean;
+}
+
+type DraftUpdate = (fn: (d: Draft) => Draft, onlyIfPresent?: boolean) => void;
+
+const EMPTY_DRAFT: Draft = {
+  text: '',
+  attachments: [],
+  uploadingCount: 0,
+  uploadError: null,
+  sending: false,
+};
+
+function isEmptyDraft(d: Draft): boolean {
+  return (
+    !d.text && d.attachments.length === 0 && d.uploadingCount === 0 && !d.uploadError && !d.sending
+  );
+}
+
 interface MobileComposerProps {
   pane: PaneInfo | null;
+  panes: PaneInfo[] | undefined;
   tab?: TabInfo | null;
   machineId?: string;
   expectedBrand?: AgentBrand;
@@ -166,8 +192,72 @@ const LIVE_KEY_TO_ANSI: Record<'Backspace' | 'Enter' | 'Tab' | 'Escape', string>
   Escape: '\x1b',
 };
 
+/**
+ * Keeps in-memory drafts per machine+pane (raw TUI: per machine) and renders a
+ * body keyed by that scope, so transient UI state resets when the pane changes.
+ */
 export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerProps>(
-  function MobileComposer(
+  function MobileComposer(props, ref) {
+    const { pane, panes, machineId, viewMode } = props;
+    const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
+    const machine = machineId ?? 'local';
+    const paneId = viewMode === 'tui' ? null : (pane?.pane_id ?? null);
+    const draftKey = JSON.stringify([machine, paneId]);
+
+    useEffect(() => {
+      if (!panes) return;
+      const live = new Set(panes.map((p) => p.pane_id));
+      setDrafts((prev) => {
+        let next: Map<string, Draft> | null = null;
+        for (const key of prev.keys()) {
+          const [m, id] = JSON.parse(key) as [string, string | null];
+          if (m === machine && id !== null && !live.has(id)) {
+            next ??= new Map(prev);
+            next.delete(key);
+          }
+        }
+        return next ?? prev;
+      });
+    }, [machine, panes]);
+
+    // `onlyIfPresent` lets async completions skip drafts pruned while in flight.
+    const updateDraft = useCallback<DraftUpdate>(
+      (fn, onlyIfPresent = false) =>
+        setDrafts((prev) => {
+          const current = prev.get(draftKey);
+          if (!current && onlyIfPresent) return prev;
+          const before = current ?? EMPTY_DRAFT;
+          const after = fn(before);
+          if (after === before) return prev;
+          const next = new Map(prev);
+          if (isEmptyDraft(after)) next.delete(draftKey);
+          else next.set(draftKey, after);
+          return next;
+        }),
+      [draftKey]
+    );
+
+    if (!pane && viewMode !== 'tui') return null;
+
+    return (
+      <ComposerBody
+        key={draftKey}
+        ref={ref}
+        {...props}
+        draft={drafts.get(draftKey) ?? EMPTY_DRAFT}
+        updateDraft={updateDraft}
+      />
+    );
+  }
+);
+
+interface ComposerBodyProps extends MobileComposerProps {
+  draft: Draft;
+  updateDraft: DraftUpdate;
+}
+
+const ComposerBody = forwardRef<MobileComposerHandle, ComposerBodyProps>(
+  function ComposerBody(
     {
       pane,
       tab,
@@ -178,24 +268,32 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       onSendKeys,
       onSendText,
       onSendRawInput,
+      draft,
+      updateDraft,
     },
     ref
   ) {
-    const [text, setText] = useState('');
-    const [cursorPos, setCursorPos] = useState(0);
+    const setText = useCallback(
+      (value: string) => updateDraft((d) => (d.text === value ? d : { ...d, text: value })),
+      [updateDraft]
+    );
+    // In raw TUI scope the draft text is the TUI command line.
+    const { text, attachments, uploadingCount, uploadError, sending } = draft;
+    const tuiCommand = text;
+    const setTuiCommand = setText;
+
+    const [cursorPos, setCursorPos] = useState(text.length);
+    // A restored draft keeps the hint menu closed until the user edits again.
+    const [hintDismissed, setHintDismissed] = useState(Boolean(text));
     const [commandHints, setCommandHints] = useState<CommandHintItem[]>([]);
     const [hintIndex, setHintIndex] = useState(0);
-    const [hintDismissed, setHintDismissed] = useState(false);
-    const [tuiCommand, setTuiCommand] = useState('');
     const [liveMode, setLiveMode] = useState(false);
     const [liveValue, setLiveValue] = useState('');
-    const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-    const [uploadingCount, setUploadingCount] = useState(0);
-    const [uploadError, setUploadError] = useState<string | null>(null);
     const [showQuickKeys, setShowQuickKeys] = useState(viewMode === 'tui');
     const [manualActionsOpen, setManualActionsOpen] = useState(false);
-    const [sending, setSending] = useState(false);
     const [sentFeedback, setSentFeedback] = useState<string | null>(null);
+    const mountedRef = useRef(false);
+    const activeOptionRef = useRef<HTMLDivElement | null>(null);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const tuiInputRef = useRef<HTMLInputElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -267,7 +365,11 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
 
     useEffect(() => {
       setHintIndex(0);
-    }, [activeToken?.trigger, activeToken?.query, pane?.pane_id]);
+    }, [activeToken?.trigger, activeToken?.query]);
+
+    useLayoutEffect(() => {
+      activeOptionRef.current?.scrollIntoView({ block: 'nearest' });
+    }, [showHintMenu, hintIndex, matchingHints]);
 
     useImperativeHandle(
       ref,
@@ -293,17 +395,21 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       tuiComposingRef.current = false;
       textareaComposingRef.current = false;
       setLiveValue('');
-    }, [viewMode, pane?.pane_id]);
+    }, [viewMode]);
 
     useEffect(() => {
+      mountedRef.current = true;
       return () => {
+        mountedRef.current = false;
         if (feedbackTimerRef.current !== null) {
           window.clearTimeout(feedbackTimerRef.current);
+          feedbackTimerRef.current = null;
         }
       };
     }, []);
 
     const flashFeedback = useCallback((label: string) => {
+      if (!mountedRef.current) return;
       setSentFeedback(label);
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
@@ -416,33 +522,37 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       );
       if (imageFiles.length === 0) return;
 
-      setUploadError(null);
-      setUploadingCount((c) => c + imageFiles.length);
+      updateDraft((d) => ({
+        ...d,
+        uploadError: null,
+        uploadingCount: d.uploadingCount + imageFiles.length,
+      }));
 
       for (const file of imageFiles) {
         try {
           const dataUrl = await readFileAsDataUrl(file);
           const name = getUploadFileName(file);
           const uploaded = await api.uploadImage(name, dataUrl);
-          setAttachments((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              name: uploaded.name || name,
-              path: uploaded.path,
-              url: uploaded.url,
-              previewUrl: dataUrl,
-              size: uploaded.size,
-            },
-          ]);
+          const attachment: UploadedAttachment = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: uploaded.name || name,
+            path: uploaded.path,
+            url: uploaded.url,
+            previewUrl: dataUrl,
+            size: uploaded.size,
+          };
+          updateDraft((d) => ({ ...d, attachments: [...d.attachments, attachment] }), true);
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Failed to upload image';
-          setUploadError(message);
+          updateDraft((d) => ({ ...d, uploadError: message }), true);
         } finally {
-          setUploadingCount((c) => Math.max(0, c - 1));
+          updateDraft(
+            (d) => ({ ...d, uploadingCount: Math.max(0, d.uploadingCount - 1) }),
+            true
+          );
         }
       }
-    }, []);
+    }, [updateDraft]);
 
     const handleFileChange = useCallback(
       (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -475,9 +585,41 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       [uploadFiles]
     );
 
-    const removeAttachment = useCallback((id: string) => {
-      setAttachments((prev) => prev.filter((item) => item.id !== id));
-    }, []);
+    const removeAttachment = useCallback(
+      (id: string) => {
+        updateDraft((d) => ({ ...d, attachments: d.attachments.filter((item) => item.id !== id) }));
+      },
+      [updateDraft]
+    );
+
+    // Shared by Send and Run. Clears only what was sent, so edits made while
+    // sending survive. Never rejects.
+    const sendDraft = useCallback(
+      async (prompt: string, sentAttachments: UploadedAttachment[], label: string) => {
+        const sentText = text;
+        const sentError = uploadError;
+        const sentIds = new Set(sentAttachments.map((a) => a.id));
+        updateDraft((d) => ({ ...d, sending: true }));
+        try {
+          await onSendPrompt(prompt);
+          updateDraft(
+            (d) => ({
+              ...d,
+              sending: false,
+              text: d.text === sentText ? '' : d.text,
+              attachments: d.attachments.filter((a) => !sentIds.has(a.id)),
+              uploadError: d.uploadError === sentError ? null : d.uploadError,
+            }),
+            true
+          );
+          flashFeedback(label);
+        } catch {
+          updateDraft((d) => ({ ...d, sending: false }), true);
+          flashFeedback('Send failed');
+        }
+      },
+      [text, uploadError, updateDraft, onSendPrompt, flashFeedback]
+    );
 
     const handleSubmit = useCallback(async () => {
       const trimmed = text.trim();
@@ -499,20 +641,30 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       if (trimmed.startsWith('/')) {
         textareaRef.current?.blur();
       }
-      setSending(true);
-      try {
-        await onSendPrompt(finalPrompt);
-        setText('');
-        setAttachments([]);
-        setUploadError(null);
-        if (textareaRef.current) {
-          textareaRef.current.style.height = '36px';
-        }
-        flashFeedback('Sent');
-      } finally {
-        setSending(false);
-      }
-    }, [text, attachments, pane, sending, isUploading, onSendPrompt, flashFeedback]);
+      await sendDraft(finalPrompt, attachments, 'Sent');
+    }, [text, attachments, pane, sending, isUploading, sendDraft]);
+
+    // Caret placement for programmatic edits, applied in the commit that renders
+    // `text` (or immediately if the textarea already shows it). Dropped if the
+    // value no longer matches, so later typing, IME or selection is never clobbered.
+    const pendingCaretRef = useRef<{ text: string; caret: number; focus: boolean } | null>(null);
+    const applyPendingCaret = useCallback(() => {
+      const pending = pendingCaretRef.current;
+      pendingCaretRef.current = null;
+      const el = textareaRef.current;
+      if (!pending || !el || el.value !== pending.text) return;
+      if (pending.focus) el.focus();
+      else if (document.activeElement !== el) return;
+      el.setSelectionRange(pending.caret, pending.caret);
+    }, []);
+    const placeCaret = useCallback(
+      (nextText: string, caret: number, focus: boolean) => {
+        pendingCaretRef.current = { text: nextText, caret, focus };
+        if (textareaRef.current?.value === nextText) applyPendingCaret();
+      },
+      [applyPendingCaret]
+    );
+    useLayoutEffect(applyPendingCaret);
 
     const applyHintSelection = useCallback(
       (item: CommandHintItem, runImmediately = false) => {
@@ -535,21 +687,8 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
             if (item.interactive) {
               textareaRef.current?.blur();
             }
-            setSending(true);
-            void onSendPrompt(toSend)
-              .then(() => {
-                setText('');
-                setCursorPos(0);
-                setAttachments([]);
-                setUploadError(null);
-                if (textareaRef.current) {
-                  textareaRef.current.style.height = '36px';
-                }
-                flashFeedback(item.command);
-              })
-              .finally(() => {
-                setSending(false);
-              });
+            // Attached images stay in the draft rather than being dropped.
+            void sendDraft(toSend, [], item.command);
             return;
           }
         }
@@ -557,15 +696,9 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
         setText(nextText);
         setCursorPos(nextCaret);
         setHintDismissed(true);
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(nextCaret, nextCaret);
-          }
-        });
+        placeCaret(nextText, nextCaret, true);
       },
-      [activeToken, text, pane, sending, isUploading, onSendPrompt, flashFeedback]
+      [activeToken, text, pane, sending, isUploading, sendDraft, placeCaret]
     );
 
     const switchHintTrigger = useCallback(
@@ -580,13 +713,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
           setText(nextText);
           setCursorPos(nextCaret);
           setHintDismissed(false);
-          requestAnimationFrame(() => {
-            const el = textareaRef.current;
-            if (el) {
-              el.focus();
-              el.setSelectionRange(nextCaret, nextCaret);
-            }
-          });
+          placeCaret(nextText, nextCaret, true);
           return;
         }
         const prefix = text.length > 0 && !/\s$/.test(text) ? `${text} ` : text;
@@ -594,15 +721,9 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
         setText(nextText);
         setCursorPos(nextText.length);
         setHintDismissed(false);
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(nextText.length, nextText.length);
-          }
-        });
+        placeCaret(nextText, nextText.length, true);
       },
-      [activeToken, text]
+      [activeToken, text, placeCaret]
     );
 
     const dismissHintMenu = useCallback(() => {
@@ -620,17 +741,12 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
         const nextText = text.slice(0, removeStart) + text.slice(activeToken.end);
         setText(nextText);
         setCursorPos(removeStart);
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el && document.activeElement === el) {
-            el.setSelectionRange(removeStart, removeStart);
-          }
-        });
+        placeCaret(nextText, removeStart, false);
       }
       insertedBySlashBtnRef.current = false;
       insertedLeadingSpaceRef.current = false;
       setHintDismissed(true);
-    }, [activeToken, text]);
+    }, [activeToken, text, placeCaret]);
 
     const handleToggleCommandPicker = useCallback(() => {
       if (showHintMenu) {
@@ -798,10 +914,10 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       pane && (text.trim() || attachments.length > 0) && !sending && !isUploading
     );
 
-    const feedbackBadgeClass =
-      sentFeedback === 'Not connected'
-        ? 'bg-rose-500/15 text-rose-300'
-        : 'bg-emerald-500/15 text-emerald-300';
+    const feedbackFailed = sentFeedback === 'Not connected' || sentFeedback === 'Send failed';
+    const feedbackBadgeClass = feedbackFailed
+      ? 'bg-rose-500/15 text-rose-300'
+      : 'bg-emerald-500/15 text-emerald-300';
 
     const modeToggleButton = canUseLiveMode ? (
       <button
@@ -832,8 +948,12 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                     Waiting for your confirmation
                   </span>
                   {sentFeedback && (
-                    <span className="inline-flex items-center gap-1 text-emerald-300">
-                      <Check className="h-3 w-3" />
+                    <span
+                      className={`inline-flex items-center gap-1 ${
+                        feedbackFailed ? 'text-rose-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {!feedbackFailed && <Check className="h-3 w-3" />}
                       {sentFeedback}
                     </span>
                   )}
@@ -936,7 +1056,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                   <span className="truncate">{uploadError}</span>
                   <button
                     type="button"
-                    onClick={() => setUploadError(null)}
+                    onClick={() => updateDraft((d) => ({ ...d, uploadError: null }))}
                     aria-label="Dismiss upload error"
                     className="shrink-0 rounded-md p-0.5 text-rose-300 hover:bg-rose-500/20"
                   >
@@ -1034,6 +1154,7 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
                       return (
                         <div
                           key={`${item.trigger}${item.name}`}
+                          ref={isActive ? activeOptionRef : undefined}
                           role="option"
                           aria-selected={isActive}
                           className={`flex items-center gap-2 px-2.5 py-1.5 transition-colors ${

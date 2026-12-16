@@ -590,6 +590,28 @@ export function getPaneTitle(pane: PaneInfo, tab?: TabInfo): string {
   return getPaneDisplayInfo(pane, tab).title;
 }
 
+/**
+ * Session search shared by the session list and quick switcher.
+ * `q` must already be normalized (trimmed + lowercased) once per list.
+ */
+export function paneMatchesQuery(
+  pane: PaneInfo,
+  q: string,
+  tab?: TabInfo,
+  workspaceLabel?: string,
+  preview?: string
+): boolean {
+  if (!q) return true;
+  return [
+    getPaneTitle(pane, tab),
+    basenamePath(pane.cwd),
+    pane.display_agent || pane.agent || '',
+    getAgentMeta(pane, tab).label,
+    preview || '',
+    workspaceLabel || '',
+  ].some((field) => field.toLowerCase().includes(q));
+}
+
 export const KEY_TO_ANSI: Record<string, string> = {
   Escape: '\x1b',
   Tab: '\t',

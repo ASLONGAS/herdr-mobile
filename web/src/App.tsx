@@ -333,14 +333,22 @@ export function App() {
     const panes = snapshotRef.current?.panes ?? [];
     const tabs = tabsByIdRef.current;
     const ids = lastAutoRestored.paneIds;
+    // Auto-restore events arrive for the machine that is active right now.
+    const originMachineId = activeMachineIdRef.current;
     if (ids.length === 1) {
-      const pane = panes.find((p) => p.pane_id === ids[0]);
+      const paneId = ids[0];
+      const pane = panes.find((p) => p.pane_id === paneId);
       const title = pane ? getPaneTitle(pane, tabs.get(pane.tab_id)) : 'Session';
       showToast(`"${title}" needs input — restored from Archive`, {
         actionLabel: 'Open',
         durationMs: 4500,
         onAction: () => {
-          setSelectedPaneId(ids[0]);
+          if (activeMachineIdRef.current !== originMachineId) {
+            // User switched machines since the toast appeared; go back to the origin pane.
+            navigateToPaneRef.current(originMachineId, paneId);
+            return;
+          }
+          setSelectedPaneId(paneId);
           setMobileScreen('session');
           setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
         },
@@ -746,52 +754,60 @@ export function App() {
     setNewModalOpen(true);
   }, []);
 
-  const handleArchivePaneRef = useRef<(pane: PaneInfo, archived: boolean) => Promise<void>>(
-    async () => {}
-  );
+  const archiveRequestsRef = useRef(new Map<string, symbol>());
 
   const handleArchivePane = useCallback(
-    async (pane: PaneInfo, archived: boolean) => {
+    (pane: PaneInfo, archived: boolean) => {
+      // Capture the originating machine, pane ID and title now so a later Undo
+      // targets the same pane even after the user switches machines.
+      const machineId = activeMachineIdRef.current;
+      const paneId = pane.pane_id;
       const title = getPaneTitle(pane, tabsByIdRef.current.get(pane.tab_id));
-      const targetMachineId = activeMachineIdRef.current;
+      const isOriginActive = () => activeMachineIdRef.current === machineId;
+      const setLocalArchived = (next: boolean) =>
+        setArchivedPaneIds((prev) =>
+          next
+            ? prev.includes(paneId)
+              ? prev
+              : [...prev, paneId]
+            : prev.filter((id) => id !== paneId)
+        );
 
-      setArchivedPaneIds((prev) =>
-        archived
-          ? prev.includes(pane.pane_id)
-            ? prev
-            : [...prev, pane.pane_id]
-          : prev.filter((id) => id !== pane.pane_id)
-      );
+      const targetKey = JSON.stringify([machineId, paneId]);
 
-      showToast(archived ? `Archived "${title}"` : `Restored "${title}"`, {
-        actionLabel: 'Undo',
-        durationMs: 4000,
-        onAction: () => {
-          void handleArchivePaneRef.current(pane, !archived);
-        },
-      });
+      const apply = async (next: boolean): Promise<void> => {
+        // Unique in-flight token: a superseded request can't override newer intent.
+        const token = Symbol();
+        archiveRequestsRef.current.set(targetKey, token);
+        const isLatest = () => archiveRequestsRef.current.get(targetKey) === token;
 
-      try {
-        const res = await api.setPaneArchived(pane.pane_id, archived, targetMachineId);
-        if (activeMachineIdRef.current === targetMachineId && Array.isArray(res.archivedPaneIds)) {
-          setArchivedPaneIds(res.archivedPaneIds);
+        if (isOriginActive()) setLocalArchived(next);
+
+        showToast(next ? `Archived "${title}"` : `Restored "${title}"`, {
+          actionLabel: 'Undo',
+          durationMs: 4000,
+          onAction: () => {
+            void apply(!next);
+          },
+        });
+
+        try {
+          // No state write on success: the server's in-order broadcast is authoritative.
+          await api.setPaneArchived(paneId, next, machineId);
+        } catch {
+          if (isLatest()) {
+            if (isOriginActive()) setLocalArchived(!next);
+            showToast('Failed to update archive');
+          }
+        } finally {
+          if (isLatest()) archiveRequestsRef.current.delete(targetKey);
         }
-      } catch {
-        if (activeMachineIdRef.current === targetMachineId) {
-          setArchivedPaneIds((prev) =>
-            archived
-              ? prev.filter((id) => id !== pane.pane_id)
-              : prev.includes(pane.pane_id)
-                ? prev
-                : [...prev, pane.pane_id]
-          );
-        }
-        showToast('Failed to update archive');
-      }
+      };
+
+      return apply(archived);
     },
     [setArchivedPaneIds, showToast]
   );
-  handleArchivePaneRef.current = handleArchivePane;
 
   const handleRenamePane = useCallback(
     async (pane: PaneInfo, label: string) => {
@@ -812,18 +828,28 @@ export function App() {
     [activeMachineId, activeMachineLabel, showToast]
   );
 
+  const selectedPaneIdRef = useRef(selectedPaneId);
+  selectedPaneIdRef.current = selectedPaneId;
+
+  // Throws on failure so callers can surface the error. After the (possibly slow)
+  // response, only touch UI state if the user is still on the originating machine,
+  // and only leave the session view if the closed pane is still the selected one.
   const handleCloseSpecificPane = useCallback(
     async (pane: PaneInfo) => {
-      await api.closePane(pane.pane_id, activeMachineId);
-      setArchivedPaneIds((prev) => prev.filter((id) => id !== pane.pane_id));
-      if (selectedPaneId === pane.pane_id) {
-        setSelectedPaneId(null);
-        setMobileScreen('list');
+      const machineId = activeMachineIdRef.current;
+      const paneId = pane.pane_id;
+      await api.closePane(paneId, machineId);
+      if (activeMachineIdRef.current === machineId) {
+        setArchivedPaneIds((prev) => prev.filter((id) => id !== paneId));
+        if (selectedPaneIdRef.current === paneId) {
+          setSelectedPaneId(null);
+          setMobileScreen('list');
+        }
+        refreshSnapshot();
       }
-      refreshSnapshot();
       showToast('Session closed');
     },
-    [activeMachineId, selectedPaneId, refreshSnapshot, setArchivedPaneIds, showToast]
+    [refreshSnapshot, setArchivedPaneIds, showToast]
   );
 
   const handleCopyTranscript = useCallback(async () => {
@@ -876,18 +902,23 @@ export function App() {
     [activePane, activeMachineId, refreshSnapshot, showToast]
   );
 
+  // In-session menu Close Pane needs a second tap; dismissing the menu or any
+  // target change (including A -> B -> A) disarms it.
+  const [closeArmed, setCloseArmed] = useState(false);
+  const activePaneKey = activePane ? `${activeMachineId}:${activePane.pane_id}` : null;
+  useEffect(() => {
+    setCloseArmed(false);
+  }, [menuOpen, activePaneKey]);
+
   const handleClosePane = useCallback(async () => {
     if (!activePane) return;
     setMenuOpen(false);
     try {
-      await api.closePane(activePane.pane_id, activeMachineId);
-      refreshSnapshot();
-      setMobileScreen('list');
-      showToast('Pane closed');
+      await handleCloseSpecificPane(activePane);
     } catch {
       showToast('Failed to close pane');
     }
-  }, [activePane, activeMachineId, refreshSnapshot, showToast]);
+  }, [activePane, handleCloseSpecificPane, showToast]);
 
   const handleSendPrompt = useCallback(
     async (text: string) => {
@@ -1079,19 +1110,34 @@ export function App() {
                     {viewMode === 'tui' ? 'Herdr TUI' : activeTitle}
                   </h2>
                   {activeMachineId !== 'local' && (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300">
+                    <span className="hidden shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300 sm:inline-flex">
                       <Server className="h-2.5 w-2.5 shrink-0" />
                       <span className="max-w-[72px] truncate">{activeMachineLabel}</span>
                     </span>
                   )}
                 </div>
-                {viewMode !== 'tui' && (activeFolder || activeStatus) && (
-                  <p className="truncate text-[11px] text-zinc-500">
-                    {activeFolder
-                      ? activeStatus && activeStatus.status !== 'unknown'
-                        ? `${activeFolder} · ${activeStatus.label}`
-                        : activeFolder
-                      : activeStatus?.label}
+                {(activeMachineId !== 'local' ||
+                  (viewMode !== 'tui' && (activeFolder || activeStatus))) && (
+                  <p className="flex min-w-0 items-center gap-1 text-[11px] text-zinc-500">
+                    {/* Small remote screens: the machine name takes the whole second line so the
+                        title keeps line one; folder/status return from sm up. */}
+                    {activeMachineId !== 'local' && (
+                      <span className="inline-flex min-w-0 items-center gap-1 font-semibold text-sky-300 sm:hidden">
+                        <Server className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{activeMachineLabel}</span>
+                      </span>
+                    )}
+                    {viewMode !== 'tui' && (activeFolder || activeStatus) && (
+                      <span
+                        className={`truncate ${activeMachineId !== 'local' ? 'hidden sm:inline' : ''}`}
+                      >
+                        {activeFolder
+                          ? activeStatus && activeStatus.status !== 'unknown'
+                            ? `${activeFolder} · ${activeStatus.label}`
+                            : activeFolder
+                          : activeStatus?.label}
+                      </span>
+                    )}
                   </p>
                 )}
               </div>
@@ -1251,16 +1297,21 @@ export function App() {
                       {tunnelActive && <span className="h-2 w-2 rounded-full bg-emerald-400" />}
                     </button>
 
-                    {activePane && (
+                    {activePane && viewMode !== 'tui' && (
                       <>
                         <div className="my-1 h-px bg-white/[0.07]" />
                         <button
                           type="button"
-                          onClick={() => void handleClosePane()}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+                          onClick={() => {
+                            if (closeArmed) void handleClosePane();
+                            else setCloseArmed(true);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium hover:bg-rose-500/15 ${
+                            closeArmed ? 'bg-rose-500/20 text-rose-200' : 'text-rose-300'
+                          }`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          <span>Close Pane</span>
+                          <span>{closeArmed ? 'Tap again to terminate terminal' : 'Close Pane'}</span>
                         </button>
                       </>
                     )}
@@ -1394,22 +1445,21 @@ export function App() {
         </div>
 
         {/* Bottom Composer & Quick Controls */}
-        {(activePane || viewMode === 'tui') && (
-          <MobileComposer
-            ref={composerRef}
-            pane={activePane}
-            tab={activeTab}
-            machineId={activeMachineId}
-            expectedBrand={
-              activePane ? launchedAgents[`${activeMachineId}:${activePane.pane_id}`] : undefined
-            }
-            viewMode={viewMode}
-            onSendPrompt={handleSendPrompt}
-            onSendKeys={handleSendKeys}
-            onSendText={handleSendText}
-            onSendRawInput={handleSendRawInput}
-          />
-        )}
+        <MobileComposer
+          ref={composerRef}
+          pane={activePane}
+          panes={snapshot?.panes}
+          tab={activeTab}
+          machineId={activeMachineId}
+          expectedBrand={
+            activePane ? launchedAgents[`${activeMachineId}:${activePane.pane_id}`] : undefined
+          }
+          viewMode={viewMode}
+          onSendPrompt={handleSendPrompt}
+          onSendKeys={handleSendKeys}
+          onSendText={handleSendText}
+          onSendRawInput={handleSendRawInput}
+        />
       </main>
 
       {/* Modals */}
