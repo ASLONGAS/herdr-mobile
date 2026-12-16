@@ -3144,6 +3144,16 @@ describe('1-tap session creation and folder picker APIs', () => {
 });
 
 describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
+  const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!fn()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Condition not met within ${timeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
   function makeSamePaneIdMock(label: string, cwd: string, outputText: string): MockHerdrClient {
     const client = new MockHerdrClient();
     client.snapshot = {
@@ -3309,16 +3319,6 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     const { port } = await app.start();
     let ws: WebSocket | null = null;
 
-    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
-      const start = Date.now();
-      while (!fn()) {
-        if (Date.now() - start > timeoutMs) {
-          throw new Error(`Condition not met within ${timeoutMs}ms`);
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    };
-
     try {
       ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
       const received: Array<Record<string, unknown>> = [];
@@ -3438,6 +3438,363 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     }
   });
 
+  describe('/ws/herdr frame ordering across machine switches', () => {
+    type Frame = Record<string, unknown>;
+    // Parks one gpu ensureConnected call; `entered` counts calls that reached it.
+    const makeGate = () => {
+      let release!: () => void;
+      let fail!: (err: Error) => void;
+      const promise = new Promise<void>((resolve, reject) => {
+        release = resolve;
+        fail = reject;
+      });
+      promise.catch(() => {});
+      return { promise, release, fail, entered: 0 };
+    };
+    type Gate = ReturnType<typeof makeGate>;
+    const inputMethods = new Set(['sendKeys', 'sendText', 'promptAgent']);
+
+    async function setup() {
+      const localMock = makeSamePaneIdMock('LocalWork', path.join(os.tmpdir(), 'herdr-ws-local'), 'LOCAL_OUT');
+      const gpuMock = makeSamePaneIdMock('GpuWork', '/srv/herdr-ws-gpu', 'GPU_OUT');
+      const machineManager = new MachineManager({
+        localClient: localMock,
+        discoverMachines: false,
+        machines: [{ id: 'gpu', label: 'gpu', target: 'gpu', session: 'default', client: gpuMock }],
+      });
+      const gpuGates: Gate[] = [];
+      const realEnsure = machineManager.ensureConnected.bind(machineManager);
+      machineManager.ensureConnected = async (machineId?: string) => {
+        const gate = machineId === 'gpu' ? gpuGates.shift() : undefined;
+        if (gate) {
+          gate.entered += 1;
+          await gate.promise;
+        }
+        return realEnsure(machineId);
+      };
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: localMock,
+        machineManager,
+        autoConnectHerdr: false,
+        pollFastMs: 35,
+        pollIdleMs: 70,
+      });
+      const { port } = await app.start();
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const received: Frame[] = [];
+      ws.on('message', (raw) => received.push(JSON.parse(raw.toString('utf8')) as Frame));
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitUntil(() => received.some((m) => m.type === 'status' && m.machineId === 'local'));
+      const [peer] = app.wssHerdr.clients;
+      // Emit synchronously so all frames land in one tick, like a single socket read.
+      const emit = (...frames: unknown[]) => {
+        for (const f of frames) peer.emit('message', Buffer.from(JSON.stringify(f)), false);
+      };
+      const snapshots = (machineId: string) =>
+        received.filter((m) => m.type === 'snapshot' && m.machineId === machineId).length;
+      // Deterministic barrier: drain pending server microtasks, then round-trip a refresh on
+      // the selected machine. Server writes are FIFO, so any earlier frame has arrived.
+      const barrier = async (machineId: string) => {
+        await new Promise((r) => setImmediate(r));
+        const before = snapshots(machineId);
+        emit({ type: 'refresh_snapshot', machineId });
+        await waitUntil(() => snapshots(machineId) > before);
+      };
+      return {
+        localMock,
+        gpuMock,
+        gpuGates,
+        received,
+        emit,
+        barrier,
+        snapshots,
+        inputs: (mock: MockHerdrClient) => mock.calls.filter((c) => inputMethods.has(c.method)),
+        errors: () => received.filter((m) => m.type === 'error'),
+        hasOutput: (machineId: string) =>
+          received.some((m) => m.type === 'pane_output' && m.machineId === machineId),
+        close: async () => {
+          ws.close();
+          await app.close();
+        },
+      };
+    }
+
+    it('lets local→remote→local preempt a parked remote connect without misrouting input', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        t.emit(
+          { type: 'select_machine', machineId: 'local' },
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+          { type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['x'] },
+        );
+        // Local completes while the gpu connect is still parked.
+        await waitUntil(() => t.inputs(t.localMock).length === 1 && t.hasOutput('local'));
+        gate.release();
+        await waitUntil(() => t.errors().length === 1);
+        await t.barrier('local');
+        assert.deepEqual(t.inputs(t.localMock), [{ method: 'sendKeys', args: ['w1:p1', ['x']] }]);
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.equal(t.snapshots('gpu'), 0);
+        assert.equal(t.hasOutput('gpu'), false);
+        assert.deepEqual(t.errors(), [
+          { type: 'error', machineId: 'gpu', message: 'Input not sent: machine selection changed' },
+        ]);
+        // A superseded subscribe is not restored by a later select of that machine.
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('treats a snapshot error during select as failed, then restores the subscribe on a later refresh', async () => {
+      const t = await setup();
+      try {
+        const failingSelect = [
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'refresh_snapshot', machineId: 'gpu' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        ];
+        // Switching to another machine discards the parked subscribe.
+        t.gpuMock.failGetSnapshotWith = new Error('herdr server not running');
+        t.emit(...failingSelect);
+        await waitUntil(() => t.errors().length === 1);
+        t.emit({ type: 'select_machine', machineId: 'local' });
+        await waitUntil(() => t.snapshots('local') === 2);
+        t.gpuMock.failGetSnapshotWith = null;
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.received.some((m) => m.type === 'snapshot' && m.machineId === 'gpu' && m.connected));
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+
+        // Same machine: a plain refresh (tab wake, no new select) restores it.
+        t.gpuMock.failGetSnapshotWith = new Error('herdr server not running');
+        t.received.length = 0;
+        t.emit(...failingSelect);
+        await waitUntil(() => t.errors().length === 1);
+        assert.ok(t.received.some((m) => m.type === 'snapshot' && m.machineId === 'gpu' && m.connected === false));
+        assert.equal(t.errors()[0].machineId, 'gpu');
+        assert.match(String(t.errors()[0].message), /^Input not sent: .*not running/);
+        t.gpuMock.failGetSnapshotWith = null;
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => t.hasOutput('gpu'));
+        await t.barrier('gpu');
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        assert.equal(t.errors().length, 1);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('does not remember a subscribe for another machine that waited on a failed select', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+        );
+        await waitUntil(() => gate.entered === 1);
+        gate.fail(new Error('ssh: connect to host gpu timed out'));
+        await waitUntil(() => t.errors().length === 1);
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+        assert.equal(t.hasOutput('local'), false);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('drops refresh results and errors that complete after an A→B→A switch', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        const failing = makeGate();
+        const succeeding = makeGate();
+        t.gpuGates.push(failing, succeeding);
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' }, { type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => failing.entered === 1 && succeeding.entered === 1);
+        t.received.length = 0;
+        t.emit({ type: 'select_machine', machineId: 'local' }, { type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        failing.fail(new Error('ssh: gpu went away'));
+        succeeding.release();
+        await t.barrier('gpu');
+        assert.equal(t.snapshots('gpu'), 2, 'stale refresh snapshot leaked');
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('reports dependent input after a delayed connect rejection, then recovers on retry without replay', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'ls' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        gate.fail(new Error('ssh: connect to host gpu timed out'));
+        const notSent = () => t.errors().filter((m) => String(m.message).startsWith('Input not sent'));
+        await waitUntil(() => notSent().length === 2);
+        // Drain only: a refresh barrier would itself restore the parked subscribe.
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        assert.ok(t.received.some((m) => m.type === 'status' && m.machineId === 'gpu' && m.error));
+        for (const err of t.errors()) assert.equal(err.machineId, 'gpu');
+        for (const err of notSent()) assert.match(String(err.message), /timed out/);
+
+        // The client may retry without re-sending subscribe; the failed one is restored.
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'pwd' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => t.inputs(t.gpuMock).length === 2 && t.hasOutput('gpu'));
+        await t.barrier('gpu');
+        assert.deepEqual(t.inputs(t.gpuMock), [
+          { method: 'sendText', args: ['w1:p1', 'pwd'] },
+          { method: 'sendKeys', args: ['w1:p1', ['enter']] },
+        ]);
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('keeps pane text ahead of Enter while the remote connect is slow', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit(
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'make test' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(t.inputs(t.gpuMock), [], 'Enter overtook the parked text');
+        gate.release();
+        await waitUntil(() => t.inputs(t.gpuMock).length === 2);
+        assert.deepEqual(t.inputs(t.gpuMock), [
+          { method: 'sendText', args: ['w1:p1', 'make test'] },
+          { method: 'sendKeys', args: ['w1:p1', ['enter']] },
+        ]);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('drops stale subscribe/refresh silently and suppresses a stale refresh failure after switching', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        // No selection is pending: these frames explicitly target the machine just left.
+        t.received.length = 0;
+        t.emit(
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+          { type: 'refresh_snapshot', machineId: 'local' },
+          { type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['q'] },
+        );
+        await t.barrier('gpu');
+        const staleInput = { type: 'error', machineId: 'local', message: 'Input not sent: machine is not selected' };
+        assert.deepEqual(t.errors(), [staleInput]);
+        assert.equal(t.snapshots('local'), 0);
+        assert.deepEqual(t.inputs(t.localMock), []);
+
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => gate.entered === 1);
+        t.emit({ type: 'select_machine', machineId: 'local' });
+        await waitUntil(() => t.snapshots('local') === 1);
+        gate.fail(new Error('ssh: gpu went away'));
+        await t.barrier('local');
+        assert.deepEqual(t.errors(), [staleInput]);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('never falls back to the previous machine after an unknown machine selection fails', async () => {
+      const t = await setup();
+      try {
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'ghost' },
+          { type: 'pane_text', machineId: 'ghost', paneId: 'w1:p1', text: 'dependent' },
+        );
+        await waitUntil(() => t.errors().length === 2);
+        t.emit({ type: 'pane_text', paneId: 'w1:p1', text: 'untargeted' });
+        await waitUntil(() => t.errors().length === 3);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        for (const err of t.errors()) assert.equal(err.machineId, 'ghost');
+
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'local' },
+          { type: 'pane_text', machineId: 'local', paneId: 'w1:p1', text: 'ok' },
+        );
+        await waitUntil(() => t.inputs(t.localMock).length === 1);
+        await t.barrier('local');
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('rejects malformed frames without unhandled listener rejections', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      const t = await setup();
+      try {
+        t.received.length = 0;
+        t.emit(null, 42, 'str', { type: 'client_presence', visible: true });
+        t.emit({ type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['q'] });
+        await waitUntil(() => t.inputs(t.localMock).length === 1);
+        await t.barrier('local');
+        assert.equal(t.errors().length, 3);
+        assert.deepEqual(unhandled, []);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        await t.close();
+      }
+    });
+  });
+
   it('connects HerdrClient over TCP when tcpHost/tcpPort are configured', async () => {
     const net = await import('node:net');
     const tcpServer = net.createServer((socket) => {
@@ -3501,16 +3858,6 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     const { port } = await app.start();
     const baseUrl = `http://127.0.0.1:${port}`;
     let ws: WebSocket | null = null;
-
-    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
-      const start = Date.now();
-      while (!fn()) {
-        if (Date.now() - start > timeoutMs) {
-          throw new Error(`Condition not met within ${timeoutMs}ms`);
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    };
 
     try {
       // 1. Fetch initial snapshot for gpu while connected

@@ -1504,14 +1504,66 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       sendWsJson(ws, buildStatusPayload('local'));
     })();
 
-    // Reconnect sends select, subscribe and refresh back-to-back. Do not let a
-    // following frame bind to the previous machine while discovery is pending.
-    let pendingSelection: Promise<boolean | void> | null = null;
-    ws.on('message', async (raw: RawData) => {
+    // Reconnect sends select, subscribe and refresh back-to-back. Frames that
+    // follow a select wait for it so they never bind to the previous machine.
+    // The outcome never rejects; a newer select supersedes without waiting.
+    type SelectionOutcome = { status: 'selected' | 'superseded' } | { status: 'failed'; error: string };
+    let pendingSelection: Promise<SelectionOutcome> | null = null;
+    // A subscribe that depended on a failed select is not always re-sent by the
+    // client (deep link, unchanged pane), so restore it when that machine's
+    // select is retried successfully. Superseded subscribes are never kept.
+    let retrySubscription: { machineId: string; paneId: string | null; lines?: number } | null = null;
+    // Called after a successful snapshot (select or refresh) of the bound machine.
+    const restoreRetrySubscription = (machineId: string) => {
+      const retry = retrySubscription;
+      if (retry?.machineId !== machineId) return;
+      retrySubscription = null;
+      if (!meta.subscribedPaneId) subscribeSocketToPane(ws, retry.paneId, retry.lines);
+    };
+    const parseSubscription = (msg: Record<string, unknown>) => ({
+      paneId: typeof msg.paneId === 'string' && msg.paneId.length > 0 ? msg.paneId : null,
+      lines: typeof msg.lines === 'number' ? msg.lines : undefined,
+    });
+    const isInputFrame = (type: unknown) =>
+      type === 'pane_keys' || type === 'pane_text' || type === 'pane_prompt';
+    const formatSocketError = (err: unknown, machineId: string) =>
+      err instanceof HerdrRpcError
+        ? err.message
+        : formatHerdrConnectionError(err, {
+            isLocal: machineManager.getMachine(machineId)?.isLocal ?? machineId === 'local',
+            session: options.session,
+          });
+    // Pane input to one machine is sent strictly in arrival order (text before
+    // Enter) even while that machine is still connecting. Chains are per machine,
+    // so input for a newly selected machine never waits on a slow old one.
+    const inputChains = new Map<string, Promise<void>>();
+    const sendInput = (
+      machineId: string,
+      send: (machine: MachineEntry, client: IHerdrClient) => Promise<void>,
+    ) => {
+      const next = (inputChains.get(machineId) ?? Promise.resolve())
+        .then(async () => {
+          const { machine, client } = await resolveMachineClient(machineId);
+          await send(machine, client);
+        })
+        .catch((err) => {
+          sendWsJson(ws, { type: 'error', machineId, message: formatSocketError(err, machineId) });
+        });
+      inputChains.set(machineId, next);
+      void next.then(() => {
+        if (inputChains.get(machineId) === next) inputChains.delete(machineId);
+      });
+    };
+
+    const handleHerdrMessage = async (raw: RawData) => {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       } catch {
+        sendWsJson(ws, { type: 'error', message: 'Invalid JSON message' });
+        return;
+      }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
         sendWsJson(ws, { type: 'error', message: 'Invalid JSON message' });
         return;
       }
@@ -1535,27 +1587,31 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             ? msg.machineId.trim()
             : 'local';
         const seq = ++meta.selectSeq;
+        const superseded = () => meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN;
+        const bindSocket = (machineId: string) => {
+          if (retrySubscription && retrySubscription.machineId !== machineId) retrySubscription = null;
+          if (meta.subscribedPaneId && meta.machineId !== machineId) {
+            unsubscribeSocketFromPane(ws, meta.machineId, meta.subscribedPaneId);
+            meta.subscribedPaneId = null;
+          }
+          meta.machineId = machineId;
+        };
 
-        pendingSelection = (async () => {
+        const selection = (async (): Promise<SelectionOutcome> => {
           let targetMachine: MachineEntry;
           try {
             targetMachine = await resolveMachineEntry(requestedId);
           } catch (err) {
-            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
-            sendWsJson(ws, {
-              type: 'error',
-              message: err instanceof Error ? err.message : String(err),
-            });
-            return;
+            if (superseded()) return { status: 'superseded' };
+            const errMsg = err instanceof Error ? err.message : String(err);
+            // Unbind from the previous machine so untargeted frames cannot fall back to it.
+            bindSocket(requestedId);
+            sendWsJson(ws, { type: 'error', machineId: requestedId, message: errMsg });
+            return { status: 'failed', error: errMsg };
           }
 
-          if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
-
-          if (meta.subscribedPaneId && meta.machineId !== targetMachine.id) {
-            unsubscribeSocketFromPane(ws, meta.machineId, meta.subscribedPaneId);
-            meta.subscribedPaneId = null;
-          }
-          meta.machineId = targetMachine.id;
+          if (superseded()) return { status: 'superseded' };
+          bindSocket(targetMachine.id);
 
           sendWsJson(ws, {
             type: 'status',
@@ -1567,14 +1623,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
           try {
             const client = await machineManager.ensureConnected(targetMachine.id);
-            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+            if (superseded()) return { status: 'superseded' };
 
             const { snapshot, previews, error } = await fetchSnapshotAndPreviews(
               targetMachine,
               client,
               false,
             );
-            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+            if (superseded()) return { status: 'superseded' };
             const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
               targetMachine.id,
               snapshot,
@@ -1595,16 +1651,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
             sendWsJson(ws, buildStatusPayload(targetMachine.id));
-            return true;
+            // A snapshot error is reported above but is not a usable selection.
+            if (error) return { status: 'failed', error };
+            restoreRetrySubscription(targetMachine.id);
+            return { status: 'selected' };
           } catch (err) {
-            if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
-            const errMsg =
-              err instanceof HerdrRpcError
-                ? err.message
-                : formatHerdrConnectionError(err, {
-                    isLocal: targetMachine.isLocal,
-                    session: options.session,
-                  });
+            if (superseded()) return { status: 'superseded' };
+            const errMsg = formatSocketError(err, targetMachine.id);
             sendWsJson(ws, {
               type: 'machines',
               machines: machineManager.listMachines(),
@@ -1622,32 +1675,81 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               machineId: targetMachine.id,
               message: errMsg,
             });
+            return { status: 'failed', error: errMsg };
           }
-        })();
-        await pendingSelection;
-        if (meta.selectSeq === seq) pendingSelection = null;
+        })().catch((err): SelectionOutcome => {
+          if (superseded()) return { status: 'superseded' };
+          const errMsg = err instanceof Error ? err.message : String(err);
+          sendWsJson(ws, { type: 'error', machineId: requestedId, message: errMsg });
+          return { status: 'failed', error: errMsg };
+        });
+        pendingSelection = selection;
+        void selection.then(() => {
+          if (pendingSelection === selection) pendingSelection = null;
+        });
         return;
       }
 
+      const requestedId = typeof msg.machineId === 'string' ? msg.machineId.trim() : '';
       if (pendingSelection) {
         const seq = meta.selectSeq;
-        if (!(await pendingSelection) || meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+        const outcome = await pendingSelection;
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (outcome.status !== 'selected' || meta.selectSeq !== seq) {
+          // Refresh is dropped silently (the select already sent a snapshot or
+          // error). Input is never replayed or rerouted; report it scoped to its
+          // target so the client ignores it once it has moved on.
+          const targetsFailedMachine =
+            !requestedId ||
+            requestedId === meta.machineId ||
+            machineManager.getMachine(requestedId)?.id === meta.machineId;
+          if (
+            type === 'subscribe_pane' &&
+            outcome.status === 'failed' &&
+            meta.selectSeq === seq &&
+            targetsFailedMachine
+          ) {
+            retrySubscription = { machineId: meta.machineId, ...parseSubscription(msg) };
+          }
+          if (isInputFrame(type)) {
+            sendWsJson(ws, {
+              type: 'error',
+              machineId: requestedId || meta.machineId,
+              message:
+                outcome.status === 'failed' && meta.selectSeq === seq
+                  ? `Input not sent: ${outcome.error}`
+                  : 'Input not sent: machine selection changed',
+            });
+          }
+          return;
+        }
       }
-      const requestedId = typeof msg.machineId === 'string' ? msg.machineId.trim() : '';
       if (requestedId && machineManager.getMachine(requestedId)?.id !== meta.machineId) {
-        sendWsJson(ws, { type: 'error', machineId: requestedId, message: 'Machine is not selected' });
+        // Explicitly targeted at a machine this socket has left: stale. Subscribe
+        // and refresh are dropped silently; input is reported, never rerouted.
+        if (isInputFrame(type)) {
+          sendWsJson(ws, {
+            type: 'error',
+            machineId: requestedId,
+            message: 'Input not sent: machine is not selected',
+          });
+        }
         return;
       }
 
       if (type === 'subscribe_pane') {
-        const paneId = typeof msg.paneId === 'string' && msg.paneId.length > 0 ? msg.paneId : null;
-        const lines = typeof msg.lines === 'number' ? msg.lines : undefined;
+        const { paneId, lines } = parseSubscription(msg);
+        retrySubscription = null;
         subscribeSocketToPane(ws, paneId, lines);
         return;
       }
 
       if (type === 'refresh_snapshot') {
         const currentMachineId = meta.machineId;
+        // Any select after dispatch makes this refresh stale, even one that
+        // returns to the same machine (A→B→A).
+        const dispatchSeq = meta.selectSeq;
+        const stale = () => meta.selectSeq !== dispatchSeq || meta.machineId !== currentMachineId;
         void (async () => {
           try {
             const { machine, client } = await resolveMachineClient(currentMachineId);
@@ -1656,7 +1758,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               client,
               true,
             );
-            if (meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
+            if (stale() || meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
             const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
               machine.id,
               snapshot,
@@ -1677,18 +1779,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
                 machines: machineManager.listMachines(),
               });
               sendWsJson(ws, buildStatusPayload(machine.id));
+            } else {
+              restoreRetrySubscription(machine.id);
             }
           } catch (err) {
-            const isLocal =
-              machineManager.getMachine(currentMachineId)?.isLocal ??
-              currentMachineId === 'local';
+            if (stale()) return;
             sendWsJson(ws, {
               type: 'error',
               machineId: currentMachineId,
-              message:
-                err instanceof HerdrRpcError
-                  ? err.message
-                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
+              message: formatSocketError(err, currentMachineId),
             });
           }
         })();
@@ -1704,26 +1803,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_keys requires paneId and keys[]' });
           return;
         }
-        const currentMachineId = meta.machineId;
-        void resolveMachineClient(currentMachineId)
-          .then(({ machine, client }) =>
-            client.sendKeys(paneId, keys).then(() => {
-              touchPaneActivity(machine.id, paneId, Date.now());
-              nudgePanePoller(machine.id, paneId);
-            }),
-          )
-          .catch((err) => {
-            const isLocal =
-              machineManager.getMachine(currentMachineId)?.isLocal ??
-              currentMachineId === 'local';
-            sendWsJson(ws, {
-              type: 'error',
-              message:
-                err instanceof HerdrRpcError
-                  ? err.message
-                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
-            });
-          });
+        sendInput(meta.machineId, async (machine, client) => {
+          await client.sendKeys(paneId, keys);
+          touchPaneActivity(machine.id, paneId, Date.now());
+          nudgePanePoller(machine.id, paneId);
+        });
         return;
       }
 
@@ -1734,26 +1818,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_text requires paneId' });
           return;
         }
-        const currentMachineId = meta.machineId;
-        void resolveMachineClient(currentMachineId)
-          .then(({ machine, client }) =>
-            client.sendText(paneId, text).then(() => {
-              touchPaneActivity(machine.id, paneId, Date.now());
-              nudgePanePoller(machine.id, paneId);
-            }),
-          )
-          .catch((err) => {
-            const isLocal =
-              machineManager.getMachine(currentMachineId)?.isLocal ??
-              currentMachineId === 'local';
-            sendWsJson(ws, {
-              type: 'error',
-              message:
-                err instanceof HerdrRpcError
-                  ? err.message
-                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
-            });
-          });
+        sendInput(meta.machineId, async (machine, client) => {
+          await client.sendText(paneId, text);
+          touchPaneActivity(machine.id, paneId, Date.now());
+          nudgePanePoller(machine.id, paneId);
+        });
         return;
       }
 
@@ -1766,34 +1835,19 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           sendWsJson(ws, { type: 'error', message: 'pane_prompt requires paneId' });
           return;
         }
-        const currentMachineId = meta.machineId;
-        void resolveMachineClient(currentMachineId)
-          .then(({ machine, client }) =>
-            sendPanePrompt(machine.id, client, paneId, text, useAgentPrompt).then(({ method }) => {
-              nudgePanePoller(machine.id, paneId);
-              sendWsJson(ws, {
-                type: 'prompt_ack',
-                machineId: machine.id,
-                paneId,
-                ok: true,
-                method,
-              });
-            }),
-          )
-          .catch((err) => {
-            const isLocal =
-              machineManager.getMachine(currentMachineId)?.isLocal ??
-              currentMachineId === 'local';
-            sendWsJson(ws, {
-              type: 'error',
-              message:
-                err instanceof HerdrRpcError
-                  ? err.message
-                  : formatHerdrConnectionError(err, { isLocal, session: options.session }),
-            });
-          });
+        sendInput(meta.machineId, async (machine, client) => {
+          const { method } = await sendPanePrompt(machine.id, client, paneId, text, useAgentPrompt);
+          nudgePanePoller(machine.id, paneId);
+          sendWsJson(ws, { type: 'prompt_ack', machineId: machine.id, paneId, ok: true, method });
+        });
         return;
       }
+    };
+    // EventEmitter does not await listeners, so handle rejections explicitly.
+    ws.on('message', (raw: RawData) => {
+      handleHerdrMessage(raw).catch((err) => {
+        sendWsJson(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
+      });
     });
 
     ws.on('close', () => {
