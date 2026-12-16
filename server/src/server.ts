@@ -2732,6 +2732,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             return;
           }
           const archived = body.archived === undefined ? true : body.archived;
+          // Optional opaque client operation ID, echoed on the broadcast so the issuing
+          // client can retire exactly that pending intent. Ignored if malformed.
+          const opId =
+            typeof body.opId === 'string' && body.opId.length > 0 && body.opId.length <= 64
+              ? body.opId
+              : undefined;
           const machine = await resolveMachineEntry(extractRequestedMachineId(url, body));
           const mid = machine.id;
           const cachedSnap = getMachineState(mid).cachedSnapshot;
@@ -2749,6 +2755,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             type: 'archived_changed',
             machineId: mid,
             archivedPaneIds,
+            ...(opId ? { opId, paneId } : {}),
           });
           sendJson(res, 200, { ok: true, machineId: mid, archivedPaneIds });
           return;

@@ -602,6 +602,7 @@ async function runSuite1(browser) {
         },
         {
           pane_id: 'p-new',
+          terminal_id: 'terminal-1',
           workspace_id: 'ws-1',
           tab_id: 't-new',
           focused: false,
@@ -751,6 +752,14 @@ async function runSuite1(browser) {
     await page.locator('main input[type="file"]').setInputFiles({ name: 'draft.png', mimeType: 'image/png', buffer });
     await waitFor(() => upload, { label: 'intercepted draft upload' });
     await back.click();
+
+    // A transient empty snapshot must not discard drafts or their pending uploads.
+    const populated = client.snapshot;
+    client.snapshot = { ...populated, panes: [], agents: [] };
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('aside').getByText('No active sessions', { exact: true }).waitFor();
+    client.snapshot = populated;
+    client.emit('event', { type: 'snapshot_refresh' });
     await page.locator('aside h3', { hasText: 'checkout-ui' }).click();
     await page.locator('main header h2', { hasText: 'checkout-ui' }).waitFor();
     assert.ok(await page.getByRole('button', { name: 'Attach photo or screenshot' }).isEnabled());
@@ -769,6 +778,15 @@ async function runSuite1(browser) {
     await attachment.waitFor({ state: 'visible' });
     assert.equal(await composer.inputValue(), 'gateway draft');
     assert.ok(await send.isEnabled());
+
+    // Unlike a transient disconnect, a replacement terminal can reuse the old pane ID.
+    client.snapshot.panes.find((p) => p.pane_id === 'p-new').terminal_id = 'terminal-2';
+    client.snapshot.tabs.find((t) => t.tab_id === 't-new').label = 'replacement-terminal';
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('main header h2', { hasText: 'replacement-terminal' }).waitFor();
+    assert.equal(await composer.inputValue(), '');
+    assert.equal(await attachment.count(), 0, 'Replacement terminal inherited the prior image');
+    assert.ok(await send.isDisabled());
 
     await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
     ctx.assertNoErrors();
@@ -840,7 +858,10 @@ async function runSuite2(browser) {
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
-    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    const [socket] = await Promise.all([
+      page.waitForEvent('websocket', (ws) => new URL(ws.url()).pathname === '/ws/herdr'),
+      page.goto(srv.baseUrl, { waitUntil: 'networkidle' }),
+    ]);
 
     await waitFor(async () => (await getCardTitles(page)).length === 2, {
       label: 'initial 2 cards',
@@ -852,10 +873,12 @@ async function runSuite2(browser) {
     const actionSheet = page.locator('[role="dialog"][aria-label="Session actions"]');
     await actionSheet.waitFor({ state: 'visible' });
     const archiveUrl = '**/api/panes/*/archive';
+    const gatewayUrl = `${srv.baseUrl}/api/panes/p-new/archive`;
+    const afterPaint = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
     const settleArchive = async (trigger, expectedIds) => {
       const [response] = await Promise.all([page.waitForResponse(archiveUrl), trigger()]);
       assert.deepEqual((await response.json()).archivedPaneIds, expectedIds);
-      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      await afterPaint();
     };
     await settleArchive(() => actionSheet.getByRole('button', { name: /Archive Session/ }).click(), ['p-mid']);
 
@@ -872,8 +895,12 @@ async function runSuite2(browser) {
 
     // The server restores first, but its HTTP response arrives after the next Undo re-archives.
     let releaseRestore;
+    let releaseArchive;
     await page.route(archiveUrl, async (route) => {
-      if (route.request().postDataJSON().archived) return route.continue();
+      if (route.request().postDataJSON().archived) {
+        releaseArchive = () => route.continue();
+        return;
+      }
       const response = await route.fetch();
       releaseRestore = () => route.fulfill({ response });
     });
@@ -881,7 +908,19 @@ async function runSuite2(browser) {
       await undo.click();
       await waitFor(() => releaseRestore, { label: 'server processed restore of checkout-ui' });
       await midCard.waitFor({ state: 'visible' });
-      await settleArchive(() => undo.click(), ['p-mid']);
+      await undo.click();
+      await waitFor(() => releaseArchive, { label: 'pending re-archive of checkout-ui' });
+      await midCard.waitFor({ state: 'hidden' });
+
+      // Another client toggles p-new. Its broadcasts still see p-mid as restored.
+      const gateway = page.locator('aside h3', { hasText: 'api-gateway' });
+      for (const archived of [true, false]) {
+        const other = await page.request.post(gatewayUrl, { data: { archived } });
+        assert.ok(other.ok());
+        await gateway.waitFor({ state: archived ? 'hidden' : 'visible' });
+        assert.equal(await midCard.count(), 0, 'Broadcast overrode the pending re-archive');
+      }
+      await settleArchive(releaseArchive, ['p-mid']);
       await midCard.waitFor({ state: 'hidden' });
       await settleArchive(releaseRestore, []);
     } finally {
@@ -889,6 +928,23 @@ async function runSuite2(browser) {
     }
     assert.deepEqual(app.archiveManager.getArchived('local'), ['p-mid']);
     assert.deepEqual(await getCardTitles(page), ['api-gateway'], 'Late restore response undid the newer archive');
+
+    // The pending overlay may hide another client's restore, so observe both server broadcasts.
+    const gatewayChanged = (archived) => socket.waitForEvent('framereceived', ({ payload }) => {
+      const msg = JSON.parse(String(payload));
+      return msg.type === 'archived_changed' && msg.archivedPaneIds.includes('p-new') === archived;
+    });
+    let heldArchive;
+    await page.route(gatewayUrl, (route) => { heldArchive = route; }, { times: 1 });
+    await page.getByRole('button', { name: 'Actions for api-gateway', exact: true }).click();
+    await actionSheet.getByRole('button', { name: /Archive Session/ }).click();
+    await waitFor(() => heldArchive, { label: 'intercepted api-gateway archive' });
+    const [, stale] = await Promise.all([gatewayChanged(true), heldArchive.fetch()]);
+    await Promise.all([gatewayChanged(false), page.request.post(gatewayUrl, { data: { archived: false } })]);
+    await afterPaint();
+    await settleArchive(() => heldArchive.fulfill({ response: stale }), ['p-mid', 'p-new']);
+    assert.deepEqual(app.archiveManager.getArchived('local'), ['p-mid']);
+    assert.deepEqual(await getCardTitles(page), ['api-gateway'], 'Late archive overwrote a newer client restore');
 
     // Archived tab shows checkout-ui + Restore button
     const statusBar = page.locator('[role="tablist"][aria-label="Session status filters"]');

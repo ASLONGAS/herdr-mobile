@@ -4530,6 +4530,7 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       const archivedChangedMsg = await archivedChangedPromise;
       assert.equal(archivedChangedMsg.machineId, 'local');
       assert.deepEqual(archivedChangedMsg.archivedPaneIds, ['pane-shell']);
+      assert.equal('opId' in archivedChangedMsg, false);
 
       // Verify persistence on disk and reload via ArchiveManager
       const rawDisk = JSON.parse(
@@ -4565,7 +4566,7 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       const unarchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ archived: false }),
+        body: JSON.stringify({ archived: false, opId: 'op-test-1' }),
       });
       assert.equal(unarchiveRes.status, 200);
       assert.deepEqual(await unarchiveRes.json(), {
@@ -4575,6 +4576,8 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       });
       const unarchiveWsMsg = await unarchiveWsPromise;
       assert.deepEqual(unarchiveWsMsg.archivedPaneIds, []);
+      assert.equal(unarchiveWsMsg.opId, 'op-test-1');
+      assert.equal(unarchiveWsMsg.paneId, 'pane-shell');
 
       // Reject non-boolean archived value with 400
       const badArchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {

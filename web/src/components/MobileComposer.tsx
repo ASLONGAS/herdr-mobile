@@ -26,6 +26,8 @@ import { getAgentMeta, KEY_TO_ANSI, type AgentBrand } from '../utils/format';
 
 export interface MobileComposerHandle {
   focusInput: () => void;
+  /** Forget a pane's draft, e.g. after it was explicitly closed (its ID may be reused). */
+  discardDraft: (machineId: string, paneId: string, terminalId?: string) => void;
 }
 
 interface UploadedAttachment {
@@ -77,6 +79,11 @@ const EMPTY_DRAFT: Draft = {
   uploadError: null,
   sending: false,
 };
+
+/** Raw TUI drafts use `paneId === null` (one per machine). */
+function draftKeyOf(machine: string, paneId: string | null, terminalId?: string | null): string {
+  return JSON.stringify([machine, paneId, paneId === null ? null : (terminalId ?? null)]);
+}
 
 function isEmptyDraft(d: Draft): boolean {
   return (
@@ -202,16 +209,17 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
     const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
     const machine = machineId ?? 'local';
     const paneId = viewMode === 'tui' ? null : (pane?.pane_id ?? null);
-    const draftKey = JSON.stringify([machine, paneId]);
+    const draftKey = draftKeyOf(machine, paneId, pane?.terminal_id);
 
+    // An empty snapshot may be transient, so only prune against a non-empty one.
     useEffect(() => {
-      if (!panes) return;
-      const live = new Set(panes.map((p) => p.pane_id));
+      if (!panes || panes.length === 0) return;
+      const live = new Set(panes.map((p) => draftKeyOf(machine, p.pane_id, p.terminal_id)));
       setDrafts((prev) => {
         let next: Map<string, Draft> | null = null;
         for (const key of prev.keys()) {
           const [m, id] = JSON.parse(key) as [string, string | null];
-          if (m === machine && id !== null && !live.has(id)) {
+          if (m === machine && id !== null && !live.has(key)) {
             next ??= new Map(prev);
             next.delete(key);
           }
@@ -237,12 +245,30 @@ export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerPro
       [draftKey]
     );
 
+    const bodyRef = useRef<Pick<MobileComposerHandle, 'focusInput'> | null>(null);
+    useImperativeHandle(
+      ref,
+      () => ({
+        focusInput: () => bodyRef.current?.focusInput(),
+        discardDraft: (targetMachineId, targetPaneId, targetTerminalId) => {
+          const key = draftKeyOf(targetMachineId, targetPaneId, targetTerminalId);
+          setDrafts((prev) => {
+            if (!prev.has(key)) return prev;
+            const next = new Map(prev);
+            next.delete(key);
+            return next;
+          });
+        },
+      }),
+      []
+    );
+
     if (!pane && viewMode !== 'tui') return null;
 
     return (
       <ComposerBody
         key={draftKey}
-        ref={ref}
+        ref={bodyRef}
         {...props}
         draft={drafts.get(draftKey) ?? EMPTY_DRAFT}
         updateDraft={updateDraft}
@@ -256,7 +282,7 @@ interface ComposerBodyProps extends MobileComposerProps {
   updateDraft: DraftUpdate;
 }
 
-const ComposerBody = forwardRef<MobileComposerHandle, ComposerBodyProps>(
+const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, ComposerBodyProps>(
   function ComposerBody(
     {
       pane,
