@@ -500,6 +500,7 @@ export function isFreshCodexScreen(visibleText?: string): boolean {
     if (/^\s*[›❯>]\s+\S/.test(rawLine)) {
       if (/>\s*_\s*OpenAI Codex/i.test(line) || /OpenAI Codex/i.test(line)) continue;
       if (/\bRun\s+powershell\b/i.test(line)) continue;
+      if (/^[›❯>]\s+Ask Codex to do anything$/i.test(line)) continue;
       return false;
     }
   }
@@ -987,13 +988,11 @@ async function readTailUtf8(
   size: number,
   maxBytes = MAX_TAIL_READ_BYTES,
 ): Promise<{ text: string; truncatedHead: boolean }> {
-  if (size <= maxBytes) {
-    const text = await fs.promises.readFile(filePath, 'utf8');
-    return { text, truncatedHead: false };
-  }
+  // Limit even whole-file reads to the stat snapshot; a later append belongs to the next poll.
   const start = Math.max(0, size - maxBytes);
   const buf = await readByteRange(filePath, start, size - start);
   const raw = buf.toString('utf8');
+  if (start === 0) return { text: raw, truncatedHead: false };
   const nl = raw.indexOf('\n');
   const text = nl >= 0 ? raw.slice(nl + 1) : raw;
   return { text, truncatedHead: true };
@@ -1060,21 +1059,25 @@ async function readIncrementalAppendChunk(
   statSize: number,
   inc: IncrementalTranscriptBase,
 ): Promise<{
+  fromSize: number;
   linesToApply: string[];
   appliedText: string;
   nextReadOffset: number;
   anchorBytes: Buffer;
 } | null> {
-  if (statSize <= inc.size || inc.nextReadOffset > statSize) {
+  // Pane and preview reads may overlap. Capture one cursor and only apply the result
+  // if no other reader has advanced the shared parser while this I/O was pending.
+  const { size: fromSize, nextReadOffset: offset, anchorBytes: previousAnchor } = inc;
+  if (statSize <= fromSize || offset > statSize) {
     return null;
   }
-  const deltaLen = statSize - inc.nextReadOffset;
+  const deltaLen = statSize - offset;
   if (deltaLen <= 0 || deltaLen > MAX_INCREMENTAL_DELTA_BYTES) {
     return null;
   }
 
-  const anchorLen = Math.min(inc.anchorBytes.length, inc.nextReadOffset);
-  const readStart = inc.nextReadOffset - anchorLen;
+  const anchorLen = Math.min(previousAnchor.length, offset);
+  const readStart = offset - anchorLen;
   const totalLen = anchorLen + deltaLen;
 
   let buf: Buffer;
@@ -1089,10 +1092,7 @@ async function readIncrementalAppendChunk(
 
   if (anchorLen > 0) {
     const actualAnchor = buf.subarray(0, anchorLen);
-    const expectedAnchor =
-      anchorLen === inc.anchorBytes.length
-        ? inc.anchorBytes
-        : inc.anchorBytes.subarray(inc.anchorBytes.length - anchorLen);
+    const expectedAnchor = previousAnchor.subarray(previousAnchor.length - anchorLen);
     if (!actualAnchor.equals(expectedAnchor)) {
       return null;
     }
@@ -1128,12 +1128,12 @@ async function readIncrementalAppendChunk(
     }
   }
 
-  const nextReadOffset = inc.nextReadOffset + parsedDeltaBytes;
+  const nextReadOffset = offset + parsedDeltaBytes;
   const anchorEndInBuf = anchorLen + parsedDeltaBytes;
   const anchorStartInBuf = Math.max(0, anchorEndInBuf - INCREMENTAL_ANCHOR_BYTES);
   const anchorBytes = Buffer.from(buf.subarray(anchorStartInBuf, anchorEndInBuf));
 
-  return { linesToApply, appliedText, nextReadOffset, anchorBytes };
+  return { fromSize, linesToApply, appliedText, nextReadOffset, anchorBytes };
 }
 
 function createClaudeParseState(): ClaudeParseState {
@@ -2039,7 +2039,7 @@ async function readOrParseClaudeFile(
   if (inc && inc.kind === 'claude' && inc.sessionId === sessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyClaudeJsonlLine(inc.state, line);
         }
@@ -2550,7 +2550,7 @@ async function readOrParseCodexFile(
   if (inc && inc.kind === 'codex' && inc.sessionId === resolvedSessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyCodexJsonlLine(inc.state, line);
         }
@@ -2702,6 +2702,14 @@ export async function findCodexSessionFileByCwd(
   if (!targetCwd && !statusBarCwd && !(visibleText && visibleText.trim())) return null;
 
   if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
+    return null;
+  }
+  // Picker rows are titles from other sessions, not evidence of a completed switch.
+  if (
+    visibleText &&
+    /^\s*(?:Resume|Fork) (?:a )?(?:previous )?(?:session|conversation|thread)\b/im.test(visibleText) &&
+    /\benter\s+(?:to\s+)?(?:resume|fork|select)\b/i.test(visibleText)
+  ) {
     return null;
   }
 
@@ -2865,7 +2873,7 @@ async function readOrParseCopilotFile(
   if (inc && inc.kind === 'copilot' && inc.sessionId === sessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyCopilotJsonlLine(inc.state, line);
         }

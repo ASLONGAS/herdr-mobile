@@ -1,8 +1,8 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
@@ -180,8 +180,6 @@ interface PanePollState {
   subscribers: Set<WebSocket>;
   ansiLines: number;
   cleanLines: number;
-  lastHash: string | null;
-  lastChatHash: string | null;
   lastAnsi: string;
   lastClean: string;
   lastInlineImages: InlineTerminalImage[];
@@ -400,20 +398,6 @@ function isAgentPromptFallbackError(err: unknown): boolean {
     }
   }
   return false;
-}
-
-function hashPaneOutput(ansi: string, clean: string, chat?: ChatTranscript | null): string {
-  const hash = crypto.createHash('sha1').update(ansi).update('\0').update(clean);
-  if (chat) {
-    hash
-      .update('\0')
-      .update(chat.sessionId)
-      .update(':')
-      .update(String(chat.updatedAt))
-      .update(':')
-      .update(String(chat.messages.length));
-  }
-  return hash.digest('hex');
 }
 
 const GENERIC_PANE_TITLES = new Set([
@@ -1148,31 +1132,27 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       if (state.disposed) return;
 
-      const hash = hashPaneOutput(ansi, clean, chat);
+      const isFirstPoll = state.revision === 0;
+      const ansiChanged = isFirstPoll || ansi !== state.lastAnsi;
+      const cleanChanged = isFirstPoll || clean !== state.lastClean;
+      // Tool completions can leave the last timestamp and count intact. Cached transcripts
+      // compare by identity; only new snapshots need a content comparison.
+      const chatChanged = isFirstPoll || !isDeepStrictEqual(chat, state.lastChat);
       const now = Date.now();
 
       if (chat && chat.updatedAt > 0) {
         touchPaneActivity(state.machineId, state.paneId, chat.updatedAt);
       }
 
-      if (hash !== state.lastHash) {
-        changed = true;
+      changed = ansiChanged || cleanChanged || chatChanged;
+      if (changed) {
         // Only treat raw terminal diff as activity for panes without a structured chat
         // transcript (e.g. plain Shell); agent panes get exact message timestamps from chat.updatedAt.
         if (state.revision > 0 && (!chat || chat.messages.length === 0)) {
           touchPaneActivity(state.machineId, state.paneId, now);
         }
-        const inlineImages = extractInlineTerminalImages(ansi);
-        const isFirstPoll = state.lastHash === null;
-        const chatHash = chat
-          ? crypto.createHash('sha1').update(JSON.stringify(chat)).digest('hex')
-          : '';
-        const chatChanged = isFirstPoll || chatHash !== state.lastChatHash;
-        const ansiChanged = isFirstPoll || ansi !== state.lastAnsi;
-        const cleanChanged = isFirstPoll || clean !== state.lastClean;
+        const inlineImages = ansiChanged ? extractInlineTerminalImages(ansi) : state.lastInlineImages;
 
-        state.lastHash = hash;
-        state.lastChatHash = chatHash;
         state.lastAnsi = ansi;
         state.lastClean = clean;
         state.lastInlineImages = inlineImages;
@@ -1291,8 +1271,6 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         subscribers: new Set(),
         ansiLines: 180,
         cleanLines: 240,
-        lastHash: null,
-        lastChatHash: null,
         lastAnsi: '',
         lastClean: '',
         lastInlineImages: [],
@@ -1311,7 +1289,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     state.subscribers.add(ws);
     recomputePollerLines(state);
 
-    if (state.lastHash !== null) {
+    if (state.revision > 0) {
       // Immediately send cached output to the newly subscribed client
       sendWsJson(ws, {
         type: 'pane_output',
@@ -1445,7 +1423,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       sendWsJson(ws, buildStatusPayload('local'));
     })();
 
-    ws.on('message', (raw: RawData) => {
+    // Reconnect sends select, subscribe and refresh back-to-back. Do not let a
+    // following frame bind to the previous machine while discovery is pending.
+    let pendingSelection: Promise<boolean | void> | null = null;
+    ws.on('message', async (raw: RawData) => {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
@@ -1474,7 +1455,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             : 'local';
         const seq = ++meta.selectSeq;
 
-        void (async () => {
+        pendingSelection = (async () => {
           let targetMachine: MachineEntry;
           try {
             targetMachine = await resolveMachineEntry(requestedId);
@@ -1489,7 +1470,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
           if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
 
-          if (meta.subscribedPaneId) {
+          if (meta.subscribedPaneId && meta.machineId !== targetMachine.id) {
             unsubscribeSocketFromPane(ws, meta.machineId, meta.subscribedPaneId);
             meta.subscribedPaneId = null;
           }
@@ -1533,6 +1514,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               ...(autoRestoredPaneIds.length > 0 ? { autoRestoredPaneIds } : {}),
             });
             sendWsJson(ws, buildStatusPayload(targetMachine.id));
+            return true;
           } catch (err) {
             if (meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
             const errMsg =
@@ -1561,6 +1543,18 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             });
           }
         })();
+        await pendingSelection;
+        if (meta.selectSeq === seq) pendingSelection = null;
+        return;
+      }
+
+      if (pendingSelection) {
+        const seq = meta.selectSeq;
+        if (!(await pendingSelection) || meta.selectSeq !== seq || ws.readyState !== WebSocket.OPEN) return;
+      }
+      const requestedId = typeof msg.machineId === 'string' ? msg.machineId.trim() : '';
+      if (requestedId && machineManager.getMachine(requestedId)?.id !== meta.machineId) {
+        sendWsJson(ws, { type: 'error', machineId: requestedId, message: 'Machine is not selected' });
         return;
       }
 

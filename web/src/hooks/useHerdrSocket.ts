@@ -8,45 +8,12 @@ import {
 } from 'react';
 import { api, getWsUrl } from '../api';
 import type {
-  ChatTranscript,
   HerdrClientMessage,
   HerdrServerMessage,
   HerdrSnapshot,
   MachineSummary,
   PaneOutput,
 } from '../types';
-
-function isSameChat(a: ChatTranscript | null | undefined, b: ChatTranscript | null | undefined): boolean {
-  if (!a && !b) return true;
-  if (!a || !b) return false;
-  if (
-    a.source !== b.source ||
-    a.sessionId !== b.sessionId ||
-    a.updatedAt !== b.updatedAt ||
-    a.lastPreview !== b.lastPreview ||
-    a.messages.length !== b.messages.length
-  ) {
-    return false;
-  }
-  const aLast = a.messages[a.messages.length - 1];
-  const bLast = b.messages[b.messages.length - 1];
-  if (!aLast && !bLast) return true;
-  if (!aLast || !bLast) return false;
-  if (
-    aLast.id !== bLast.id ||
-    aLast.text !== bLast.text ||
-    aLast.thinking !== bLast.thinking ||
-    (aLast.tools?.length ?? 0) !== (bLast.tools?.length ?? 0)
-  ) {
-    return false;
-  }
-  const aTool = aLast.tools?.[aLast.tools.length - 1];
-  const bTool = bLast.tools?.[bLast.tools.length - 1];
-  if (aTool?.status !== bTool?.status || aTool?.output?.length !== bTool?.output?.length) {
-    return false;
-  }
-  return true;
-}
 
 function mergePaneActivity(
   prev: Record<string, number>,
@@ -189,6 +156,7 @@ export function useHerdrSocket(
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       retryCountRef.current = 0;
       setSocketState('connected');
       setLastError(null);
@@ -222,6 +190,7 @@ export function useHerdrSocket(
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       let msg: HerdrServerMessage;
       try {
         msg = JSON.parse(String(event.data)) as HerdrServerMessage;
@@ -303,7 +272,7 @@ export function useHerdrSocket(
               current.ansi === nextAnsi &&
               current.clean === nextClean &&
               sameInline &&
-              isSameChat(current.chat, nextChat)
+              current.chat === nextChat
             ) {
               return prev;
             }
@@ -361,10 +330,9 @@ export function useHerdrSocket(
     };
 
     ws.onclose = () => {
-      if (wsRef.current === ws) {
-        wsRef.current = null;
-      }
-      if (!enabled) return;
+      // Cleanup or a replacement connection can run before this close event arrives.
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
 
       setSocketState('reconnecting');
       const delay = Math.min(4000, 500 * Math.pow(2, retryCountRef.current));

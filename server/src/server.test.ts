@@ -2816,6 +2816,12 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
         visibleText: freshBanner,
       });
       assert.equal(freshChat, null);
+      const placeholderBanner = freshBanner.replace('› ', '› Ask Codex to do anything');
+      assert.equal(
+        await readPaneTranscript(codexPane, { codexSessionsDir, visibleText: placeholderBanner }),
+        null,
+        'A placeholder is not a new prompt and must not load the previous conversation',
+      );
 
       // 3. Server /api/snapshot preview also returns '' for fresh Codex banner (no banner noise or stale chat)
       const mock = new MockHerdrClient();
@@ -3407,6 +3413,24 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
           (m) => m.type === 'pane_output' && m.machineId === 'local' && m.clean === 'LOCAL_MUTATED',
         ),
       );
+
+      // The reconnect handshake can deliver all frames in one socket read. Emit them
+      // synchronously so the test does not depend on TCP packetization or compression.
+      received.length = 0;
+      const [peer] = app.wssHerdr.clients;
+      for (const msg of [
+        { type: 'select_machine', machineId: 'gpu' },
+        { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+        { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+      ]) {
+        peer.emit('message', Buffer.from(JSON.stringify(msg)), false);
+      }
+      await waitUntil(() => [...localMock.calls, ...gpuMock.calls].some((c) => c.method === 'sendKeys'));
+      assert.ok(!localMock.calls.some((c) => c.method === 'sendKeys'));
+      assert.ok(gpuMock.calls.some((c) => c.method === 'sendKeys'));
+      await waitUntil(() => received.some(
+        (m) => m.type === 'pane_output' && m.machineId === 'gpu' && m.clean === 'GPU_MUTATED',
+      ));
     } finally {
       ws?.close();
       await app.close();
@@ -5467,7 +5491,10 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
           message: {
             id: 'msg-diff-1',
             role: 'assistant',
-            content: [{ type: 'text', text: 'All unit tests passed.' }],
+            content: [
+              { type: 'text', text: 'All unit tests passed.' },
+              { type: 'tool_use', id: 'tool-diff', name: 'Read', input: { file_path: 'report' } },
+            ],
           },
         }),
       ].join('\n') + '\n';
@@ -5541,9 +5568,48 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
       assert.equal(secondOut.chat, undefined);
       assert.equal(secondOut.ansi, '\x1b[32mSpinner 2\x1b[0m');
       assert.equal(secondOut.clean, 'Spinner 2');
+
+      // Tool results update an existing message without advancing its timestamp or the viewport.
+      const resultPromise = waitForWsMessage(ws, (m) => m.type === 'pane_output' && m.revision === 3);
+      const result = JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'tool-diff', content: 'report ready' }] },
+      });
+      await fs.promises.appendFile(sessionFile, `${result}\n`);
+      const resultOut = await resultPromise;
+      assert.equal(resultOut.ansiUnchanged, true);
+      assert.equal(resultOut.cleanUnchanged, true);
+      const resultChat = resultOut.chat as { messages: Array<{ tools?: Array<{ status: string; output: string }> }> };
+      assert.equal(resultChat.messages.length, 2);
+      assert.equal(resultChat.messages[1].tools?.[0].status, 'done');
+      assert.equal(resultChat.messages[1].tools?.[0].output, 'report ready');
     } finally {
       ws?.close();
       await app.close();
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('applies an appended JSONL row once when preview and pane reads overlap', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-overlap-'));
+    const file = path.join(tmpRoot, 'rollout-overlap.jsonl');
+    const row = (content: string) => JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content },
+      // Consecutive records can end in identical metadata, including the rewrite anchor.
+      metadata: 'x'.repeat(80),
+    }) + '\n';
+    const read = () => readCodexTranscript(file, 'path', { codexSessionsDir: tmpRoot });
+    try {
+      await fs.promises.writeFile(file, row('first'));
+      await read();
+      await fs.promises.appendFile(file, row('second'));
+      const reads = await Promise.all(Array.from({ length: 6 }, read));
+      for (const result of [...reads, await read()]) {
+        assert.deepEqual(result?.messages.map((m) => m.text), ['first', 'second']);
+      }
+    } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
@@ -5910,6 +5976,23 @@ describe('Codex /resume cross-CWD, old date folders, stale agent_session, and ad
       assert.ok(resolvedC);
       assert.equal(resolvedC.sessionId, 'rollout-2026-10-30T15-06-49-resumed-real-session');
       assert.match(resolvedC.lastPreview, /GPT.6\.3 Preview/);
+
+      // Merely browsing /resume lists other prompts, including the exact title of this rollout.
+      const picker = [
+        ' Resume a previous session',
+        '  21m ago   Check whether GPT-6.3-Preview is available',
+        '› 15d ago   Add streaming compression benchmarks',
+        ' enter resume   ctrl+a archive   esc exit',
+      ].join('\n');
+      const browsing = await readPaneTranscript(paneWithStaleSession, {
+        codexSessionsDir,
+        visibleText: picker,
+      });
+      assert.equal(browsing?.lastPreview, 'Hi. What would you like help with?');
+      assert.equal(
+        await readPaneTranscript(paneWithoutSession, { codexSessionsDir, visibleText: picker }),
+        null,
+      );
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
