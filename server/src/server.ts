@@ -330,9 +330,6 @@ function extractPreviewLine(text: string): string {
 
 function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
   if (!pane) return false;
-  const sessionValue =
-    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
-  if (sessionValue) return false;
   const agentName = (
     (typeof pane.agent_session?.agent === 'string' && pane.agent_session.agent) ||
     (typeof pane.agent === 'string' && pane.agent) ||
@@ -341,8 +338,15 @@ function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
   )
     .trim()
     .toLowerCase();
+  // Always include visible text for Codex panes so in-place `/resume` switches (even across
+  // CWDs or when Herdr still reports the pre-resume agent_session) resolve accurately.
+  if (agentName.includes('codex')) {
+    return true;
+  }
+  const sessionValue =
+    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+  if (sessionValue) return false;
   if (
-    agentName.includes('codex') ||
     agentName.includes('copilot') ||
     agentName.includes('gemini') ||
     agentName === 'pi' ||

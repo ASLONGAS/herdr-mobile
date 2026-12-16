@@ -51,24 +51,26 @@ const TUI_PLACEHOLDER_PROMPT_RE =
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 
 const INTERACTIVE_HEADER_RE =
-  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|permissions|approval|approvals|agent|auth)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help(?:\s|$)|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b|^Do\s+you\s+want\s+to\b|^Would\s+you\s+like\s+to\b|^Allow\s+|^Confirm\b|^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool)\b/i;
+  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|permissions|approval|approvals|agent|auth)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help(?:\s|$)|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b|^Do\s+you\s+want\s+to\b|^Would\s+you\s+like\s+to\b|^Allow\s+|^Confirm\b|^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool)\b/i;
 
 const PERMISSION_CONFIRM_HEADER_RE =
   /^(?:Do\s+you\s+want\s+to|Would\s+you\s+like\s+to|Allow\s+|Confirm\b)/i;
 
 const INTERACTIVE_HINT_RE =
-  /\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|\b↑\/↓\b|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
+  /\benter\s+(?:to\s+)?(?:select|confirm|resume|fork|open|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|(?:^|\s)↑\/↓(?:\s|$)|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
 
 const EFFORT_SLIDER_RE =
   /(?:^[◐◑◒◓◉○●▌▍▎▏]\s+.*effort\b|←\s*[\/·]?\s*→|\bto\s+adjust\b.*\beffort\b|\beffort\b.*←\s*[\/·]?\s*→|[▌▍▎▏]{2,})/i;
 
+const PROGRESS_DIVIDER_RE = /^[─━═┄┅┈┉]{4,}\s*(\S.*?\S)\s*[─━═┄┅┈┉]*$/;
+
 const MORE_ITEMS_SCROLL_RE = /^(?:…|\.{3})\s*\+(\d+)\s+(\w+)/i;
 
 const INTERACTIVE_MENU_SIGNAL_RE =
-  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|permission|approval)\b|\benter\s+(?:to\s+)?(?:select|confirm|set\s+as\s+default)\b|\besc\/enter\b|\b↑\/↓\s+to\s+(?:navigate|select|move)\b|\b(?:press\s+)?esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|approval)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|\benter\s+(?:to\s+)?(?:select|confirm|resume|fork|open|set\s+as\s+default)\b|\besc\/enter\b|(?:^|\s)↑\/↓\s+(?:to\s+(?:navigate|select|move)|browse)\b|\b(?:press\s+)?esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
 const TERMINAL_STATUS_FOOTER_RE =
-  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|^~[/\\]\S*$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~[/\\]|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b/i;
+  /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|^~[/\\]\S*$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~(?:[/\\]|\s|$)|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b|^↓\s*Back\s+to\s+bottom\b|^Earlier\s+messages\s+available\b/i;
 
 const ASK_USER_TAB_STRIP_RE = /^(?:[←→]\s*)?[☐☑✓]\s+|\bSubmit\s+answers\b/i;
 const LOOKS_LIKE_UNNUMBERED_OPTION_RE =
@@ -117,13 +119,28 @@ const PROSE_OR_MARKDOWN_LINE_RE = /^(?:[-*•⏺]\s+|#{1,6}\s+)|[。；：，！
 
 function isInteractiveHintLine(line: string): boolean {
   const trimmed = line.trim();
-  if (!trimmed || trimmed.length > 120 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
+  if (!trimmed || trimmed.length > 160 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
   return INTERACTIVE_HINT_RE.test(trimmed);
+}
+
+function isEffortSliderLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!EFFORT_SLIDER_RE.test(trimmed)) return false;
+  // Multi-keybinding footer lines (e.g. "enter resume   esc exit   ←/→ change option")
+  // are navigation hints, not model reasoning-effort sliders.
+  if (
+    /\benter\s+(?:to\s+)?(?:select|confirm|resume|fork|open)\b/i.test(trimmed) &&
+    /\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b/i.test(trimmed) &&
+    !/\beffort\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isInteractiveMenuSignalLine(line: string): boolean {
   const trimmed = line.trim();
-  if (!trimmed || trimmed.length > 140 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
+  if (!trimmed || trimmed.length > 160 || PROSE_OR_MARKDOWN_LINE_RE.test(trimmed)) return false;
   return INTERACTIVE_MENU_SIGNAL_RE.test(trimmed);
 }
 
@@ -251,7 +268,10 @@ function parseInteractiveMenuItems(lines: string[]): {
       hasMoreModelsLine = true;
       continue;
     }
-    if (EFFORT_SLIDER_RE.test(line)) {
+    if (PROGRESS_DIVIDER_RE.test(line)) {
+      continue;
+    }
+    if (isEffortSliderLine(line)) {
       hasHint = true;
       continue;
     }
@@ -297,7 +317,8 @@ function parseInteractiveMenuItems(lines: string[]): {
     line === '↑' ||
     line === '↓' ||
     MORE_ITEMS_SCROLL_RE.test(line) ||
-    EFFORT_SLIDER_RE.test(line) ||
+    PROGRESS_DIVIDER_RE.test(line) ||
+    isEffortSliderLine(line) ||
     INTERACTIVE_HEADER_RE.test(line) ||
     isInteractiveHintLine(line) ||
     ASK_USER_TAB_STRIP_RE.test(line) ||
@@ -305,7 +326,7 @@ function parseInteractiveMenuItems(lines: string[]): {
     TUI_PLACEHOLDER_PROMPT_RE.test(line) ||
     TERMINAL_STATUS_FOOTER_RE.test(line) ||
     /^(?:[-*]\s+|#{1,6}\s+)/.test(line) ||
-    /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to filter|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
+    /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to (?:filter|search)|Updated\s+Branch|Updated\s+CWD|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
       line
     ) ||
     /^[•●⏺✻⎿└├⚠←]/.test(line);
@@ -467,7 +488,12 @@ function parseInteractiveMenuItems(lines: string[]): {
       items.push({ kind: 'header', text: parts.join(' ') });
       continue;
     }
-    if (EFFORT_SLIDER_RE.test(line)) {
+    const progressMatch = line.match(PROGRESS_DIVIDER_RE);
+    if (progressMatch) {
+      items.push({ kind: 'hint', text: progressMatch[1].trim() });
+      continue;
+    }
+    if (isEffortSliderLine(line)) {
       items.push({ kind: 'effort', text: line.replace(/\s{2,}/g, ' ') });
       continue;
     }
@@ -582,8 +608,12 @@ function sliceActivePanelFromRaw(
   const trimmedLines = stripTrailingStatusChrome(rawLines, brand);
   if (trimmedLines.length === 0) return [];
 
-  const windowStart = Math.max(0, trimmedLines.length - 65);
-  const windowLines = trimmedLines.slice(windowStart);
+  // Drop empty screen-padding lines before taking the trailing window so full-screen TUIs
+  // (like Codex `/resume` with 30+ blank padding rows between the session list and footer)
+  // never lose their top header/options or blind the footer-divider lookback!
+  const nonEmptyLines = trimmedLines.filter((l) => l.trim().length > 0);
+  const windowStart = Math.max(0, nonEmptyLines.length - 65);
+  const windowLines = nonEmptyLines.slice(windowStart);
 
   const hasSignalInWindow = windowLines.some((l) =>
     isInteractiveMenuSignalLine(
@@ -605,18 +635,23 @@ function sliceActivePanelFromRaw(
           ? below.some((l) => isInteractiveMenuSignalLine(l))
           : Boolean(activeSlashCommand))
       ) {
-        // Skip internal dividers inside a multi-section option dialog (e.g. Claude's AskUserQuestion
-        // divider between "3. Type something." and "4. Chat about this") so we don't chop off the
-        // question and earlier options above the divider!
-        if (hasSignalInWindow) {
+        // Skip internal/footer dividers inside a multi-section dialog or full-screen picker
+        // (e.g. Claude's AskUserQuestion divider between "3. Type something." and "4. Chat about this",
+        // or Codex `/resume`'s bottom progress divider "──── 4 / 13 · 100% ─" above keybinding hints)
+        // so we don't chop off the header and selectable options above the divider!
+        if (hasSignalInWindow || activeSlashCommand) {
           const firstBelowNum = below[0]?.match(/^(?:(?:❯|›|→|▸|►|●|↑|↓)\s+)?(\d+)\.\s+/);
           const belowStartsMidList =
             firstBelowNum !== null && Number.parseInt(firstBelowNum[1], 10) > 1;
           const belowHasCursor = below.some((l) => MENU_CURSOR_LINE_RE.test(l));
-          const recentAbove = windowLines.slice(Math.max(0, i - 24), i);
+          const recentAbove = windowLines.slice(Math.max(0, i - 40), i);
           const aboveHasOptionOrCursor = recentAbove.some((l) => {
             const unwrapped = l.replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '').trim();
-            return MENU_CURSOR_LINE_RE.test(unwrapped) || NUMBERED_OPTION_RE.test(unwrapped);
+            return (
+              MENU_CURSOR_LINE_RE.test(unwrapped) ||
+              NUMBERED_OPTION_RE.test(unwrapped) ||
+              INTERACTIVE_HEADER_RE.test(unwrapped)
+            );
           });
           if ((belowStartsMidList || !belowHasCursor) && aboveHasOptionOrCursor) {
             continue;
@@ -789,6 +824,8 @@ export function extractInteractiveCommandPanel(
     : lines.some((l) => ASK_USER_TAB_STRIP_RE.test(l)) ||
         (optionCount > 0 && items.some((it) => it.kind === 'header' && it.text.endsWith('?')))
       ? 'Choose an option'
+      : lines.some((l) => /^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|\benter\s+(?:to\s+)?resume\b/i.test(l))
+        ? '/resume'
       : lines.some((l) => /\bmodel\b/i.test(l))
         ? '/model'
         : lines.some((l) => /\bhelp\b/i.test(l))

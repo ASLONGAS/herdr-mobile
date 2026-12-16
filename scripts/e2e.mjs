@@ -3315,6 +3315,70 @@ async function runSuite12(browser) {
       'Completed assistant prose mentioning esc/enter must not trigger a phantom interactive panel',
     );
 
+    // 2h. Real Codex `/resume` full-screen picker with 30 blank padding rows, bottom progress
+    // divider ("──── 2 / 3 · 100% ─"), and multi-shortcut footer renders `/resume` title and ALL
+    // 3 clickable session rows (never chopped off by the bottom footer divider!)
+    const codexResumePicker = [
+      ' Resume a previous session',
+      '',
+      ' Filter:  Cwd  All    Status:  Active  Archived    Sort:  Updated  Created',
+      '',
+      ' Type to search',
+      '',
+      '    21m ago     Fix gateway catalog model check',
+      '  › 15d ago     Add streaming compression benchmarks',
+      '    30d ago     Refactor SSH tunnel reconnection',
+      ...Array.from({ length: 30 }, () => ''),
+      '────────────────────────────────────────────────────────────────────── 2 / 3 · 100% ─',
+      ' enter resume   ctrl+a archive   esc exit   ctrl+c exit   tab focus sort/filter   ←/→ change option',
+      ' ctrl+o comfortable view   ctrl+t transcript   ctrl+e expand   ↑/↓ browse',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: codexResumePicker, clean: codexResumePicker };
+    await panel.waitFor({ state: 'visible', timeout: 6000 });
+    await waitFor(
+      async () => {
+        const text = await panel.innerText();
+        const optCount = await panel.locator('[data-testid="interactive-menu-option"]').count();
+        const selCount = await panel
+          .locator('[data-testid="interactive-menu-option"][data-selected="true"]')
+          .count();
+        return (
+          text.includes('/resume') &&
+          text.includes('Resume a previous session') &&
+          text.includes('Fix gateway catalog model check') &&
+          text.includes('Add streaming compression benchmarks') &&
+          text.includes('Refactor SSH tunnel reconnection') &&
+          text.includes('2 / 3 · 100%') &&
+          optCount === 3 &&
+          selCount === 1
+        );
+      },
+      { label: 'Codex full-screen /resume picker renders all 3 sessions above blank-padded footer divider' },
+    );
+
+    // 2i. Codex scrollback banner ("↓ Back to bottom · esc" / "Earlier messages available.") above
+    // idle Codex prompt must NOT false-trigger an interactive panel!
+    const codexScrollbackIdle = [
+      '• Ran check_gateway.py',
+      '  └ Gateway ready on 4143. PID 24332',
+      '    + Show details',
+      '',
+      '                                ↓ Back to bottom · esc',
+      '',
+      '› Ask Codex to do anything',
+      '',
+      '  GPT-6.2-Sol high · ~ · Main [default]',
+      '  Earlier messages available.  enter/esc latest · ? shortcuts',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: codexScrollbackIdle, clean: codexScrollbackIdle };
+    await panel.waitFor({ state: 'hidden', timeout: 6000 });
+    await page.waitForTimeout(300);
+    assert.equal(
+      await page.locator('[data-testid="interactive-command-panel"]').count(),
+      0,
+      'Codex scrollback hint above idle prompt must not trigger a phantom interactive panel',
+    );
+
     // Reset p-menu to baseline so interactive panel is out of the way for composer tests
     mainClient.paneContent['p-menu'] = { ansi: baselineMenuClean, clean: baselineMenuClean };
     await panel.waitFor({ state: 'hidden', timeout: 6000 });

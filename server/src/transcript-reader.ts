@@ -56,6 +56,7 @@ const MAX_THINKING_CHARS = 1200;
 const MAX_PREVIEW_CHARS = 120;
 const MAX_CONTINUED_IN_HOPS = 5;
 const MAX_TAIL_READ_BYTES = 3 * 1024 * 1024;
+const MAX_CODEX_EXPANDED_TAIL_READ_BYTES = 16 * 1024 * 1024;
 const MAX_PI_TAIL_READ_BYTES = 6 * 1024 * 1024;
 const MAX_INCREMENTAL_DELTA_BYTES = 512 * 1024;
 const MAX_INCREMENTAL_RETAINED_MESSAGES = MAX_MESSAGES + 32;
@@ -172,7 +173,9 @@ const remoteTranscriptInFlight = new Map<string, Promise<ChatTranscript | null>>
 const TITLE_LOOKUP_TTL_MS = 3000;
 const REMOTE_TRANSCRIPT_TTL_MS = 4000;
 const CWD_FALLBACK_MAX_AGE_MS = 12 * 3600 * 1000;
-const MAX_CODEX_CWD_CANDIDATES = 35;
+const MAX_CODEX_SCAN_FILES = 2000;
+const MAX_CODEX_CWD_VISIBLE_MATCH_CANDIDATES = 12;
+const MAX_CODEX_GLOBAL_VISIBLE_MATCH_CANDIDATES = 25;
 const MAX_COPILOT_CWD_CANDIDATES = 20;
 const MAX_VISIBLE_MATCH_CANDIDATES = 5;
 
@@ -709,6 +712,7 @@ function isClaudeSkippedCommandText(raw: string): boolean {
 const CODEX_WRAPPER_PREFIXES = [
   '# AGENTS.md instructions',
   '<environment_context>',
+  '<codex_internal_context',
   '<INSTRUCTIONS>',
   '<permissions instructions>',
   '<skills_instructions>',
@@ -729,6 +733,36 @@ function isCodexSystemWrapper(text: string): boolean {
     }
   }
   return false;
+}
+
+function formatCodexUserText(text: string): string {
+  const trimmed = text.trim();
+  const replyMatch =
+    /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/i.exec(
+      trimmed,
+    );
+  if (replyMatch) {
+    try {
+      const parsed = JSON.parse(replyMatch[1]) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const formatted = parsed
+          .map((item) => {
+            if (!item || typeof item !== 'object') return null;
+            const rec = item as Record<string, unknown>;
+            const answer = typeof rec.answer === 'string' ? rec.answer.trim() : '';
+            if (!answer) return null;
+            return answer;
+          })
+          .filter((x): x is string => Boolean(x));
+        if (formatted.length > 0) {
+          return formatted.join('\n');
+        }
+      }
+    } catch {
+      // Fall through to raw text if malformed
+    }
+  }
+  return trimmed;
 }
 
 const TRAILING_CITATION_DELIMS_RE = /\s*[”’」』】【\]]{2,}$/;
@@ -1365,9 +1399,38 @@ function createCodexParseState(): CodexParseState {
   };
 }
 
+function shouldFastSkipCodexJsonlLine(line: string): boolean {
+  // Never fast-skip user/assistant messages or errors even if message text contains JSON snippets
+  if (line.includes('"type":"message"') || line.includes('"type": "message"')) {
+    return false;
+  }
+  if (
+    line.includes('"type":"token_usage_record"') ||
+    line.includes('"type":"world_state"') ||
+    line.includes('"type":"session_meta"') ||
+    line.includes('"payload":{"type":"token_count"') ||
+    line.includes('"payload":{"type":"item_completed"') ||
+    line.includes('"payload":{"type":"thread_settings_applied"') ||
+    line.includes('"payload":{"type":"additional_tools"') ||
+    line.includes('"payload":{"type":"agent_message"')
+  ) {
+    return true;
+  }
+  // Codex reasoning items carry huge base64 encrypted_content blobs (~63% of rollout files)
+  // while usually having empty summary:[]. Skip JSON.parse when there is no readable summary.
+  if (
+    line.includes('"payload":{"type":"reasoning"') &&
+    (line.includes('"summary":[]') || !line.includes('"summary":'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
   const line = rawLine.trim();
   if (!line) return;
+  if (shouldFastSkipCodexJsonlLine(line)) return;
 
   let entry: Record<string, unknown>;
   try {
@@ -1447,7 +1510,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
       const content = payload.content;
       if (typeof content === 'string') {
         if (!isCodexSystemWrapper(content)) {
-          parts.push(content.trim());
+          parts.push(formatCodexUserText(content));
         }
       } else if (Array.isArray(content)) {
         for (const block of content) {
@@ -1458,7 +1521,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
             typeof rec.text === 'string' &&
             !isCodexSystemWrapper(rec.text)
           ) {
-            parts.push(rec.text.trim());
+            parts.push(formatCodexUserText(rec.text));
           }
         }
       }
@@ -2308,43 +2371,121 @@ async function readCopilotSessionCwd(filePath: string, stat: fs.Stats): Promise<
   return cwd;
 }
 
+function normalizeVisibleMatchText(raw: string): string {
+  return raw
+    .replace(/[‐-―−]/g, '-')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function extractCodexStatusBarCwd(visibleText?: string): string | null {
+  if (!visibleText) return null;
+  const lines = visibleText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const start = Math.max(0, lines.length - 14);
+  for (let i = lines.length - 1; i >= start; i--) {
+    const line = lines[i];
+    if (!line.includes('·')) continue;
+    const segments = line.split('·').map((s) => s.trim()).filter(Boolean);
+    if (segments.length < 2) continue;
+    for (let s = 1; s < segments.length; s++) {
+      const seg = segments[s];
+      if (
+        seg === '~' ||
+        /^~[/\\]/.test(seg) ||
+        /^[A-Za-z]:[/\\]/.test(seg) ||
+        (/^\/[^/\s]/.test(seg) && !/^\/(?:model|resume|help|compact|clear|status|diff|review)\b/i.test(seg))
+      ) {
+        if (seg === '~') {
+          return os.homedir();
+        }
+        if (seg.startsWith('~/') || seg.startsWith('~\\')) {
+          return path.join(os.homedir(), seg.slice(2));
+        }
+        return seg;
+      }
+    }
+  }
+  return null;
+}
+
 function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: string): boolean {
   if (!visibleText || transcript.messages.length === 0) return false;
-  const normVisible = visibleText.replace(/\s+/g, ' ').toLowerCase();
+  const normVisible = normalizeVisibleMatchText(visibleText);
   const promptLines = visibleText
     .split(/\r?\n/)
     .map((l) => {
       const m = /^\s*[›❯>]\s+(.+)$/.exec(l);
-      return m ? m[1].replace(/\s+/g, ' ').trim().toLowerCase() : null;
+      return m ? normalizeVisibleMatchText(m[1]) : null;
     })
     .filter((x): x is string => Boolean(x));
 
-  const recent = transcript.messages.slice(-10);
+  const recent = transcript.messages.slice(-15);
   for (let i = recent.length - 1; i >= 0; i--) {
     const msg = recent[i];
-    if (!msg.text) continue;
-    if (msg.role === 'user') {
-      const firstLine = msg.text.split(/\r?\n/)[0]?.replace(/\s+/g, ' ').trim().toLowerCase() ?? '';
-      if (!firstLine) continue;
-      const snippet = firstLine.slice(0, 60);
-      if (snippet.length >= 8 && normVisible.includes(snippet)) {
-        return true;
+    if (msg.text) {
+      if (msg.role === 'user') {
+        const textLines = msg.text
+          .split(/\r?\n/)
+          .map((l) => normalizeVisibleMatchText(l))
+          .filter(Boolean)
+          .slice(0, 4);
+        for (const line of textLines) {
+          const snippet = line.slice(0, 60);
+          if (snippet.length >= 8 && normVisible.includes(snippet)) {
+            return true;
+          }
+          if (
+            promptLines.some(
+              (pl) =>
+                pl === snippet ||
+                (snippet.length >= 4 && pl.startsWith(snippet)) ||
+                (pl.length >= 4 && snippet.startsWith(pl)),
+            )
+          ) {
+            return true;
+          }
+        }
+      } else {
+        const cleaned = normalizeVisibleMatchText(stripMarkdownForPreview(msg.text));
+        const headSnippet = cleaned.slice(0, 60);
+        if (headSnippet.length >= 8 && normVisible.includes(headSnippet)) {
+          return true;
+        }
+        // Also check individual paragraphs/lines in case the top of a long reply scrolled off-screen
+        const msgLines = msg.text
+          .split(/\r?\n/)
+          .map((l) => normalizeVisibleMatchText(stripMarkdownForPreview(l)))
+          .filter((l) => l.length >= 10)
+          .slice(0, 5);
+        for (const ml of msgLines) {
+          if (normVisible.includes(ml.slice(0, 50))) {
+            return true;
+          }
+        }
       }
-      if (
-        promptLines.some(
-          (pl) =>
-            pl === snippet ||
-            (snippet.length >= 4 && pl.startsWith(snippet)) ||
-            (pl.length >= 4 && snippet.startsWith(pl)),
-        )
-      ) {
-        return true;
-      }
-    } else {
-      const cleaned = stripMarkdownForPreview(msg.text).toLowerCase();
-      const snippet = cleaned.slice(0, 60);
-      if (snippet.length >= 8 && normVisible.includes(snippet)) {
-        return true;
+    }
+    // Check recent tool outputs (e.g., when a tool-heavy Codex turn fills the visible viewport)
+    if (msg.tools && msg.tools.length > 0) {
+      const recentTools = msg.tools.slice(-3);
+      for (let t = recentTools.length - 1; t >= 0; t--) {
+        const output = recentTools[t].output;
+        if (!output) continue;
+        const outLines = output
+          .split(/\r?\n/)
+          .map((l) => normalizeVisibleMatchText(l))
+          .filter((l) => l.length >= 14 && !/^(?:exit code|process exited|command exited|\{|\}|\[|\])$/i.test(l))
+          .slice(0, 3);
+        for (const ol of outLines) {
+          if (normVisible.includes(ol.slice(0, 55))) {
+            return true;
+          }
+        }
       }
     }
   }
@@ -2450,9 +2591,33 @@ async function readOrParseCodexFile(
     return null;
   }
 
-  const state = createCodexParseState();
+  let state = createCodexParseState();
   for (const line of raw.split(/\r?\n/)) {
     applyCodexJsonlLine(state, line);
+  }
+  // Codex rollout JSONL files can be ~60% encrypted reasoning blobs; if a 3 MB tail read
+  // truncated earlier history and yielded fewer than MAX_MESSAGES visible messages, expand
+  // once to 16 MB so long/resumed sessions show their full recent conversation.
+  if (
+    truncatedHead &&
+    stat.size > MAX_TAIL_READ_BYTES &&
+    state.messages.filter(isVisibleChatMessage).length < MAX_MESSAGES
+  ) {
+    try {
+      const expanded = await readTailUtf8(
+        filePath,
+        stat.size,
+        MAX_CODEX_EXPANDED_TAIL_READ_BYTES,
+      );
+      raw = expanded.text;
+      truncatedHead = expanded.truncatedHead;
+      state = createCodexParseState();
+      for (const line of raw.split(/\r?\n/)) {
+        applyCodexJsonlLine(state, line);
+      }
+    } catch {
+      // Keep the 3 MB parse result if expanded read fails
+    }
   }
   pruneLinearParseState(state);
 
@@ -2529,33 +2694,39 @@ export async function findCodexSessionFileByCwd(
   cwd: string,
   codexSessionsDir: string,
   visibleText?: string,
+  opts?: { requireVisibleMatch?: boolean },
 ): Promise<string | null> {
   const targetCwd = normalizeFsPath(cwd);
-  if (!targetCwd) return null;
+  const statusBarCwdRaw = extractCodexStatusBarCwd(visibleText);
+  const statusBarCwd = statusBarCwdRaw ? normalizeFsPath(statusBarCwdRaw) : '';
+  if (!targetCwd && !statusBarCwd && !(visibleText && visibleText.trim())) return null;
 
   if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
     return null;
   }
 
+  // Scan across all date directories (up to MAX_CODEX_SCAN_FILES) BEFORE sorting by mtimeMs so
+  // sessions created weeks/months ago and just resumed via `/resume` rise to the top!
   const collected: Array<{ fullPath: string; stat: fs.Stats }> = [];
-  await collectRecentCodexFiles(codexSessionsDir, collected, MAX_CODEX_CWD_CANDIDATES);
+  await collectRecentCodexFiles(codexSessionsDir, collected, MAX_CODEX_SCAN_FILES);
   if (collected.length === 0) return null;
 
   collected.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
 
-  const matching: Array<{ fullPath: string; stat: fs.Stats }> = [];
-  for (const cand of collected) {
-    const metaCwd = await readCodexSessionCwd(cand.fullPath, cand.stat);
-    if (metaCwd && normalizeFsPath(metaCwd) === targetCwd) {
-      matching.push(cand);
-    }
-  }
+  const hasVisibleText = Boolean(visibleText && visibleText.trim());
+  const triedForVisible = new Set<string>();
 
-  if (matching.length === 0) return null;
-
-  if (visibleText && visibleText.trim()) {
-    const top = matching.slice(0, MAX_VISIBLE_MATCH_CANDIDATES);
-    for (const cand of top) {
+  const matchVisibleFromList = async (
+    list: Array<{ fullPath: string; stat: fs.Stats }>,
+    limit: number,
+  ): Promise<string | null> => {
+    if (!hasVisibleText || !visibleText) return null;
+    let checked = 0;
+    for (const cand of list) {
+      if (checked >= limit) break;
+      if (triedForVisible.has(cand.fullPath)) continue;
+      triedForVisible.add(cand.fullPath);
+      checked++;
       const transcript = await readOrParseCodexFile(
         cand.fullPath,
         path.basename(cand.fullPath, '.jsonl'),
@@ -2564,10 +2735,72 @@ export async function findCodexSessionFileByCwd(
         return cand.fullPath;
       }
     }
+    return null;
+  };
+
+  // Partition candidates by preferred CWDs (status bar CWD first because `/resume` updates it
+  // immediately even when the outer shell pane.cwd stayed at the launch directory).
+  const statusBarMatching: Array<{ fullPath: string; stat: fs.Stats }> = [];
+  const paneCwdMatching: Array<{ fullPath: string; stat: fs.Stats }> = [];
+  for (const cand of collected) {
+    const metaCwd = await readCodexSessionCwd(cand.fullPath, cand.stat);
+    if (!metaCwd) continue;
+    const normMeta = normalizeFsPath(metaCwd);
+    if (statusBarCwd && normMeta === statusBarCwd) {
+      statusBarMatching.push(cand);
+    }
+    if (targetCwd && normMeta === targetCwd) {
+      paneCwdMatching.push(cand);
+    }
   }
 
-  const newest = matching[0];
-  if (Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+  // Tier 1: Exact visibleText match within status-bar CWD, then pane.cwd
+  if (hasVisibleText) {
+    if (statusBarMatching.length > 0) {
+      const hit = await matchVisibleFromList(
+        statusBarMatching,
+        MAX_CODEX_CWD_VISIBLE_MATCH_CANDIDATES,
+      );
+      if (hit) return hit;
+    }
+    if (paneCwdMatching.length > 0 && targetCwd !== statusBarCwd) {
+      const hit = await matchVisibleFromList(
+        paneCwdMatching,
+        MAX_CODEX_CWD_VISIBLE_MATCH_CANDIDATES,
+      );
+      if (hit) return hit;
+    }
+    // Tier 2: Cross-CWD `/resume` match across the most recently updated Codex sessions globally
+    const globalHit = await matchVisibleFromList(
+      collected,
+      MAX_CODEX_GLOBAL_VISIBLE_MATCH_CANDIDATES,
+    );
+    if (globalHit) return globalHit;
+  }
+
+  if (opts?.requireVisibleMatch) {
+    return null;
+  }
+
+  // Tier 3: Fresh mtime fallback — prefer statusBarCwd when Codex's status bar indicates a
+  // cross-CWD resumed session, and never fall back to a stale pane.cwd file when statusBarCwd
+  // explicitly points to a different directory.
+  if (statusBarCwd && statusBarCwd !== targetCwd) {
+    const newestStatusBar = statusBarMatching[0];
+    if (newestStatusBar && Date.now() - newestStatusBar.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+      const transcript = await readOrParseCodexFile(
+        newestStatusBar.fullPath,
+        path.basename(newestStatusBar.fullPath, '.jsonl'),
+      );
+      if (transcript && transcript.messages.length >= 1) {
+        return newestStatusBar.fullPath;
+      }
+    }
+    return null;
+  }
+
+  const newest = paneCwdMatching[0];
+  if (newest && Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
     const transcript = await readOrParseCodexFile(
       newest.fullPath,
       path.basename(newest.fullPath, '.jsonl'),
@@ -4005,10 +4238,36 @@ const transcriptAdapters: TranscriptAdapter[] = [
       const agentSession = pane.agent_session;
       const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
       if (value) {
-        return readCodexTranscript(value, agentSession?.kind, opts);
+        const bySession = await readCodexTranscript(value, agentSession?.kind, opts);
+        // If the user ran `/resume` inside Codex, Herdr's cached `agent_session` may still point
+        // to the original session while the live terminal shows the resumed session. Prefer a
+        // strictly visibleText-matched session when the cached session no longer matches screen.
+        if (
+          opts?.visibleText &&
+          opts.visibleText.trim() &&
+          !isFreshCodexScreen(opts.visibleText) &&
+          (!bySession || !transcriptMatchesVisibleText(bySession, opts.visibleText))
+        ) {
+          const codexSessionsDir =
+            opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+          const resumedPath = await findCodexSessionFileByCwd(
+            pane.cwd ?? '',
+            codexSessionsDir,
+            opts.visibleText,
+            { requireVisibleMatch: true },
+          );
+          if (resumedPath) {
+            const resumed = await readOrParseCodexFile(
+              resumedPath,
+              path.basename(resumedPath, '.jsonl'),
+            );
+            if (resumed) return resumed;
+          }
+        }
+        if (bySession) return bySession;
       }
-      if (pane.cwd) {
-        return readCodexTranscriptByCwd(pane.cwd, opts);
+      if (pane.cwd || (opts?.visibleText && opts.visibleText.trim())) {
+        return readCodexTranscriptByCwd(pane.cwd ?? '', opts);
       }
       return null;
     },

@@ -44,6 +44,7 @@ import {
   clearTranscriptCaches,
   encodeClaudeProjectDir,
   encodePiSessionDir,
+  extractCodexStatusBarCwd,
   hasTranscriptAdapterFor,
   isFreshGeminiScreen,
   isFreshOpenCodeScreen,
@@ -5728,6 +5729,312 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
         afterRewrite.updatedAt,
       ).transcript;
       assert.deepEqual(afterRewrite, expectedRewritten);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex /resume cross-CWD, old date folders, stale agent_session, and adaptive >3MB tail reads', () => {
+  it('resolves a cross-CWD /resume Codex session from an older date folder beyond 35 newer sessions and matches Unicode hyphens & status-bar CWD', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-resume-'));
+    const codexSessionsDir = path.join(tmpRoot, 'sessions');
+    const launchCwd = path.join(tmpRoot, 'workspace-bridge');
+    const resumedCwd = os.homedir();
+
+    try {
+      // 1. Create 42 newer decoy sessions in 2026/12/16 (more than the old 35-file cutoff!)
+      const newerDir = path.join(codexSessionsDir, '2026', '12', '16');
+      await fs.promises.mkdir(newerDir, { recursive: true });
+      const baseTimeMs = Date.now() - 3 * 3600 * 1000;
+      for (let i = 0; i < 42; i++) {
+        const isLaunchCwdDecoy = i === 41;
+        const decoyPath = path.join(
+          newerDir,
+          `rollout-2026-12-16T10-${String(i).padStart(2, '0')}-00-decoy-${i}.jsonl`,
+        );
+        const decoyCwd = isLaunchCwdDecoy ? launchCwd : path.join(tmpRoot, `other-${i}`);
+        const lines = [
+          JSON.stringify({
+            timestamp: '2026-12-16T02:00:00.000Z',
+            type: 'session_meta',
+            payload: { id: `decoy-${i}`, cwd: decoyCwd },
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-16T02:00:01.000Z',
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: isLaunchCwdDecoy ? 'hi' : `prompt ${i}` }],
+            },
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-16T02:00:02.000Z',
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              content: [
+                {
+                  type: 'output_text',
+                  text: isLaunchCwdDecoy ? 'Hi. What would you like help with?' : `reply ${i}`,
+                },
+              ],
+            },
+          }),
+        ].join('\n');
+        await fs.promises.writeFile(decoyPath, lines + '\n', 'utf8');
+        const ts = new Date(baseTimeMs + i * 1000);
+        await fs.promises.utimes(decoyPath, ts, ts);
+      }
+
+      // 2. Create the actual resumed session in an OLDER date folder (2026/10/30) with a DIFFERENT cwd (`~`),
+      //    but whose mtime was just updated when the user continued it via `/resume`!
+      const olderDir = path.join(codexSessionsDir, '2026', '10', '30');
+      await fs.promises.mkdir(olderDir, { recursive: true });
+      const resumedFile = path.join(
+        olderDir,
+        'rollout-2026-10-30T15-06-49-resumed-real-session.jsonl',
+      );
+      const resumedContent = [
+        JSON.stringify({
+          timestamp: '2026-10-30T07:06:49.000Z',
+          type: 'session_meta',
+          payload: { id: 'resumed-real-session', cwd: resumedCwd },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T14:43:57.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Check whether GPT-6.3-Preview is available' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T14:44:20.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            call_id: 'call-gw',
+            name: 'exec',
+            input: 'python check_gateway.py',
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T14:44:21.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: 'call-gw',
+            output: 'Gateway ready on 4143. PID 24332\nSix catalog cases passed.',
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T14:45:23.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [
+              {
+                type: 'output_text',
+                // Non-breaking hyphen U+2011 vs ASCII '-'
+                text: 'Model **GPT‑6.3 Preview** is now enabled and verified.\n\nSelect **GPT‑6.3 Preview** in `/model`.',
+              },
+            ],
+          },
+        }),
+      ].join('\n');
+      await fs.promises.writeFile(resumedFile, resumedContent + '\n', 'utf8');
+      const nowDate = new Date();
+      await fs.promises.utimes(resumedFile, nowDate, nowDate);
+
+      // Verify extractCodexStatusBarCwd handles `~` and Windows/POSIX paths
+      const visibleText = [
+        '• Model GPT-6.3 Preview is now enabled and verified.',
+        '  Select GPT-6.3 Preview in /model.',
+        '  Worked for 1m 26s • 10:45 PM',
+        '',
+        '› Ask Codex to do anything',
+        '  GPT-6.2-Sol high · ~ · Main [default]',
+        '  ← for agents · ? for shortcuts',
+      ].join('\n');
+      assert.equal(extractCodexStatusBarCwd(visibleText), resumedCwd);
+
+      // Case A: Pane has no agent_session and pane.cwd is the old launch directory (`workspace-bridge`)
+      const paneWithoutSession = {
+        pane_id: 'w1:pK',
+        agent: 'codex',
+        cwd: launchCwd,
+      };
+      const resolvedA = await readPaneTranscript(paneWithoutSession, {
+        codexSessionsDir,
+        visibleText,
+      });
+      assert.ok(resolvedA);
+      assert.equal(resolvedA.sessionId, 'rollout-2026-10-30T15-06-49-resumed-real-session');
+      assert.equal(resolvedA.messages.length, 2);
+      assert.match(resolvedA.lastPreview, /GPT.6\.3 Preview/);
+
+      // Case B: Pane is scrolled into tool output only (no assistant prose visible) -> still matches via tool output!
+      const toolOnlyVisible = [
+        '• Ran check_gateway.py',
+        '  └ Gateway ready on 4143. PID 24332',
+        '    + Show details',
+        '  ↓ Back to bottom · esc',
+        '› Ask Codex to do anything',
+        '  GPT-6.2-Sol high · ~ · Main [default]',
+      ].join('\n');
+      const resolvedB = await readPaneTranscript(paneWithoutSession, {
+        codexSessionsDir,
+        visibleText: toolOnlyVisible,
+      });
+      assert.ok(resolvedB);
+      assert.equal(resolvedB.sessionId, 'rollout-2026-10-30T15-06-49-resumed-real-session');
+
+      // Case C: Herdr still reports stale pre-resume `agent_session` pointing to the old `decoy-41` ("hi") session!
+      const paneWithStaleSession = {
+        pane_id: 'w1:pK',
+        agent: 'codex',
+        cwd: launchCwd,
+        agent_session: { agent: 'codex', kind: 'id', value: 'decoy-41' },
+      };
+      const resolvedC = await readPaneTranscript(paneWithStaleSession, {
+        codexSessionsDir,
+        visibleText,
+      });
+      assert.ok(resolvedC);
+      assert.equal(resolvedC.sessionId, 'rollout-2026-10-30T15-06-49-resumed-real-session');
+      assert.match(resolvedC.lastPreview, /GPT.6\.3 Preview/);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('expands Codex tail window past 3MB encrypted reasoning blobs, skips codex_internal_context, and formats question replies', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-expand-'));
+    const codexSessionsDir = path.join(tmpRoot, 'sessions');
+    const dayDir = path.join(codexSessionsDir, '2026', '12', '16');
+    await fs.promises.mkdir(dayDir, { recursive: true });
+
+    try {
+      const sessionId = 'codex-big-reasoning-sess';
+      const filePath = path.join(dayDir, `rollout-2026-12-16T12-00-00-${sessionId}.jsonl`);
+      const lines: string[] = [
+        JSON.stringify({
+          timestamp: '2026-12-16T04:00:00.000Z',
+          type: 'session_meta',
+          payload: { id: sessionId, cwd: tmpRoot },
+        }),
+        // Earlier conversation turn BEFORE >3.5 MB of encrypted reasoning blobs
+        JSON.stringify({
+          timestamp: '2026-12-16T04:01:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'EARLIER_TURN_BEFORE_3MB_BLOBS' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T04:01:05.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'EARLIER_ASSISTANT_REPLY_RECOVERED' }],
+          },
+        }),
+        // Internal daemon recovery wrapper -> must be filtered out
+        JSON.stringify({
+          timestamp: '2026-12-16T04:02:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: '<codex_internal_context source="daemon_recovery">\nThe server restarted.\n</codex_internal_context>',
+              },
+            ],
+          },
+        }),
+        // Question reply wrapper -> formatted cleanly to the user answer
+        JSON.stringify({
+          timestamp: '2026-12-16T04:03:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: '<send_user_message_question_reply>\n[{"answer":"Use option B","question":"Which mode?"}]\n</send_user_message_question_reply>',
+              },
+            ],
+          },
+        }),
+      ];
+
+      // Add ~3.6 MB of empty-summary encrypted reasoning blobs (mirroring real Codex rollouts)
+      const encryptedBlob = 'A'.repeat(48 * 1024);
+      for (let i = 0; i < 76; i++) {
+        lines.push(
+          JSON.stringify({
+            timestamp: '2026-12-16T04:05:00.000Z',
+            type: 'response_item',
+            payload: {
+              type: 'reasoning',
+              summary: [],
+              encrypted_content: encryptedBlob,
+            },
+          }),
+        );
+      }
+
+      lines.push(
+        JSON.stringify({
+          timestamp: '2026-12-16T04:10:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Latest question after reasoning blobs' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-16T04:10:05.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Latest answer after reasoning blobs' }],
+          },
+        }),
+      );
+
+      const content = lines.join('\n') + '\n';
+      assert.ok(Buffer.byteLength(content, 'utf8') > 3.5 * 1024 * 1024);
+      await fs.promises.writeFile(filePath, content, 'utf8');
+
+      const tr = await readCodexTranscript(sessionId, 'id', { codexSessionsDir });
+      assert.ok(tr);
+      // Must recover earlier turns beyond the initial 3 MB tail via the adaptive 16 MB expansion!
+      assert.equal(tr.messages.length, 5);
+      assert.equal(tr.messages[0].text, 'EARLIER_TURN_BEFORE_3MB_BLOBS');
+      assert.equal(tr.messages[1].text, 'EARLIER_ASSISTANT_REPLY_RECOVERED');
+      assert.equal(tr.messages[2].text, 'Use option B');
+      assert.equal(tr.messages[3].text, 'Latest question after reasoning blobs');
+      assert.equal(tr.messages[4].text, 'Latest answer after reasoning blobs');
+      // Must NOT leak <codex_internal_context>
+      assert.ok(!tr.messages.some((m) => m.text.includes('codex_internal_context')));
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
