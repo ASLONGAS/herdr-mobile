@@ -269,6 +269,7 @@ export interface CreateSessionResponse {
 }
 
 export interface PaneOutput {
+  machineId?: string;
   paneId: string;
   ansi: string;
   clean: string;
@@ -303,8 +304,11 @@ export type HerdrServerMessage =
       type: 'pane_output';
       machineId?: string;
       paneId: string;
-      ansi: string;
-      clean: string;
+      ansi?: string;
+      clean?: string;
+      ansiUnchanged?: boolean;
+      cleanUnchanged?: boolean;
+      chatUnchanged?: boolean;
       revision: number;
       ts: number;
       inlineImages?: InlineImage[];

@@ -276,16 +276,32 @@ export function useHerdrSocket(
           if (msgMachineId !== activeMachineIdRef.current) return;
           setPaneOutputs((prev) => {
             const current = prev[msg.paneId];
+            const canReusePrev =
+              Boolean(current) &&
+              (current.machineId ?? 'local') === msgMachineId &&
+              current.paneId === msg.paneId;
+            const nextAnsi =
+              canReusePrev && msg.ansiUnchanged && msg.ansi === undefined
+                ? current.ansi
+                : (msg.ansi ?? '');
+            const nextClean =
+              canReusePrev && msg.cleanUnchanged && msg.clean === undefined
+                ? current.clean
+                : (msg.clean ?? '');
+            const nextChat =
+              canReusePrev && msg.chatUnchanged && msg.chat === undefined
+                ? (current.chat ?? null)
+                : (msg.chat ?? null);
             const prevInline = current?.inlineImages ?? [];
             const nextInline = msg.inlineImages ?? [];
             const sameInline =
               prevInline.length === nextInline.length &&
               prevInline.every((img, idx) => img.id === nextInline[idx]?.id);
-            const nextChat = msg.chat ?? null;
             if (
               current &&
               current.revision === msg.revision &&
-              current.ansi === msg.ansi &&
+              current.ansi === nextAnsi &&
+              current.clean === nextClean &&
               sameInline &&
               isSameChat(current.chat, nextChat)
             ) {
@@ -294,9 +310,10 @@ export function useHerdrSocket(
             return {
               ...prev,
               [msg.paneId]: {
+                machineId: msgMachineId,
                 paneId: msg.paneId,
-                ansi: msg.ansi,
-                clean: msg.clean,
+                ansi: nextAnsi,
+                clean: nextClean,
                 revision: msg.revision,
                 ts: msg.ts,
                 inlineImages: msg.inlineImages,

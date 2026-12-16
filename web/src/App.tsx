@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   ChevronLeft,
@@ -41,8 +41,7 @@ import {
 } from './utils/format';
 import { SessionList } from './components/SessionList';
 import { CleanReaderView, type ActiveSlashCommand } from './components/CleanReaderView';
-import { PaneTerminalView } from './components/PaneTerminalView';
-import { RawTuiView, type RawTuiHandle } from './components/RawTuiView';
+import type { RawTuiHandle } from './components/RawTuiView';
 import { MobileComposer, type MobileComposerHandle } from './components/MobileComposer';
 import { TunnelModal } from './components/TunnelModal';
 import { NewSessionModal } from './components/NewSessionModal';
@@ -50,6 +49,13 @@ import { NotificationsModal } from './components/NotificationsModal';
 import { AuthGate } from './components/AuthGate';
 import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { ImageLightbox } from './components/ImageLightbox';
+
+const PaneTerminalView = lazy(() =>
+  import('./components/PaneTerminalView').then((m) => ({ default: m.PaneTerminalView }))
+);
+const RawTuiView = lazy(() =>
+  import('./components/RawTuiView').then((m) => ({ default: m.RawTuiView }))
+);
 
 interface ToastState {
   message: string;
@@ -1281,14 +1287,22 @@ export function App() {
         {/* Active View Content */}
         <div className="relative min-h-0 flex-1 overflow-hidden">
           {viewMode === 'tui' ? (
-            <RawTuiView
-              ref={rawTuiRef}
-              fontSize={fontSize}
-              ptyAvailable={ptyAvailable}
-              machineId={activeMachineId}
-              machineLabel={activeMachineLabel}
-              onMobileTap={handleMobileTerminalTap}
-            />
+            <Suspense
+              fallback={
+                <div className="flex h-full w-full flex-1 items-center justify-center bg-[#09090b] text-xs text-zinc-500">
+                  Loading terminal…
+                </div>
+              }
+            >
+              <RawTuiView
+                ref={rawTuiRef}
+                fontSize={fontSize}
+                ptyAvailable={ptyAvailable}
+                machineId={activeMachineId}
+                machineLabel={activeMachineLabel}
+                onMobileTap={handleMobileTerminalTap}
+              />
+            </Suspense>
           ) : activePane ? (
             viewMode === 'clean' ? (
               <CleanReaderView
@@ -1310,17 +1324,25 @@ export function App() {
                 onSwitchToTerm={() => setViewMode('terminal')}
               />
             ) : (
-              <PaneTerminalView
-                paneId={activePane.pane_id}
-                ansi={activeOutput?.ansi ?? ''}
-                revision={activeOutput?.revision ?? 0}
-                fontSize={fontSize}
-                detectedImages={detectedImages}
-                onOpenImage={handleOpenImage}
-                onSendKeys={(keys) => void handleSendKeys(keys)}
-                onSendText={(text) => void handleSendText(text)}
-                onMobileTap={handleMobileTerminalTap}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-full w-full flex-1 items-center justify-center bg-[#09090b] text-xs text-zinc-500">
+                    Loading terminal…
+                  </div>
+                }
+              >
+                <PaneTerminalView
+                  paneId={activePane.pane_id}
+                  ansi={activeOutput?.ansi ?? ''}
+                  revision={activeOutput?.revision ?? 0}
+                  fontSize={fontSize}
+                  detectedImages={detectedImages}
+                  onOpenImage={handleOpenImage}
+                  onSendKeys={(keys) => void handleSendKeys(keys)}
+                  onSendText={(text) => void handleSendText(text)}
+                  onMobileTap={handleMobileTerminalTap}
+                />
+              </Suspense>
             )
           ) : pendingLaunchedTheme ? (
             <div className="flex h-full flex-col items-center justify-center px-6 pt-[calc(var(--safe-top-effective,0px)+3rem)] text-center">

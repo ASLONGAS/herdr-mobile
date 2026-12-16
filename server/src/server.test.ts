@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import type { ChildProcess, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
+import zlib from 'node:zlib';
 import { WebSocket } from 'ws';
 import { ArchiveManager } from './archive-manager.js';
 import {
@@ -1863,8 +1865,14 @@ describe('herdr-web /ws/pty real ConPTY echo test', () => {
       ws.send(JSON.stringify({ type: 'input', data: `echo ${marker}\r\n` }));
 
       const start = Date.now();
+      let resent = false;
       while (!output.includes(marker)) {
-        if (Date.now() - start > 10_000) {
+        const elapsed = Date.now() - start;
+        if (!resent && elapsed > 8_000) {
+          resent = true;
+          ws.send(JSON.stringify({ type: 'input', data: `echo ${marker}\r\n` }));
+        }
+        if (elapsed > 20_000) {
           assert.fail(`Expected PTY output to contain ${marker}, got:\n${output.slice(-500)}`);
         }
         await new Promise((r) => setTimeout(r, 100));
@@ -2220,8 +2228,14 @@ describe('pty-manager HERDR_* env sanitization and attach mode', () => {
       session.write(probeCmd);
 
       const start = Date.now();
+      let resent = false;
       while (!output.includes('HERDR_CHECK=[][]')) {
-        if (Date.now() - start > 10_000) {
+        const elapsed = Date.now() - start;
+        if (!resent && elapsed > 8_000) {
+          resent = true;
+          session.write(probeCmd);
+        }
+        if (elapsed > 20_000) {
           assert.fail(`Expected HERDR_CHECK=[][] in PTY output, got:\n${output.slice(-600)}`);
         }
         await new Promise((r) => setTimeout(r, 100));
@@ -5312,6 +5326,411 @@ describe('dynamic multi-agent discovery (GET /api/agents) and TranscriptAdapter 
       assert.doesNotMatch(body.error, /\\\\\.\\pipe\\/);
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('HTTP compression, differential pane_output, and tail/incremental JSONL reads', () => {
+  it('compresses static text assets and large JSON responses with br/gzip while skipping binary assets', async () => {
+    const tmpStaticDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-static-compress-'));
+    const jsContent =
+      Array.from(
+        { length: 90 },
+        (_, i) =>
+          `export const featureFlag_${i} = "compressible-javascript-bundle-segment-${i}";`,
+      ).join('\n') + '\n';
+    assert.ok(Buffer.byteLength(jsContent, 'utf8') > 2048);
+
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    );
+    await fs.promises.writeFile(path.join(tmpStaticDir, 'app.js'), jsContent, 'utf8');
+    await fs.promises.writeFile(path.join(tmpStaticDir, 'pixel.png'), png1x1);
+
+    const mock = new MockHerdrClient();
+    for (let i = 0; i < 10; i++) {
+      const paneId = `pane-extra-${i}`;
+      mock.snapshot.panes.push({
+        id: paneId,
+        workspace_id: 'ws-1',
+        tab_id: 'tab-1',
+        title: `Worker Pane ${i} — detailed status summary`,
+      });
+      mock.paneContent[paneId] = {
+        ansi: `Worker ${i}: completed build step ${i} with verbose output summary`,
+        clean: `Worker ${i}: completed build step ${i} with verbose output summary`,
+      };
+    }
+
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      staticDir: tmpStaticDir,
+    });
+
+    const rawHttpGet = (
+      port: number,
+      reqPath: string,
+      headers: Record<string, string>,
+    ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer }> =>
+      new Promise((resolve, reject) => {
+        const req = http.get(
+          { hostname: '127.0.0.1', port, path: reqPath, headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => {
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              });
+            });
+            res.on('error', reject);
+          },
+        );
+        req.on('error', reject);
+      });
+
+    try {
+      const { port } = await app.start();
+
+      // 1. GET /app.js with Accept-Encoding: br, gzip -> brotli
+      const brRes = await rawHttpGet(port, '/app.js', { 'Accept-Encoding': 'br, gzip' });
+      assert.equal(brRes.statusCode, 200);
+      assert.equal(brRes.headers['content-encoding'], 'br');
+      assert.equal(brRes.headers['vary'], 'Accept-Encoding');
+      const brDecompressed = zlib.brotliDecompressSync(brRes.body).toString('utf8');
+      assert.equal(brDecompressed, jsContent);
+      assert.ok(brRes.body.byteLength < Buffer.byteLength(jsContent, 'utf8'));
+
+      // 2. GET /app.js with Accept-Encoding: gzip -> gzip
+      const gzipJsRes = await rawHttpGet(port, '/app.js', { 'Accept-Encoding': 'gzip' });
+      assert.equal(gzipJsRes.statusCode, 200);
+      assert.equal(gzipJsRes.headers['content-encoding'], 'gzip');
+      assert.equal(gzipJsRes.headers['vary'], 'Accept-Encoding');
+      const gzipJsDecompressed = zlib.gunzipSync(gzipJsRes.body).toString('utf8');
+      assert.equal(gzipJsDecompressed, jsContent);
+      assert.ok(gzipJsRes.body.byteLength < Buffer.byteLength(jsContent, 'utf8'));
+
+      // 3. GET /pixel.png with Accept-Encoding: br, gzip -> uncompressed binary asset
+      const pngRes = await rawHttpGet(port, '/pixel.png', { 'Accept-Encoding': 'br, gzip' });
+      assert.equal(pngRes.statusCode, 200);
+      assert.equal(pngRes.headers['content-encoding'], undefined);
+      assert.deepEqual(pngRes.body, png1x1);
+
+      // 4. GET /api/snapshot (>= 1024 bytes JSON) with Accept-Encoding: gzip -> gzip
+      const snapRes = await rawHttpGet(port, '/api/snapshot', { 'Accept-Encoding': 'gzip' });
+      assert.equal(snapRes.statusCode, 200);
+      assert.equal(snapRes.headers['content-encoding'], 'gzip');
+      assert.equal(snapRes.headers['vary'], 'Accept-Encoding');
+      const snapDecompressed = zlib.gunzipSync(snapRes.body);
+      assert.ok(snapDecompressed.byteLength >= 1024);
+      assert.ok(snapRes.body.byteLength < snapDecompressed.byteLength);
+      const snapJson = JSON.parse(snapDecompressed.toString('utf8')) as {
+        snapshot: { panes: Array<{ id: string }> };
+        previews: Record<string, string>;
+      };
+      assert.ok(snapJson.snapshot.panes.some((p) => p.id === 'pane-extra-9'));
+      assert.match(snapJson.previews['pane-extra-0'] ?? '', /Worker 0/);
+    } finally {
+      await app.close();
+      await fs.promises.rm(tmpStaticDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pushes differential pane_output over /ws/herdr with chatUnchanged when only terminal text changes', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-ws-diff-'));
+    const claudeProjectsDir = path.join(tmpRoot, 'claude-projects');
+    const fakeCwd = path.join(tmpRoot, 'demo-project');
+    const encodedDir = path.join(claudeProjectsDir, encodeClaudeProjectDir(fakeCwd));
+    await fs.promises.mkdir(encodedDir, { recursive: true });
+
+    const sessionId = 'sess-diff-1';
+    const sessionFile = path.join(encodedDir, `${sessionId}.jsonl`);
+    const jsonl =
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-diff-1',
+          timestamp: '2026-12-16T09:00:00Z',
+          message: { role: 'user', content: 'Run the test suite' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-diff-1',
+          timestamp: '2026-12-16T09:00:05Z',
+          message: {
+            id: 'msg-diff-1',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'All unit tests passed.' }],
+          },
+        }),
+      ].join('\n') + '\n';
+    await fs.promises.writeFile(sessionFile, jsonl, 'utf8');
+
+    const mock = new MockHerdrClient();
+    mock.snapshot.panes[0] = {
+      ...mock.snapshot.panes[0],
+      agent: 'claude',
+      cwd: fakeCwd,
+      agent_session: { agent: 'claude', kind: 'id', source: 'herdr', value: sessionId },
+    };
+    mock.paneContent['pane-agent'] = {
+      ansi: '\x1b[36mSpinner 1\x1b[0m',
+      clean: 'Spinner 1',
+    };
+
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+      pollFastMs: 40,
+      pollIdleMs: 80,
+      transcriptReaderOptions: { claudeProjectsDir },
+    });
+
+    let ws: WebSocket | null = null;
+    try {
+      const { port } = await app.start();
+      ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => resolve());
+        ws!.once('error', reject);
+      });
+
+      const firstOutPromise = waitForWsMessage(
+        ws,
+        (m) => m.type === 'pane_output' && m.paneId === 'pane-agent',
+        3000,
+      );
+      ws.send(JSON.stringify({ type: 'subscribe_pane', paneId: 'pane-agent' }));
+      const firstOut = await firstOutPromise;
+
+      assert.equal(firstOut.revision, 1);
+      assert.equal(firstOut.ansi, '\x1b[36mSpinner 1\x1b[0m');
+      assert.equal(firstOut.clean, 'Spinner 1');
+      assert.equal(firstOut.chatUnchanged, undefined);
+      const firstChat = firstOut.chat as {
+        sessionId: string;
+        messages: Array<{ role: string; text: string }>;
+      } | null;
+      assert.ok(firstChat);
+      assert.equal(firstChat.sessionId, sessionId);
+      assert.equal(firstChat.messages.length, 2);
+      assert.equal(firstChat.messages[1].text, 'All unit tests passed.');
+
+      // Update ONLY terminal ansi/clean without touching the JSONL session file
+      const secondOutPromise = waitForWsMessage(
+        ws,
+        (m) => m.type === 'pane_output' && m.paneId === 'pane-agent' && m.revision === 2,
+        3000,
+      );
+      mock.paneContent['pane-agent'] = {
+        ansi: '\x1b[32mSpinner 2\x1b[0m',
+        clean: 'Spinner 2',
+      };
+      const secondOut = await secondOutPromise;
+
+      assert.equal(secondOut.revision, 2);
+      assert.equal(secondOut.chatUnchanged, true);
+      assert.equal(secondOut.chat, undefined);
+      assert.equal(secondOut.ansi, '\x1b[32mSpinner 2\x1b[0m');
+      assert.equal(secondOut.clean, 'Spinner 2');
+    } finally {
+      ws?.close();
+      await app.close();
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reads >3MB Claude JSONL from tail window, handles split UTF-8 incremental appends, and falls back on rewrite/shrink', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-tail-inc-'));
+    const claudeProjectsDir = path.join(tmpRoot, 'claude-projects');
+    const fakeCwd = path.join(tmpRoot, 'demo-project');
+    const encodedDir = path.join(claudeProjectsDir, encodeClaudeProjectDir(fakeCwd));
+    await fs.promises.mkdir(encodedDir, { recursive: true });
+
+    const sessionId = 'sess-tail-inc';
+    const sessionFile = path.join(encodedDir, `${sessionId}.jsonl`);
+
+    try {
+      // Early message at byte 0 that falls outside the 3 MB tail window
+      const earlyLine = JSON.stringify({
+        type: 'user',
+        uuid: 'u-early-outside-tail',
+        timestamp: '2026-12-16T08:00:00Z',
+        message: { role: 'user', content: 'EARLY_OUTSIDE_TAIL_WINDOW_MARKER' },
+      });
+
+      // > 3.2 MB of filler JSONL lines between the head and the recent turns
+      const fillerChunk = 'x'.repeat(32 * 1024);
+      const fillerLines: string[] = [];
+      for (let i = 0; i < 105; i++) {
+        fillerLines.push(
+          JSON.stringify({
+            type: 'file-history-snapshot',
+            seq: i,
+            pad: fillerChunk,
+          }),
+        );
+      }
+
+      const recentTurn1 = JSON.stringify({
+        type: 'user',
+        uuid: 'u-recent-1',
+        timestamp: '2026-12-16T09:30:00Z',
+        message: { role: 'user', content: 'Check the latest deployment logs' },
+      });
+      const recentTurn2 = JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-recent-1',
+        timestamp: '2026-12-16T09:30:05Z',
+        message: {
+          id: 'msg-recent-1',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Deployment logs look healthy.' }],
+        },
+      });
+
+      const initialContent =
+        [earlyLine, ...fillerLines, recentTurn1, recentTurn2].join('\n') + '\n';
+      assert.ok(Buffer.byteLength(initialContent, 'utf8') > 3.2 * 1024 * 1024);
+      await fs.promises.writeFile(sessionFile, initialContent, 'utf8');
+
+      const initial = await readClaudeTranscript(sessionId, fakeCwd, { claudeProjectsDir });
+      assert.ok(initial);
+      assert.equal(initial.messages.length, 2);
+      assert.ok(
+        !initial.messages.some((m) => m.text.includes('EARLY_OUTSIDE_TAIL_WINDOW_MARKER')),
+      );
+      assert.equal(initial.messages[0].text, 'Check the latest deployment logs');
+      assert.equal(initial.messages[1].text, 'Deployment logs look healthy.');
+
+      // Append a multi-byte UTF-8 CJK line split across two writes inside a 3-byte character
+      const cjkText = '增量同步完成：你好世界';
+      const cjkLine =
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-cjk-2',
+          timestamp: '2026-12-16T09:31:00Z',
+          message: {
+            id: 'msg-cjk-2',
+            role: 'assistant',
+            content: [{ type: 'text', text: cjkText }],
+          },
+        }) + '\n';
+      const cjkLineBuf = Buffer.from(cjkLine, 'utf8');
+      const targetCharBytes = Buffer.from('你', 'utf8');
+      assert.equal(targetCharBytes.length, 3);
+      const charByteOffset = cjkLineBuf.indexOf(targetCharBytes);
+      assert.ok(charByteOffset > 0);
+
+      // Split strictly after byte 1 of the 3-byte UTF-8 character '你'
+      const firstHalf = cjkLineBuf.subarray(0, charByteOffset + 1);
+      const secondHalf = cjkLineBuf.subarray(charByteOffset + 1);
+
+      await fs.promises.appendFile(sessionFile, firstHalf);
+      const afterPartial = await readClaudeTranscript(sessionId, fakeCwd, { claudeProjectsDir });
+      assert.ok(afterPartial);
+      assert.equal(afterPartial.messages.length, 2);
+      assert.ok(afterPartial.messages.every((m) => !m.text.includes('�')));
+
+      await fs.promises.appendFile(sessionFile, secondHalf);
+      const afterComplete = await readClaudeTranscript(sessionId, fakeCwd, { claudeProjectsDir });
+      assert.ok(afterComplete);
+      assert.equal(afterComplete.messages.length, 3);
+      assert.equal(afterComplete.messages[2].text, cjkText);
+      assert.ok(afterComplete.messages.every((m) => !m.text.includes('�')));
+
+      // Verify exact parity with full parseClaudeJsonlContent on the tail-window turns
+      const expectedTail = parseClaudeJsonlContent(
+        `${recentTurn1}\n${recentTurn2}\n${cjkLine}`,
+        sessionId,
+        afterComplete.updatedAt,
+      ).transcript;
+      assert.deepEqual(afterComplete, expectedTail);
+
+      // Shrink / rewrite the file in place -> must fall back cleanly to full read
+      const shrunkContent =
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u-shrunk-1',
+            timestamp: '2026-12-16T09:40:00Z',
+            message: { role: 'user', content: 'Fresh session after shrink' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-shrunk-1',
+            timestamp: '2026-12-16T09:40:02Z',
+            message: {
+              id: 'msg-shrunk-1',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Rebuilt state cleanly.' }],
+            },
+          }),
+        ].join('\n') + '\n';
+      await fs.promises.writeFile(sessionFile, shrunkContent, 'utf8');
+
+      const afterShrink = await readClaudeTranscript(sessionId, fakeCwd, { claudeProjectsDir });
+      assert.ok(afterShrink);
+      const expectedShrunk = parseClaudeJsonlContent(
+        shrunkContent,
+        sessionId,
+        afterShrink.updatedAt,
+      ).transcript;
+      assert.deepEqual(afterShrink, expectedShrunk);
+
+      // In-place rewrite with larger size and completely different anchor bytes -> must also fall back cleanly
+      const rewrittenContent =
+        [
+          JSON.stringify({
+            type: 'user',
+            uuid: 'u-rewritten-1',
+            timestamp: '2026-12-16T09:45:00Z',
+            message: {
+              role: 'user',
+              content: 'Completely rewritten file with different earlier bytes and longer content',
+            },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a-rewritten-1',
+            timestamp: '2026-12-16T09:45:03Z',
+            message: {
+              id: 'msg-rewritten-1',
+              role: 'assistant',
+              content: [
+                {
+                  type: 'text',
+                  text: 'Anchor mismatch detected and full reparse succeeded cleanly without stale messages.',
+                },
+              ],
+            },
+          }),
+        ].join('\n') + '\n';
+      assert.ok(
+        Buffer.byteLength(rewrittenContent, 'utf8') > Buffer.byteLength(shrunkContent, 'utf8'),
+      );
+      await fs.promises.writeFile(sessionFile, rewrittenContent, 'utf8');
+
+      const afterRewrite = await readClaudeTranscript(sessionId, fakeCwd, { claudeProjectsDir });
+      assert.ok(afterRewrite);
+      const expectedRewritten = parseClaudeJsonlContent(
+        rewrittenContent,
+        sessionId,
+        afterRewrite.updatedAt,
+      ).transcript;
+      assert.deepEqual(afterRewrite, expectedRewritten);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
 import { ArchiveManager } from './archive-manager.js';
@@ -70,6 +71,42 @@ const MIME_TYPES: Record<string, string> = {
   '.ttf': 'font/ttf',
   '.txt': 'text/plain; charset=utf-8',
 };
+
+const COMPRESSIBLE_STATIC_EXTS = new Set([
+  '.js',
+  '.mjs',
+  '.css',
+  '.html',
+  '.svg',
+  '.json',
+  '.txt',
+  '.map',
+]);
+
+const JSON_COMPRESS_MIN_BYTES = 1024;
+
+type HttpContentEncoding = 'br' | 'gzip' | null;
+
+const resAcceptEncoding = new WeakMap<ServerResponse, HttpContentEncoding>();
+
+function selectHttpEncoding(req: IncomingMessage): HttpContentEncoding {
+  const raw = req.headers['accept-encoding'];
+  const header = (Array.isArray(raw) ? raw.join(',') : raw ?? '').toLowerCase();
+  if (!header) return null;
+  const accepts = (enc: string): boolean => {
+    const re = new RegExp(`(?:^|[,\\s])${enc}(?:\\s*;\\s*q\\s*=\\s*([0-9.]+))?(?:\\s*,|\\s*$)`);
+    const match = re.exec(header);
+    if (!match) return false;
+    if (match[1] !== undefined) {
+      const q = Number(match[1]);
+      if (!Number.isNaN(q) && q <= 0) return false;
+    }
+    return true;
+  };
+  if (accepts('br')) return 'br';
+  if (accepts('gzip')) return 'gzip';
+  return null;
+}
 
 const VALID_READ_SOURCES = new Set<PaneReadSource>([
   'visible',
@@ -144,6 +181,7 @@ interface PanePollState {
   ansiLines: number;
   cleanLines: number;
   lastHash: string | null;
+  lastChatHash: string | null;
   lastAnsi: string;
   lastClean: string;
   lastInlineImages: InlineTerminalImage[];
@@ -179,11 +217,30 @@ function extractRequestedMachineId(url: URL, body?: Record<string, unknown>): st
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  const payload = JSON.stringify(body);
+  const payload = Buffer.from(JSON.stringify(body) ?? 'null', 'utf8');
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
+  if (payload.byteLength >= JSON_COMPRESS_MIN_BYTES) {
+    const encoding = resAcceptEncoding.get(res) ?? null;
+    if (encoding === 'br') {
+      const compressed = zlib.brotliCompressSync(payload, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      res.setHeader('Content-Encoding', 'br');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.end(compressed);
+      return;
+    }
+    if (encoding === 'gzip') {
+      const compressed = zlib.gzipSync(payload, { level: 6 });
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.end(compressed);
+      return;
+    }
+  }
   res.end(payload);
 }
 
@@ -561,8 +618,20 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   let pushWatchTimer: NodeJS.Timeout | null = null;
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
-  const wssHerdr = new WebSocketServer({ noServer: true });
-  const wssPty = new WebSocketServer({ noServer: true });
+  const wssHerdr = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { level: 6 },
+    },
+  });
+  const wssPty = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: {
+      threshold: 512,
+      zlibDeflateOptions: { level: 4 },
+    },
+  });
   const herdrSockets = new Map<WebSocket, HerdrClientSocketMeta>();
   const panePollers = new Map<string, PanePollState>();
 
@@ -1090,7 +1159,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           touchPaneActivity(state.machineId, state.paneId, now);
         }
         const inlineImages = extractInlineTerminalImages(ansi);
+        const isFirstPoll = state.lastHash === null;
+        const chatHash = chat
+          ? crypto.createHash('sha1').update(JSON.stringify(chat)).digest('hex')
+          : '';
+        const chatChanged = isFirstPoll || chatHash !== state.lastChatHash;
+        const ansiChanged = isFirstPoll || ansi !== state.lastAnsi;
+        const cleanChanged = isFirstPoll || clean !== state.lastClean;
+
         state.lastHash = hash;
+        state.lastChatHash = chatHash;
         state.lastAnsi = ansi;
         state.lastClean = clean;
         state.lastInlineImages = inlineImages;
@@ -1103,7 +1181,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         getMachineState(state.machineId).cachedPreviews[state.paneId] =
           chat?.lastPreview || extractPreviewLine(clean);
 
-        const msg = JSON.stringify({
+        const fullPayload = {
           type: 'pane_output',
           machineId: state.machineId,
           paneId: state.paneId,
@@ -1113,10 +1191,40 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           chat,
           revision: state.revision,
           ts: state.lastTs,
-        });
+        };
+        const deltaPayload: Record<string, unknown> = {
+          type: 'pane_output',
+          machineId: state.machineId,
+          paneId: state.paneId,
+          inlineImages,
+          revision: state.revision,
+          ts: state.lastTs,
+        };
+        if (ansiChanged) {
+          deltaPayload.ansi = ansi;
+        } else {
+          deltaPayload.ansiUnchanged = true;
+        }
+        if (cleanChanged) {
+          deltaPayload.clean = clean;
+        } else {
+          deltaPayload.cleanUnchanged = true;
+        }
+        if (chatChanged) {
+          deltaPayload.chat = chat;
+        } else {
+          deltaPayload.chatUnchanged = true;
+        }
+
+        const fullMsg = initialTarget ? JSON.stringify(fullPayload) : null;
+        const deltaMsg = JSON.stringify(deltaPayload);
         for (const ws of state.subscribers) {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(msg);
+            if (initialTarget && ws === initialTarget && fullMsg !== null) {
+              ws.send(fullMsg);
+            } else {
+              ws.send(deltaMsg);
+            }
           }
         }
       } else {
@@ -1180,6 +1288,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         ansiLines: 180,
         cleanLines: 240,
         lastHash: null,
+        lastChatHash: null,
         lastAnsi: '',
         lastClean: '',
         lastInlineImages: [],
@@ -1742,18 +1851,62 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       } else if (pathname.startsWith('/assets/')) {
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       }
+      const encoding = COMPRESSIBLE_STATIC_EXTS.has(ext)
+        ? (resAcceptEncoding.get(res) ?? selectHttpEncoding(req))
+        : null;
+      if (encoding) {
+        res.setHeader('Content-Encoding', encoding);
+        res.setHeader('Vary', 'Accept-Encoding');
+      }
       if (req.method === 'HEAD') {
         res.end();
         return;
       }
       const stream = fs.createReadStream(filePath);
-      stream.on('error', () => {
-        if (!res.headersSent) {
-          res.statusCode = 500;
-          res.end('Internal Server Error');
-        }
-      });
-      stream.pipe(res);
+      if (encoding) {
+        const compressor =
+          encoding === 'br'
+            ? zlib.createBrotliCompress({
+                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+              })
+            : zlib.createGzip({ level: 6 });
+        const handleStreamError = () => {
+          stream.destroy();
+          compressor.destroy();
+          if (!res.headersSent) {
+            res.removeHeader('Content-Encoding');
+            res.statusCode = 500;
+            res.end('Internal Server Error');
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        };
+        stream.on('error', handleStreamError);
+        compressor.on('error', handleStreamError);
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            stream.destroy();
+            compressor.destroy();
+          }
+        });
+        stream.pipe(compressor).pipe(res);
+      } else {
+        stream.on('error', () => {
+          stream.destroy();
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            res.end('Internal Server Error');
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            stream.destroy();
+          }
+        });
+        stream.pipe(res);
+      }
     };
 
     try {
@@ -2548,6 +2701,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   }
 
   const server = http.createServer((req, res) => {
+    resAcceptEncoding.set(res, selectHttpEncoding(req));
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const pathname = url.pathname;
 

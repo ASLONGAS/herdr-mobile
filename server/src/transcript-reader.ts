@@ -55,6 +55,11 @@ const MAX_TOOL_OUTPUT_CHARS = 1500;
 const MAX_THINKING_CHARS = 1200;
 const MAX_PREVIEW_CHARS = 120;
 const MAX_CONTINUED_IN_HOPS = 5;
+const MAX_TAIL_READ_BYTES = 3 * 1024 * 1024;
+const MAX_PI_TAIL_READ_BYTES = 6 * 1024 * 1024;
+const MAX_INCREMENTAL_DELTA_BYTES = 512 * 1024;
+const MAX_INCREMENTAL_RETAINED_MESSAGES = MAX_MESSAGES + 32;
+const INCREMENTAL_ANCHOR_BYTES = 64;
 
 const CLAUDE_SKIP_TYPES = new Set([
   'file-history-snapshot',
@@ -108,9 +113,56 @@ interface RemoteTranscriptCacheEntry {
   transcript: ChatTranscript | null;
 }
 
+interface ClaudeParseState {
+  messages: ChatMessage[];
+  toolCallsById: Map<string, ChatToolCall>;
+  assistantByMessageId: Map<string, ChatMessage>;
+  continuedInSessionId: string | null;
+  seq: number;
+}
+
+interface CodexParseState {
+  messages: ChatMessage[];
+  toolCallsById: Map<string, ChatToolCall>;
+  currentAssistant: ChatMessage | null;
+  currentModel: string | undefined;
+  seq: number;
+}
+
+interface CopilotParseState {
+  messages: ChatMessage[];
+  toolCallsById: Map<string, ChatToolCall>;
+  currentAssistant: ChatMessage | null;
+  seq: number;
+}
+
+interface IncrementalTranscriptBase {
+  sessionId: string;
+  mtimeMs: number;
+  size: number;
+  nextReadOffset: number;
+  anchorBytes: Buffer;
+}
+
+type IncrementalTranscriptEntry =
+  | (IncrementalTranscriptBase & {
+      kind: 'claude';
+      titles: Set<string>;
+      state: ClaudeParseState;
+    })
+  | (IncrementalTranscriptBase & {
+      kind: 'codex';
+      state: CodexParseState;
+    })
+  | (IncrementalTranscriptBase & {
+      kind: 'copilot';
+      state: CopilotParseState;
+    });
+
 const claudePathCache = new Map<string, string>();
 const codexPathCache = new Map<string, string>();
 const transcriptCache = new Map<string, CachedTranscriptEntry>();
+const incrementalTranscriptCache = new Map<string, IncrementalTranscriptEntry>();
 const fileTitleCache = new Map<string, CachedFileTitles>();
 const titleLookupCache = new Map<string, { filePath: string | null; checkedAt: number }>();
 const sessionHeadCwdCache = new Map<string, CachedHeadCwd>();
@@ -275,6 +327,7 @@ export function clearTranscriptCaches(): void {
   claudePathCache.clear();
   codexPathCache.clear();
   transcriptCache.clear();
+  incrementalTranscriptCache.clear();
   fileTitleCache.clear();
   titleLookupCache.clear();
   sessionHeadCwdCache.clear();
@@ -793,239 +846,793 @@ function resolveLastMessageTimestamp(messages: ChatMessage[], fallbackMs: number
   return fallbackMs;
 }
 
-export function parseClaudeJsonlContent(
-  rawContent: string,
-  sessionId: string,
-  updatedAt: number,
-): { transcript: ChatTranscript; continuedInSessionId: string | null } {
-  const lines = rawContent.split(/\r?\n/);
-  const messages: ChatMessage[] = [];
-  const toolCallsById = new Map<string, ChatToolCall>();
-  const assistantByMessageId = new Map<string, ChatMessage>();
-  let continuedInSessionId: string | null = null;
-  let seq = 0;
+function isVisibleChatMessage(m: ChatMessage): boolean {
+  return (
+    m.role === 'user' ||
+    m.text.trim().length > 0 ||
+    Boolean(m.thinking) ||
+    Boolean(m.tools && m.tools.length > 0)
+  );
+}
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
+function cloneChatMessages(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((m) => ({
+    ...m,
+    ...(m.tools ? { tools: m.tools.map((t) => ({ ...t })) } : {}),
+  }));
+}
 
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    const type = typeof entry.type === 'string' ? entry.type : '';
-    if (type === 'continued-in') {
-      if (typeof entry.continuedInSessionId === 'string' && entry.continuedInSessionId.trim()) {
-        continuedInSessionId = entry.continuedInSessionId.trim();
-      }
-      continue;
-    }
-
-    if (entry.isSidechain === true) continue;
-    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
-
-    // Surface top-level Claude API / system errors (e.g., type: 'error' or system subtype: 'api_error')
-    if (
-      type === 'error' ||
-      (type === 'system' &&
-        (entry.subtype === 'api_error' || entry.level === 'error' || entry.error !== undefined))
-    ) {
-      const errText =
-        extractErrorText(entry.error) ??
-        extractErrorText(entry.message) ??
-        (typeof entry.content === 'string' && entry.content.trim() ? entry.content.trim() : null);
-      if (errText) {
-        const id = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : `err-${++seq}`;
-        messages.push({
-          id,
-          role: 'assistant',
-          text: formatErrorDisplayText(errText),
-          isError: true,
-          ...(timestamp ? { timestamp } : {}),
-        });
-      }
-      continue;
-    }
-
-    if (!type || CLAUDE_SKIP_TYPES.has(type) || type.startsWith('api-request')) {
-      continue;
-    }
-
-    const messageObj =
-      entry.message && typeof entry.message === 'object'
-        ? (entry.message as Record<string, unknown>)
-        : null;
-    if (!messageObj) continue;
-
-    if (type === 'user') {
-      const content = messageObj.content;
-      if (typeof content === 'string') {
-        const localStdout = extractClaudeLocalCommandStdout(content);
-        if (localStdout) {
-          const id = typeof entry.uuid === 'string' ? entry.uuid : `cmd-${++seq}`;
-          messages.push({
-            id,
-            role: 'assistant',
-            text: localStdout,
-            ...(timestamp ? { timestamp } : {}),
-          });
-          continue;
-        }
-        if (isClaudeSkippedCommandText(content)) continue;
-        const cleaned = stripClaudeUserNoise(content);
-        if (!cleaned) continue;
-        const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++seq}`;
-        messages.push({
-          id,
-          role: 'user',
-          text: cleaned,
-          ...(timestamp ? { timestamp } : {}),
-        });
-      } else if (Array.isArray(content)) {
-        const textParts: string[] = [];
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue;
-          const rec = block as Record<string, unknown>;
-          if (rec.type === 'tool_result') {
-            const toolUseId = typeof rec.tool_use_id === 'string' ? rec.tool_use_id : '';
-            const target = toolUseId ? toolCallsById.get(toolUseId) : undefined;
-            if (target) {
-              const outStr = extractTextFromContent(rec.content).trim();
-              if (outStr) {
-                target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
-              }
-              target.status = rec.is_error === true ? 'error' : 'done';
-            }
-          } else if (rec.type === 'text' && typeof rec.text === 'string') {
-            const localStdout = extractClaudeLocalCommandStdout(rec.text);
-            if (localStdout) {
-              const id = typeof entry.uuid === 'string' ? `${entry.uuid}-cmd-${++seq}` : `cmd-${++seq}`;
-              messages.push({
-                id,
-                role: 'assistant',
-                text: localStdout,
-                ...(timestamp ? { timestamp } : {}),
-              });
-              continue;
-            }
-            if (isClaudeSkippedCommandText(rec.text)) continue;
-            const cleaned = stripClaudeUserNoise(rec.text);
-            if (cleaned) {
-              textParts.push(cleaned);
-            }
-          }
-        }
-        if (textParts.length > 0) {
-          const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++seq}`;
-          messages.push({
-            id,
-            role: 'user',
-            text: textParts.join('\n\n'),
-            ...(timestamp ? { timestamp } : {}),
-          });
-        }
-      }
-      continue;
-    }
-
-    if (type === 'assistant') {
-      const msgId = typeof messageObj.id === 'string' && messageObj.id ? messageObj.id : '';
-      const model = typeof messageObj.model === 'string' ? messageObj.model : undefined;
-      const content = messageObj.content;
-
-      let targetMsg: ChatMessage | undefined = msgId ? assistantByMessageId.get(msgId) : undefined;
-      if (!targetMsg) {
-        const id = msgId || (typeof entry.uuid === 'string' ? entry.uuid : `a-${++seq}`);
-        targetMsg = {
-          id,
-          role: 'assistant',
-          text: '',
-          ...(model ? { model } : {}),
-          ...(timestamp ? { timestamp } : {}),
-        };
-        messages.push(targetMsg);
-        if (msgId) {
-          assistantByMessageId.set(msgId, targetMsg);
-        }
-      } else {
-        if (model && !targetMsg.model) targetMsg.model = model;
-        if (timestamp) targetMsg.timestamp = timestamp;
-      }
-
-      if (typeof content === 'string') {
-        const trimmed = content.trim();
-        if (trimmed) {
-          targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
-        }
-      } else if (Array.isArray(content)) {
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue;
-          const rec = block as Record<string, unknown>;
-          if (rec.type === 'text' && typeof rec.text === 'string') {
-            const trimmed = rec.text.trim();
-            if (trimmed) {
-              targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
-            }
-          } else if (rec.type === 'thinking' && typeof rec.thinking === 'string') {
-            const trimmed = rec.thinking.trim();
-            if (trimmed) {
-              const combined = targetMsg.thinking ? `${targetMsg.thinking}\n${trimmed}` : trimmed;
-              targetMsg.thinking = truncateText(combined, MAX_THINKING_CHARS);
-            }
-          } else if (rec.type === 'tool_use') {
-            const toolId = typeof rec.id === 'string' && rec.id ? rec.id : `tool-${++seq}`;
-            const toolName = typeof rec.name === 'string' && rec.name ? rec.name : 'tool';
-            const toolCall: ChatToolCall = {
-              id: toolId,
-              name: toolName,
-              summary: summarizeToolCall(toolName, rec.input),
-              input: serializeTruncated(rec.input, MAX_TOOL_INPUT_CHARS),
-              status: 'running',
-            };
-            if (!targetMsg.tools) {
-              targetMsg.tools = [];
-            }
-            targetMsg.tools.push(toolCall);
-            toolCallsById.set(toolId, toolCall);
-          }
-        }
-      }
-
-      const apiErrText =
-        extractErrorText(entry.error) ?? extractErrorText(messageObj.error);
-      if (entry.isApiErrorMessage === true || apiErrText) {
-        targetMsg.isError = true;
-        if (apiErrText && !targetMsg.text.includes(apiErrText)) {
-          const formatted = formatErrorDisplayText(apiErrText);
-          targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${formatted}` : formatted;
-        }
+function computeRetentionStart(messages: ChatMessage[]): number {
+  let visibleCount = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isVisibleChatMessage(messages[i])) {
+      visibleCount++;
+      if (visibleCount >= MAX_INCREMENTAL_RETAINED_MESSAGES) {
+        return i;
       }
     }
   }
+  return 0;
+}
 
-  const filtered = messages.filter(
-    (m) =>
-      m.role === 'user' ||
-      m.text.trim().length > 0 ||
-      Boolean(m.thinking) ||
-      (m.tools && m.tools.length > 0),
-  );
+function pruneToolMap(
+  messages: ChatMessage[],
+  toolCallsById: Map<string, ChatToolCall>,
+): void {
+  const retainedTools = new Set<ChatToolCall>();
+  for (const msg of messages) {
+    if (msg.tools) {
+      for (const tool of msg.tools) {
+        retainedTools.add(tool);
+      }
+    }
+  }
+  for (const [id, tool] of toolCallsById) {
+    if (!retainedTools.has(tool)) {
+      toolCallsById.delete(id);
+    }
+  }
+}
+
+function pruneClaudeParseState(state: ClaudeParseState): void {
+  if (state.messages.length <= MAX_MESSAGES * 2) return;
+  const keepFrom = computeRetentionStart(state.messages);
+  if (keepFrom <= 0) return;
+  state.messages = state.messages.slice(keepFrom);
+  const retainedMsgs = new Set(state.messages);
+  for (const [msgId, msg] of state.assistantByMessageId) {
+    if (!retainedMsgs.has(msg)) {
+      state.assistantByMessageId.delete(msgId);
+    }
+  }
+  pruneToolMap(state.messages, state.toolCallsById);
+}
+
+function pruneLinearParseState(state: CodexParseState | CopilotParseState): void {
+  if (state.messages.length <= MAX_MESSAGES * 2) return;
+  const keepFrom = computeRetentionStart(state.messages);
+  if (keepFrom <= 0) return;
+  state.messages = state.messages.slice(keepFrom);
+  if (state.currentAssistant && !state.messages.includes(state.currentAssistant)) {
+    state.currentAssistant = null;
+  }
+  pruneToolMap(state.messages, state.toolCallsById);
+}
+
+async function readByteRange(
+  filePath: string,
+  offset: number,
+  length: number,
+): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(length);
+    let totalRead = 0;
+    while (totalRead < length) {
+      const { bytesRead } = await handle.read(
+        buf,
+        totalRead,
+        length - totalRead,
+        offset + totalRead,
+      );
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+    }
+    return totalRead === length ? buf : buf.subarray(0, totalRead);
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function readTailUtf8(
+  filePath: string,
+  size: number,
+  maxBytes = MAX_TAIL_READ_BYTES,
+): Promise<{ text: string; truncatedHead: boolean }> {
+  if (size <= maxBytes) {
+    const text = await fs.promises.readFile(filePath, 'utf8');
+    return { text, truncatedHead: false };
+  }
+  const start = Math.max(0, size - maxBytes);
+  const buf = await readByteRange(filePath, start, size - start);
+  const raw = buf.toString('utf8');
+  const nl = raw.indexOf('\n');
+  const text = nl >= 0 ? raw.slice(nl + 1) : raw;
+  return { text, truncatedHead: true };
+}
+
+function isValidJsonObjectLine(trimmedLine: string): boolean {
+  if (!trimmedLine) return false;
+  try {
+    const parsed = JSON.parse(trimmedLine) as unknown;
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+  } catch {
+    return false;
+  }
+}
+
+function extractTrailingAnchorBytes(text: string): Buffer {
+  if (!text) return Buffer.alloc(0);
+  const sliceStart = Math.max(0, text.length - INCREMENTAL_ANCHOR_BYTES * 2);
+  let tail = text.slice(sliceStart);
+  if (sliceStart > 0 && tail.length > 0) {
+    const firstCode = tail.charCodeAt(0);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      tail = tail.slice(1);
+    }
+  }
+  const buf = Buffer.from(tail, 'utf8');
+  return buf.length > INCREMENTAL_ANCHOR_BYTES
+    ? Buffer.from(buf.subarray(buf.length - INCREMENTAL_ANCHOR_BYTES))
+    : buf;
+}
+
+function computeInitialIncrementalCursor(
+  text: string,
+  statSize: number,
+  truncatedHead: boolean,
+): { nextReadOffset: number; anchorBytes: Buffer } | null {
+  if (!truncatedHead && Buffer.byteLength(text, 'utf8') !== statSize) {
+    return null;
+  }
+  const lastNl = text.lastIndexOf('\n');
+  const tail = lastNl >= 0 ? text.slice(lastNl + 1) : text;
+  const trimmedTail = tail.trim();
+  if (!trimmedTail || isValidJsonObjectLine(trimmedTail)) {
+    return {
+      nextReadOffset: statSize,
+      anchorBytes: extractTrailingAnchorBytes(text),
+    };
+  }
+  if (tail.includes('�')) {
+    return null;
+  }
+  const tailByteLen = Buffer.byteLength(tail, 'utf8');
+  const nextReadOffset = statSize - tailByteLen;
+  if (nextReadOffset < 0) return null;
+  const parsedPrefix = lastNl >= 0 ? text.slice(0, lastNl + 1) : '';
+  return {
+    nextReadOffset,
+    anchorBytes: extractTrailingAnchorBytes(parsedPrefix),
+  };
+}
+
+async function readIncrementalAppendChunk(
+  filePath: string,
+  statSize: number,
+  inc: IncrementalTranscriptBase,
+): Promise<{
+  linesToApply: string[];
+  appliedText: string;
+  nextReadOffset: number;
+  anchorBytes: Buffer;
+} | null> {
+  if (statSize <= inc.size || inc.nextReadOffset > statSize) {
+    return null;
+  }
+  const deltaLen = statSize - inc.nextReadOffset;
+  if (deltaLen <= 0 || deltaLen > MAX_INCREMENTAL_DELTA_BYTES) {
+    return null;
+  }
+
+  const anchorLen = Math.min(inc.anchorBytes.length, inc.nextReadOffset);
+  const readStart = inc.nextReadOffset - anchorLen;
+  const totalLen = anchorLen + deltaLen;
+
+  let buf: Buffer;
+  try {
+    buf = await readByteRange(filePath, readStart, totalLen);
+  } catch {
+    return null;
+  }
+  if (buf.length !== totalLen) {
+    return null;
+  }
+
+  if (anchorLen > 0) {
+    const actualAnchor = buf.subarray(0, anchorLen);
+    const expectedAnchor =
+      anchorLen === inc.anchorBytes.length
+        ? inc.anchorBytes
+        : inc.anchorBytes.subarray(inc.anchorBytes.length - anchorLen);
+    if (!actualAnchor.equals(expectedAnchor)) {
+      return null;
+    }
+  }
+
+  const deltaBuf = buf.subarray(anchorLen);
+  const lastNlByte = deltaBuf.lastIndexOf(0x0a);
+  const linesToApply: string[] = [];
+  let appliedText = '';
+  let parsedDeltaBytes = 0;
+
+  if (lastNlByte >= 0) {
+    const completeText = deltaBuf.subarray(0, lastNlByte + 1).toString('utf8');
+    appliedText = completeText;
+    for (const line of completeText.split(/\r?\n/)) {
+      linesToApply.push(line);
+    }
+    parsedDeltaBytes = lastNlByte + 1;
+  }
+
+  const trailingBuf = lastNlByte >= 0 ? deltaBuf.subarray(lastNlByte + 1) : deltaBuf;
+  if (trailingBuf.length === 0) {
+    parsedDeltaBytes = deltaBuf.length;
+  } else {
+    const trailingText = trailingBuf.toString('utf8');
+    const trimmed = trailingText.trim();
+    if (!trimmed) {
+      parsedDeltaBytes = deltaBuf.length;
+    } else if (isValidJsonObjectLine(trimmed)) {
+      linesToApply.push(trimmed);
+      appliedText = appliedText ? `${appliedText}${trailingText}` : trailingText;
+      parsedDeltaBytes = deltaBuf.length;
+    }
+  }
+
+  const nextReadOffset = inc.nextReadOffset + parsedDeltaBytes;
+  const anchorEndInBuf = anchorLen + parsedDeltaBytes;
+  const anchorStartInBuf = Math.max(0, anchorEndInBuf - INCREMENTAL_ANCHOR_BYTES);
+  const anchorBytes = Buffer.from(buf.subarray(anchorStartInBuf, anchorEndInBuf));
+
+  return { linesToApply, appliedText, nextReadOffset, anchorBytes };
+}
+
+function createClaudeParseState(): ClaudeParseState {
+  return {
+    messages: [],
+    toolCallsById: new Map<string, ChatToolCall>(),
+    assistantByMessageId: new Map<string, ChatMessage>(),
+    continuedInSessionId: null,
+    seq: 0,
+  };
+}
+
+function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
+  const line = rawLine.trim();
+  if (!line) return;
+
+  let entry: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    entry = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const type = typeof entry.type === 'string' ? entry.type : '';
+  if (type === 'continued-in') {
+    if (typeof entry.continuedInSessionId === 'string' && entry.continuedInSessionId.trim()) {
+      state.continuedInSessionId = entry.continuedInSessionId.trim();
+    }
+    return;
+  }
+
+  if (entry.isSidechain === true) return;
+  const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+
+  // Surface top-level Claude API / system errors (e.g., type: 'error' or system subtype: 'api_error')
+  if (
+    type === 'error' ||
+    (type === 'system' &&
+      (entry.subtype === 'api_error' || entry.level === 'error' || entry.error !== undefined))
+  ) {
+    const errText =
+      extractErrorText(entry.error) ??
+      extractErrorText(entry.message) ??
+      (typeof entry.content === 'string' && entry.content.trim() ? entry.content.trim() : null);
+    if (errText) {
+      const id = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : `err-${++state.seq}`;
+      state.messages.push({
+        id,
+        role: 'assistant',
+        text: formatErrorDisplayText(errText),
+        isError: true,
+        ...(timestamp ? { timestamp } : {}),
+      });
+    }
+    return;
+  }
+
+  if (!type || CLAUDE_SKIP_TYPES.has(type) || type.startsWith('api-request')) {
+    return;
+  }
+
+  const messageObj =
+    entry.message && typeof entry.message === 'object'
+      ? (entry.message as Record<string, unknown>)
+      : null;
+  if (!messageObj) return;
+
+  if (type === 'user') {
+    const content = messageObj.content;
+    if (typeof content === 'string') {
+      const localStdout = extractClaudeLocalCommandStdout(content);
+      if (localStdout) {
+        const id = typeof entry.uuid === 'string' ? entry.uuid : `cmd-${++state.seq}`;
+        state.messages.push({
+          id,
+          role: 'assistant',
+          text: localStdout,
+          ...(timestamp ? { timestamp } : {}),
+        });
+        return;
+      }
+      if (isClaudeSkippedCommandText(content)) return;
+      const cleaned = stripClaudeUserNoise(content);
+      if (!cleaned) return;
+      const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++state.seq}`;
+      state.messages.push({
+        id,
+        role: 'user',
+        text: cleaned,
+        ...(timestamp ? { timestamp } : {}),
+      });
+    } else if (Array.isArray(content)) {
+      const textParts: string[] = [];
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const rec = block as Record<string, unknown>;
+        if (rec.type === 'tool_result') {
+          const toolUseId = typeof rec.tool_use_id === 'string' ? rec.tool_use_id : '';
+          const target = toolUseId ? state.toolCallsById.get(toolUseId) : undefined;
+          if (target) {
+            const outStr = extractTextFromContent(rec.content).trim();
+            if (outStr) {
+              target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
+            }
+            target.status = rec.is_error === true ? 'error' : 'done';
+          }
+        } else if (rec.type === 'text' && typeof rec.text === 'string') {
+          const localStdout = extractClaudeLocalCommandStdout(rec.text);
+          if (localStdout) {
+            const id =
+              typeof entry.uuid === 'string'
+                ? `${entry.uuid}-cmd-${++state.seq}`
+                : `cmd-${++state.seq}`;
+            state.messages.push({
+              id,
+              role: 'assistant',
+              text: localStdout,
+              ...(timestamp ? { timestamp } : {}),
+            });
+            continue;
+          }
+          if (isClaudeSkippedCommandText(rec.text)) continue;
+          const cleaned = stripClaudeUserNoise(rec.text);
+          if (cleaned) {
+            textParts.push(cleaned);
+          }
+        }
+      }
+      if (textParts.length > 0) {
+        const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++state.seq}`;
+        state.messages.push({
+          id,
+          role: 'user',
+          text: textParts.join('\n\n'),
+          ...(timestamp ? { timestamp } : {}),
+        });
+      }
+    }
+    return;
+  }
+
+  if (type === 'assistant') {
+    const msgId = typeof messageObj.id === 'string' && messageObj.id ? messageObj.id : '';
+    const model = typeof messageObj.model === 'string' ? messageObj.model : undefined;
+    const content = messageObj.content;
+
+    let targetMsg: ChatMessage | undefined = msgId
+      ? state.assistantByMessageId.get(msgId)
+      : undefined;
+    if (!targetMsg) {
+      const id = msgId || (typeof entry.uuid === 'string' ? entry.uuid : `a-${++state.seq}`);
+      targetMsg = {
+        id,
+        role: 'assistant',
+        text: '',
+        ...(model ? { model } : {}),
+        ...(timestamp ? { timestamp } : {}),
+      };
+      state.messages.push(targetMsg);
+      if (msgId) {
+        state.assistantByMessageId.set(msgId, targetMsg);
+      }
+    } else {
+      if (model && !targetMsg.model) targetMsg.model = model;
+      if (timestamp) targetMsg.timestamp = timestamp;
+    }
+
+    if (typeof content === 'string') {
+      const trimmed = content.trim();
+      if (trimmed) {
+        targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
+      }
+    } else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const rec = block as Record<string, unknown>;
+        if (rec.type === 'text' && typeof rec.text === 'string') {
+          const trimmed = rec.text.trim();
+          if (trimmed) {
+            targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${trimmed}` : trimmed;
+          }
+        } else if (rec.type === 'thinking' && typeof rec.thinking === 'string') {
+          const trimmed = rec.thinking.trim();
+          if (trimmed) {
+            const combined = targetMsg.thinking ? `${targetMsg.thinking}\n${trimmed}` : trimmed;
+            targetMsg.thinking = truncateText(combined, MAX_THINKING_CHARS);
+          }
+        } else if (rec.type === 'tool_use') {
+          const toolId = typeof rec.id === 'string' && rec.id ? rec.id : `tool-${++state.seq}`;
+          const toolName = typeof rec.name === 'string' && rec.name ? rec.name : 'tool';
+          const toolCall: ChatToolCall = {
+            id: toolId,
+            name: toolName,
+            summary: summarizeToolCall(toolName, rec.input),
+            input: serializeTruncated(rec.input, MAX_TOOL_INPUT_CHARS),
+            status: 'running',
+          };
+          if (!targetMsg.tools) {
+            targetMsg.tools = [];
+          }
+          targetMsg.tools.push(toolCall);
+          state.toolCallsById.set(toolId, toolCall);
+        }
+      }
+    }
+
+    const apiErrText = extractErrorText(entry.error) ?? extractErrorText(messageObj.error);
+    if (entry.isApiErrorMessage === true || apiErrText) {
+      targetMsg.isError = true;
+      if (apiErrText && !targetMsg.text.includes(apiErrText)) {
+        const formatted = formatErrorDisplayText(apiErrText);
+        targetMsg.text = targetMsg.text ? `${targetMsg.text}\n\n${formatted}` : formatted;
+      }
+    }
+  }
+}
+
+function finalizeClaudeTranscript(
+  state: ClaudeParseState,
+  sessionId: string,
+  updatedAt: number,
+  cloneMessages: boolean,
+): { transcript: ChatTranscript; continuedInSessionId: string | null } {
+  const filtered = state.messages.filter(isVisibleChatMessage);
   const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
-  const lastPreview = computeLastPreview(capped);
-  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
+  const outputMessages = cloneMessages ? cloneChatMessages(capped) : capped;
+  const lastPreview = computeLastPreview(outputMessages);
+  const lastActivityAt = resolveLastMessageTimestamp(outputMessages, updatedAt);
 
   return {
     transcript: {
       source: 'claude',
       sessionId,
-      messages: capped,
+      messages: outputMessages,
       lastPreview,
       updatedAt: lastActivityAt,
     },
-    continuedInSessionId,
+    continuedInSessionId: state.continuedInSessionId,
+  };
+}
+
+export function parseClaudeJsonlContent(
+  rawContent: string,
+  sessionId: string,
+  updatedAt: number,
+): { transcript: ChatTranscript; continuedInSessionId: string | null } {
+  const state = createClaudeParseState();
+  for (const rawLine of rawContent.split(/\r?\n/)) {
+    applyClaudeJsonlLine(state, rawLine);
+  }
+  return finalizeClaudeTranscript(state, sessionId, updatedAt, false);
+}
+
+function createCodexParseState(): CodexParseState {
+  return {
+    messages: [],
+    toolCallsById: new Map<string, ChatToolCall>(),
+    currentAssistant: null,
+    currentModel: undefined,
+    seq: 0,
+  };
+}
+
+function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
+  const line = rawLine.trim();
+  if (!line) return;
+
+  let entry: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    entry = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const entryType = typeof entry.type === 'string' ? entry.type : '';
+  const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+
+  if (entryType === 'turn_context' && entry.payload && typeof entry.payload === 'object') {
+    const model = (entry.payload as Record<string, unknown>).model;
+    if (typeof model === 'string' && model) {
+      state.currentModel = model;
+    }
+    return;
+  }
+
+  // Surface Codex error / stream_error / turn_aborted events
+  if (entryType === 'error') {
+    const errText = extractErrorText(entry.payload ?? entry);
+    if (errText) {
+      state.messages.push({
+        id: `err-${++state.seq}`,
+        role: 'assistant',
+        text: formatErrorDisplayText(errText),
+        isError: true,
+        ...(state.currentModel ? { model: state.currentModel } : {}),
+        ...(timestamp ? { timestamp } : {}),
+      });
+      state.currentAssistant = null;
+    }
+    return;
+  }
+
+  if (entryType === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
+    const evPayload = entry.payload as Record<string, unknown>;
+    const evType = typeof evPayload.type === 'string' ? evPayload.type.trim().toLowerCase() : '';
+    if (evType === 'error' || evType === 'stream_error' || evType === 'turn_aborted') {
+      const errText = extractErrorText(evPayload);
+      // Skip empty / generic user-interrupts without an actionable error message
+      const isUserInterrupt =
+        evType === 'turn_aborted' &&
+        typeof evPayload.reason === 'string' &&
+        /^(?:interrupted|user_cancelled|cancelled_by_user)$/i.test(evPayload.reason.trim()) &&
+        !evPayload.message &&
+        !evPayload.error;
+      if (errText && !isUserInterrupt) {
+        state.messages.push({
+          id: `err-${++state.seq}`,
+          role: 'assistant',
+          text: formatErrorDisplayText(errText),
+          isError: true,
+          ...(state.currentModel ? { model: state.currentModel } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        });
+        state.currentAssistant = null;
+      }
+    }
+    return;
+  }
+
+  if (entryType !== 'response_item' || !entry.payload || typeof entry.payload !== 'object') {
+    return;
+  }
+
+  const payload = entry.payload as Record<string, unknown>;
+  const payloadType = typeof payload.type === 'string' ? payload.type : '';
+
+  if (payloadType === 'message') {
+    const role = typeof payload.role === 'string' ? payload.role : '';
+    if (role === 'user') {
+      const parts: string[] = [];
+      const content = payload.content;
+      if (typeof content === 'string') {
+        if (!isCodexSystemWrapper(content)) {
+          parts.push(content.trim());
+        }
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const rec = block as Record<string, unknown>;
+          if (
+            (rec.type === 'input_text' || rec.type === 'text') &&
+            typeof rec.text === 'string' &&
+            !isCodexSystemWrapper(rec.text)
+          ) {
+            parts.push(rec.text.trim());
+          }
+        }
+      }
+      const text = parts.join('\n\n').trim();
+      if (text) {
+        const id = typeof payload.id === 'string' && payload.id ? payload.id : `u-${++state.seq}`;
+        state.messages.push({
+          id,
+          role: 'user',
+          text,
+          ...(timestamp ? { timestamp } : {}),
+        });
+        state.currentAssistant = null;
+      }
+    } else if (role === 'assistant') {
+      const parts: string[] = [];
+      const content = payload.content;
+      if (typeof content === 'string') {
+        if (content.trim()) parts.push(content.trim());
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          const rec = block as Record<string, unknown>;
+          if (
+            (rec.type === 'output_text' || rec.type === 'text') &&
+            typeof rec.text === 'string' &&
+            rec.text.trim()
+          ) {
+            parts.push(rec.text.trim());
+          }
+        }
+      }
+      const text = parts.join('\n\n').trim();
+      if (text) {
+        if (state.currentAssistant && !state.currentAssistant.text) {
+          state.currentAssistant.text = text;
+          if (timestamp) state.currentAssistant.timestamp = timestamp;
+          if (state.currentModel && !state.currentAssistant.model) {
+            state.currentAssistant.model = state.currentModel;
+          }
+        } else {
+          const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++state.seq}`;
+          const msg: ChatMessage = {
+            id,
+            role: 'assistant',
+            text,
+            ...(state.currentModel ? { model: state.currentModel } : {}),
+            ...(timestamp ? { timestamp } : {}),
+          };
+          state.messages.push(msg);
+          state.currentAssistant = msg;
+        }
+      }
+    }
+    return;
+  }
+
+  if (payloadType === 'reasoning') {
+    const summaryParts: string[] = [];
+    const summary = payload.summary;
+    if (typeof summary === 'string') {
+      if (summary.trim()) summaryParts.push(summary.trim());
+    } else if (Array.isArray(summary)) {
+      for (const item of summary) {
+        if (typeof item === 'string' && item.trim()) {
+          summaryParts.push(item.trim());
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.text === 'string' && rec.text.trim()) {
+            summaryParts.push(rec.text.trim());
+          }
+        }
+      }
+    }
+    const thinkingText = summaryParts.join('\n').trim();
+    if (thinkingText) {
+      if (!state.currentAssistant) {
+        const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++state.seq}`;
+        state.currentAssistant = {
+          id,
+          role: 'assistant',
+          text: '',
+          ...(state.currentModel ? { model: state.currentModel } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        };
+        state.messages.push(state.currentAssistant);
+      }
+      const combined = state.currentAssistant.thinking
+        ? `${state.currentAssistant.thinking}\n${thinkingText}`
+        : thinkingText;
+      state.currentAssistant.thinking = truncateText(combined, MAX_THINKING_CHARS);
+    }
+    return;
+  }
+
+  if (payloadType === 'custom_tool_call' || payloadType === 'function_call') {
+    const callId =
+      typeof payload.call_id === 'string' && payload.call_id
+        ? payload.call_id
+        : typeof payload.id === 'string' && payload.id
+          ? payload.id
+          : `tool-${++state.seq}`;
+    const toolName = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
+    const rawInput = payload.input !== undefined ? payload.input : payload.arguments;
+
+    const toolCall: ChatToolCall = {
+      id: callId,
+      name: toolName,
+      summary: summarizeToolCall(toolName, rawInput),
+      input: serializeTruncated(rawInput, MAX_TOOL_INPUT_CHARS),
+      status: 'running',
+    };
+
+    if (!state.currentAssistant) {
+      const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++state.seq}`;
+      state.currentAssistant = {
+        id,
+        role: 'assistant',
+        text: '',
+        tools: [],
+        ...(state.currentModel ? { model: state.currentModel } : {}),
+        ...(timestamp ? { timestamp } : {}),
+      };
+      state.messages.push(state.currentAssistant);
+    }
+    if (!state.currentAssistant.tools) {
+      state.currentAssistant.tools = [];
+    }
+    state.currentAssistant.tools.push(toolCall);
+    state.toolCallsById.set(callId, toolCall);
+    return;
+  }
+
+  if (payloadType === 'custom_tool_call_output' || payloadType === 'function_call_output') {
+    const callId =
+      typeof payload.call_id === 'string' && payload.call_id
+        ? payload.call_id
+        : typeof payload.id === 'string' && payload.id
+          ? payload.id
+          : '';
+    const target = callId ? state.toolCallsById.get(callId) : undefined;
+    if (target) {
+      const outStr = extractTextFromContent(payload.output).trim();
+      if (outStr) {
+        target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
+      }
+      const isErr =
+        payload.is_error === true ||
+        payload.status === 'error' ||
+        payload.status === 'failed';
+      target.status = isErr ? 'error' : 'done';
+    }
+  }
+}
+
+function finalizeLinearTranscript(
+  source: 'codex' | 'copilot',
+  state: CodexParseState | CopilotParseState,
+  sessionId: string,
+  updatedAt: number,
+  cloneMessages: boolean,
+): ChatTranscript {
+  const filtered = state.messages.filter(isVisibleChatMessage);
+  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
+  const outputMessages = cloneMessages ? cloneChatMessages(capped) : capped;
+  const lastPreview = computeLastPreview(outputMessages);
+  const lastActivityAt = resolveLastMessageTimestamp(outputMessages, updatedAt);
+
+  return {
+    source,
+    sessionId,
+    messages: outputMessages,
+    lastPreview,
+    updatedAt: lastActivityAt,
   };
 }
 
@@ -1034,276 +1641,248 @@ export function parseCodexJsonlContent(
   sessionId: string,
   updatedAt: number,
 ): ChatTranscript {
-  const lines = rawContent.split(/\r?\n/);
-  const messages: ChatMessage[] = [];
-  const toolCallsById = new Map<string, ChatToolCall>();
-  let currentAssistant: ChatMessage | null = null;
-  let currentModel: string | undefined;
-  let seq = 0;
+  const state = createCodexParseState();
+  for (const rawLine of rawContent.split(/\r?\n/)) {
+    applyCodexJsonlLine(state, rawLine);
+  }
+  return finalizeLinearTranscript('codex', state, sessionId, updatedAt, false);
+}
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
+function createCopilotParseState(): CopilotParseState {
+  return {
+    messages: [],
+    toolCallsById: new Map<string, ChatToolCall>(),
+    currentAssistant: null,
+    seq: 0,
+  };
+}
 
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
+function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void {
+  const line = rawLine.trim();
+  if (!line) return;
+
+  let entry: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    entry = parsed as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const type = typeof entry.type === 'string' ? entry.type : '';
+  const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
+  const data =
+    entry.data && typeof entry.data === 'object'
+      ? (entry.data as Record<string, unknown>)
+      : null;
+
+  if (type === 'user.message') {
+    if (!data) return;
+    if (data.source === 'memory') return;
+    if (typeof data.content !== 'string') return;
+    const text = data.content.trim();
+    if (!text) return;
+    const id =
+      (typeof entry.id === 'string' && entry.id) ||
+      (typeof data.messageId === 'string' && data.messageId) ||
+      `u-${++state.seq}`;
+    state.messages.push({
+      id,
+      role: 'user',
+      text,
+      ...(timestamp ? { timestamp } : {}),
+    });
+    state.currentAssistant = null;
+    return;
+  }
+
+  if (type === 'assistant.message') {
+    if (!data) return;
+    const text = typeof data.content === 'string' ? data.content.trim() : '';
+    const model = typeof data.model === 'string' && data.model ? data.model : undefined;
+    const thinking = typeof data.reasoningText === 'string' ? data.reasoningText.trim() : '';
+    const toolRequests = Array.isArray(data.toolRequests) ? data.toolRequests : [];
+
+    if (!text && !thinking && toolRequests.length === 0) {
+      return;
     }
 
-    const entryType = typeof entry.type === 'string' ? entry.type : '';
-    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
-
-    if (entryType === 'turn_context' && entry.payload && typeof entry.payload === 'object') {
-      const model = (entry.payload as Record<string, unknown>).model;
-      if (typeof model === 'string' && model) {
-        currentModel = model;
-      }
-      continue;
+    if (!state.currentAssistant) {
+      const id =
+        (typeof entry.id === 'string' && entry.id) ||
+        (typeof data.messageId === 'string' && data.messageId) ||
+        `a-${++state.seq}`;
+      state.currentAssistant = {
+        id,
+        role: 'assistant',
+        text: '',
+        ...(model ? { model } : {}),
+        ...(timestamp ? { timestamp } : {}),
+      };
+      state.messages.push(state.currentAssistant);
+    } else {
+      if (model && !state.currentAssistant.model) state.currentAssistant.model = model;
+      if (timestamp) state.currentAssistant.timestamp = timestamp;
     }
 
-    // Surface Codex error / stream_error / turn_aborted events
-    if (entryType === 'error') {
-      const errText = extractErrorText(entry.payload ?? entry);
-      if (errText) {
-        messages.push({
-          id: `err-${++seq}`,
-          role: 'assistant',
-          text: formatErrorDisplayText(errText),
-          isError: true,
-          ...(currentModel ? { model: currentModel } : {}),
-          ...(timestamp ? { timestamp } : {}),
-        });
-        currentAssistant = null;
-      }
-      continue;
-    }
-
-    if (entryType === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
-      const evPayload = entry.payload as Record<string, unknown>;
-      const evType = typeof evPayload.type === 'string' ? evPayload.type.trim().toLowerCase() : '';
-      if (evType === 'error' || evType === 'stream_error' || evType === 'turn_aborted') {
-        const errText = extractErrorText(evPayload);
-        // Skip empty / generic user-interrupts without an actionable error message
-        const isUserInterrupt =
-          evType === 'turn_aborted' &&
-          typeof evPayload.reason === 'string' &&
-          /^(?:interrupted|user_cancelled|cancelled_by_user)$/i.test(evPayload.reason.trim()) &&
-          !evPayload.message &&
-          !evPayload.error;
-        if (errText && !isUserInterrupt) {
-          messages.push({
-            id: `err-${++seq}`,
-            role: 'assistant',
-            text: formatErrorDisplayText(errText),
-            isError: true,
-            ...(currentModel ? { model: currentModel } : {}),
-            ...(timestamp ? { timestamp } : {}),
-          });
-          currentAssistant = null;
+    if (text) {
+      if (!state.currentAssistant.text) {
+        state.currentAssistant.text = text;
+      } else {
+        const existingParts = state.currentAssistant.text.split('\n\n');
+        if (
+          state.currentAssistant.text !== text &&
+          existingParts[existingParts.length - 1] !== text
+        ) {
+          state.currentAssistant.text = `${state.currentAssistant.text}\n\n${text}`;
         }
       }
-      continue;
     }
 
-    if (entryType !== 'response_item' || !entry.payload || typeof entry.payload !== 'object') {
-      continue;
-    }
-
-    const payload = entry.payload as Record<string, unknown>;
-    const payloadType = typeof payload.type === 'string' ? payload.type : '';
-
-    if (payloadType === 'message') {
-      const role = typeof payload.role === 'string' ? payload.role : '';
-      if (role === 'user') {
-        const parts: string[] = [];
-        const content = payload.content;
-        if (typeof content === 'string') {
-          if (!isCodexSystemWrapper(content)) {
-            parts.push(content.trim());
-          }
-        } else if (Array.isArray(content)) {
-          for (const block of content) {
-            if (!block || typeof block !== 'object') continue;
-            const rec = block as Record<string, unknown>;
-            if (
-              (rec.type === 'input_text' || rec.type === 'text') &&
-              typeof rec.text === 'string' &&
-              !isCodexSystemWrapper(rec.text)
-            ) {
-              parts.push(rec.text.trim());
-            }
-          }
-        }
-        const text = parts.join('\n\n').trim();
-        if (text) {
-          const id = typeof payload.id === 'string' && payload.id ? payload.id : `u-${++seq}`;
-          messages.push({
-            id,
-            role: 'user',
-            text,
-            ...(timestamp ? { timestamp } : {}),
-          });
-          currentAssistant = null;
-        }
-      } else if (role === 'assistant') {
-        const parts: string[] = [];
-        const content = payload.content;
-        if (typeof content === 'string') {
-          if (content.trim()) parts.push(content.trim());
-        } else if (Array.isArray(content)) {
-          for (const block of content) {
-            if (!block || typeof block !== 'object') continue;
-            const rec = block as Record<string, unknown>;
-            if (
-              (rec.type === 'output_text' || rec.type === 'text') &&
-              typeof rec.text === 'string' &&
-              rec.text.trim()
-            ) {
-              parts.push(rec.text.trim());
-            }
-          }
-        }
-        const text = parts.join('\n\n').trim();
-        if (text) {
-          if (currentAssistant && !currentAssistant.text) {
-            currentAssistant.text = text;
-            if (timestamp) currentAssistant.timestamp = timestamp;
-            if (currentModel && !currentAssistant.model) currentAssistant.model = currentModel;
-          } else {
-            const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
-            const msg: ChatMessage = {
-              id,
-              role: 'assistant',
-              text,
-              ...(currentModel ? { model: currentModel } : {}),
-              ...(timestamp ? { timestamp } : {}),
-            };
-            messages.push(msg);
-            currentAssistant = msg;
-          }
-        }
+    if (thinking) {
+      if (!state.currentAssistant.thinking) {
+        state.currentAssistant.thinking = truncateText(thinking, MAX_THINKING_CHARS);
+      } else if (!state.currentAssistant.thinking.includes(thinking)) {
+        state.currentAssistant.thinking = truncateText(
+          `${state.currentAssistant.thinking}\n${thinking}`,
+          MAX_THINKING_CHARS,
+        );
       }
-      continue;
     }
 
-    if (payloadType === 'reasoning') {
-      const summaryParts: string[] = [];
-      const summary = payload.summary;
-      if (typeof summary === 'string') {
-        if (summary.trim()) summaryParts.push(summary.trim());
-      } else if (Array.isArray(summary)) {
-        for (const item of summary) {
-          if (typeof item === 'string' && item.trim()) {
-            summaryParts.push(item.trim());
-          } else if (item && typeof item === 'object') {
-            const rec = item as Record<string, unknown>;
-            if (typeof rec.text === 'string' && rec.text.trim()) {
-              summaryParts.push(rec.text.trim());
-            }
-          }
-        }
-      }
-      const thinkingText = summaryParts.join('\n').trim();
-      if (thinkingText) {
-        if (!currentAssistant) {
-          const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
-          currentAssistant = {
-            id,
-            role: 'assistant',
-            text: '',
-            ...(currentModel ? { model: currentModel } : {}),
-            ...(timestamp ? { timestamp } : {}),
-          };
-          messages.push(currentAssistant);
-        }
-        const combined = currentAssistant.thinking
-          ? `${currentAssistant.thinking}\n${thinkingText}`
-          : thinkingText;
-        currentAssistant.thinking = truncateText(combined, MAX_THINKING_CHARS);
-      }
-      continue;
-    }
-
-    if (payloadType === 'custom_tool_call' || payloadType === 'function_call') {
-      const callId =
-        typeof payload.call_id === 'string' && payload.call_id
-          ? payload.call_id
-          : typeof payload.id === 'string' && payload.id
-            ? payload.id
-            : `tool-${++seq}`;
-      const toolName = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
-      const rawInput = payload.input !== undefined ? payload.input : payload.arguments;
-
+    for (const rawReq of toolRequests) {
+      if (!rawReq || typeof rawReq !== 'object') continue;
+      const req = rawReq as Record<string, unknown>;
+      const toolCallId =
+        typeof req.toolCallId === 'string' && req.toolCallId
+          ? req.toolCallId
+          : `tool-${++state.seq}`;
+      if (state.toolCallsById.has(toolCallId)) continue;
+      const name = typeof req.name === 'string' && req.name ? req.name : 'tool';
       const toolCall: ChatToolCall = {
-        id: callId,
-        name: toolName,
-        summary: summarizeToolCall(toolName, rawInput),
-        input: serializeTruncated(rawInput, MAX_TOOL_INPUT_CHARS),
+        id: toolCallId,
+        name,
+        summary: summarizeToolCall(name, req.arguments),
+        input: serializeTruncated(req.arguments, MAX_TOOL_INPUT_CHARS),
         status: 'running',
       };
+      if (!state.currentAssistant.tools) {
+        state.currentAssistant.tools = [];
+      }
+      state.currentAssistant.tools.push(toolCall);
+      state.toolCallsById.set(toolCallId, toolCall);
+    }
+    return;
+  }
 
-      if (!currentAssistant) {
-        const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++seq}`;
-        currentAssistant = {
+  if (type === 'tool.execution_start') {
+    if (!data) return;
+    const toolCallId =
+      typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
+    const toolTitle =
+      typeof data.toolTitle === 'string' && data.toolTitle.trim()
+        ? collapseOneLine(data.toolTitle)
+        : '';
+    const existing = toolCallId ? state.toolCallsById.get(toolCallId) : undefined;
+    if (existing) {
+      if (toolTitle) {
+        existing.summary = toolTitle;
+      }
+      if (!existing.input && data.arguments !== undefined) {
+        existing.input = serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS);
+      }
+    } else {
+      if (!state.currentAssistant) {
+        const id = (typeof entry.id === 'string' && entry.id) || `a-${++state.seq}`;
+        state.currentAssistant = {
           id,
           role: 'assistant',
           text: '',
           tools: [],
-          ...(currentModel ? { model: currentModel } : {}),
           ...(timestamp ? { timestamp } : {}),
         };
-        messages.push(currentAssistant);
+        state.messages.push(state.currentAssistant);
       }
-      if (!currentAssistant.tools) {
-        currentAssistant.tools = [];
+      const id = toolCallId || `tool-${++state.seq}`;
+      const name = typeof data.toolName === 'string' && data.toolName ? data.toolName : 'tool';
+      const toolCall: ChatToolCall = {
+        id,
+        name,
+        summary: toolTitle || summarizeToolCall(name, data.arguments),
+        input: serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS),
+        status: 'running',
+      };
+      if (!state.currentAssistant.tools) {
+        state.currentAssistant.tools = [];
       }
-      currentAssistant.tools.push(toolCall);
-      toolCallsById.set(callId, toolCall);
-      continue;
+      state.currentAssistant.tools.push(toolCall);
+      state.toolCallsById.set(id, toolCall);
     }
-
-    if (payloadType === 'custom_tool_call_output' || payloadType === 'function_call_output') {
-      const callId =
-        typeof payload.call_id === 'string' && payload.call_id
-          ? payload.call_id
-          : typeof payload.id === 'string' && payload.id
-            ? payload.id
-            : '';
-      const target = callId ? toolCallsById.get(callId) : undefined;
-      if (target) {
-        const outStr = extractTextFromContent(payload.output).trim();
-        if (outStr) {
-          target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
-        }
-        const isErr =
-          payload.is_error === true ||
-          payload.status === 'error' ||
-          payload.status === 'failed';
-        target.status = isErr ? 'error' : 'done';
-      }
-    }
+    return;
   }
 
-  const filtered = messages.filter(
-    (m) =>
-      m.role === 'user' ||
-      m.text.trim().length > 0 ||
-      Boolean(m.thinking) ||
-      (m.tools && m.tools.length > 0),
-  );
-  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
-  const lastPreview = computeLastPreview(capped);
-  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
+  if (type === 'tool.execution_complete') {
+    if (!data) return;
+    const toolCallId =
+      typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
+    const target = toolCallId ? state.toolCallsById.get(toolCallId) : undefined;
+    if (target) {
+      target.status = data.success === false ? 'error' : 'done';
+      const rawResult =
+        data.result &&
+        typeof data.result === 'object' &&
+        !Array.isArray(data.result) &&
+        (data.result as Record<string, unknown>).content !== undefined
+          ? (data.result as Record<string, unknown>).content
+          : data.result;
+      const output = serializeTruncated(rawResult, MAX_TOOL_OUTPUT_CHARS);
+      if (output !== undefined) {
+        target.output = output;
+      }
+    }
+    return;
+  }
 
-  return {
-    source: 'codex',
-    sessionId,
-    messages: capped,
-    lastPreview,
-    updatedAt: lastActivityAt,
-  };
+  if (type === 'assistant.turn_end') {
+    if (state.currentAssistant?.tools) {
+      for (const tool of state.currentAssistant.tools) {
+        if (tool.status === 'running') {
+          tool.status = 'done';
+        }
+      }
+    }
+    return;
+  }
+
+  // Surface Copilot session / turn / API errors
+  if (
+    type === 'session.error' ||
+    type === 'assistant.error' ||
+    type === 'assistant.turn_error' ||
+    type === 'error' ||
+    type.endsWith('.error')
+  ) {
+    if (state.currentAssistant?.tools) {
+      for (const tool of state.currentAssistant.tools) {
+        if (tool.status === 'running') {
+          tool.status = 'error';
+        }
+      }
+    }
+    const errText = extractErrorText(data ?? entry);
+    if (errText) {
+      const id = (typeof entry.id === 'string' && entry.id) || `err-${++state.seq}`;
+      state.messages.push({
+        id,
+        role: 'assistant',
+        text: formatErrorDisplayText(errText),
+        isError: true,
+        ...(timestamp ? { timestamp } : {}),
+      });
+      state.currentAssistant = null;
+    }
+  }
 }
 
 export function parseCopilotEventsJsonl(
@@ -1311,254 +1890,11 @@ export function parseCopilotEventsJsonl(
   sessionId: string,
   updatedAt: number,
 ): ChatTranscript {
-  const lines = rawContent.split(/\r?\n/);
-  const messages: ChatMessage[] = [];
-  const toolCallsById = new Map<string, ChatToolCall>();
-  let currentAssistant: ChatMessage | null = null;
-  let seq = 0;
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    const type = typeof entry.type === 'string' ? entry.type : '';
-    const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
-    const data =
-      entry.data && typeof entry.data === 'object'
-        ? (entry.data as Record<string, unknown>)
-        : null;
-
-    if (type === 'user.message') {
-      if (!data) continue;
-      if (data.source === 'memory') continue;
-      if (typeof data.content !== 'string') continue;
-      const text = data.content.trim();
-      if (!text) continue;
-      const id =
-        (typeof entry.id === 'string' && entry.id) ||
-        (typeof data.messageId === 'string' && data.messageId) ||
-        `u-${++seq}`;
-      messages.push({
-        id,
-        role: 'user',
-        text,
-        ...(timestamp ? { timestamp } : {}),
-      });
-      currentAssistant = null;
-      continue;
-    }
-
-    if (type === 'assistant.message') {
-      if (!data) continue;
-      const text = typeof data.content === 'string' ? data.content.trim() : '';
-      const model = typeof data.model === 'string' && data.model ? data.model : undefined;
-      const thinking = typeof data.reasoningText === 'string' ? data.reasoningText.trim() : '';
-      const toolRequests = Array.isArray(data.toolRequests) ? data.toolRequests : [];
-
-      if (!text && !thinking && toolRequests.length === 0) {
-        continue;
-      }
-
-      if (!currentAssistant) {
-        const id =
-          (typeof entry.id === 'string' && entry.id) ||
-          (typeof data.messageId === 'string' && data.messageId) ||
-          `a-${++seq}`;
-        currentAssistant = {
-          id,
-          role: 'assistant',
-          text: '',
-          ...(model ? { model } : {}),
-          ...(timestamp ? { timestamp } : {}),
-        };
-        messages.push(currentAssistant);
-      } else {
-        if (model && !currentAssistant.model) currentAssistant.model = model;
-        if (timestamp) currentAssistant.timestamp = timestamp;
-      }
-
-      if (text) {
-        if (!currentAssistant.text) {
-          currentAssistant.text = text;
-        } else {
-          const existingParts = currentAssistant.text.split('\n\n');
-          if (currentAssistant.text !== text && existingParts[existingParts.length - 1] !== text) {
-            currentAssistant.text = `${currentAssistant.text}\n\n${text}`;
-          }
-        }
-      }
-
-      if (thinking) {
-        if (!currentAssistant.thinking) {
-          currentAssistant.thinking = truncateText(thinking, MAX_THINKING_CHARS);
-        } else if (!currentAssistant.thinking.includes(thinking)) {
-          currentAssistant.thinking = truncateText(
-            `${currentAssistant.thinking}\n${thinking}`,
-            MAX_THINKING_CHARS,
-          );
-        }
-      }
-
-      for (const rawReq of toolRequests) {
-        if (!rawReq || typeof rawReq !== 'object') continue;
-        const req = rawReq as Record<string, unknown>;
-        const toolCallId =
-          typeof req.toolCallId === 'string' && req.toolCallId
-            ? req.toolCallId
-            : `tool-${++seq}`;
-        if (toolCallsById.has(toolCallId)) continue;
-        const name = typeof req.name === 'string' && req.name ? req.name : 'tool';
-        const toolCall: ChatToolCall = {
-          id: toolCallId,
-          name,
-          summary: summarizeToolCall(name, req.arguments),
-          input: serializeTruncated(req.arguments, MAX_TOOL_INPUT_CHARS),
-          status: 'running',
-        };
-        if (!currentAssistant.tools) {
-          currentAssistant.tools = [];
-        }
-        currentAssistant.tools.push(toolCall);
-        toolCallsById.set(toolCallId, toolCall);
-      }
-      continue;
-    }
-
-    if (type === 'tool.execution_start') {
-      if (!data) continue;
-      const toolCallId =
-        typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
-      const toolTitle =
-        typeof data.toolTitle === 'string' && data.toolTitle.trim()
-          ? collapseOneLine(data.toolTitle)
-          : '';
-      const existing = toolCallId ? toolCallsById.get(toolCallId) : undefined;
-      if (existing) {
-        if (toolTitle) {
-          existing.summary = toolTitle;
-        }
-        if (!existing.input && data.arguments !== undefined) {
-          existing.input = serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS);
-        }
-      } else {
-        if (!currentAssistant) {
-          const id = (typeof entry.id === 'string' && entry.id) || `a-${++seq}`;
-          currentAssistant = {
-            id,
-            role: 'assistant',
-            text: '',
-            tools: [],
-            ...(timestamp ? { timestamp } : {}),
-          };
-          messages.push(currentAssistant);
-        }
-        const id = toolCallId || `tool-${++seq}`;
-        const name = typeof data.toolName === 'string' && data.toolName ? data.toolName : 'tool';
-        const toolCall: ChatToolCall = {
-          id,
-          name,
-          summary: toolTitle || summarizeToolCall(name, data.arguments),
-          input: serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS),
-          status: 'running',
-        };
-        if (!currentAssistant.tools) {
-          currentAssistant.tools = [];
-        }
-        currentAssistant.tools.push(toolCall);
-        toolCallsById.set(id, toolCall);
-      }
-      continue;
-    }
-
-    if (type === 'tool.execution_complete') {
-      if (!data) continue;
-      const toolCallId =
-        typeof data.toolCallId === 'string' && data.toolCallId ? data.toolCallId : '';
-      const target = toolCallId ? toolCallsById.get(toolCallId) : undefined;
-      if (target) {
-        target.status = data.success === false ? 'error' : 'done';
-        const rawResult =
-          data.result &&
-          typeof data.result === 'object' &&
-          !Array.isArray(data.result) &&
-          (data.result as Record<string, unknown>).content !== undefined
-            ? (data.result as Record<string, unknown>).content
-            : data.result;
-        const output = serializeTruncated(rawResult, MAX_TOOL_OUTPUT_CHARS);
-        if (output !== undefined) {
-          target.output = output;
-        }
-      }
-      continue;
-    }
-
-    if (type === 'assistant.turn_end') {
-      if (currentAssistant?.tools) {
-        for (const tool of currentAssistant.tools) {
-          if (tool.status === 'running') {
-            tool.status = 'done';
-          }
-        }
-      }
-      continue;
-    }
-
-    // Surface Copilot session / turn / API errors
-    if (
-      type === 'session.error' ||
-      type === 'assistant.error' ||
-      type === 'assistant.turn_error' ||
-      type === 'error' ||
-      type.endsWith('.error')
-    ) {
-      if (currentAssistant?.tools) {
-        for (const tool of currentAssistant.tools) {
-          if (tool.status === 'running') {
-            tool.status = 'error';
-          }
-        }
-      }
-      const errText = extractErrorText(data ?? entry);
-      if (errText) {
-        const id = (typeof entry.id === 'string' && entry.id) || `err-${++seq}`;
-        messages.push({
-          id,
-          role: 'assistant',
-          text: formatErrorDisplayText(errText),
-          isError: true,
-          ...(timestamp ? { timestamp } : {}),
-        });
-        currentAssistant = null;
-      }
-      continue;
-    }
+  const state = createCopilotParseState();
+  for (const rawLine of rawContent.split(/\r?\n/)) {
+    applyCopilotJsonlLine(state, rawLine);
   }
-
-  const filtered = messages.filter(
-    (m) =>
-      m.role === 'user' ||
-      m.text.trim().length > 0 ||
-      Boolean(m.thinking) ||
-      (m.tools && m.tools.length > 0),
-  );
-  const capped = filtered.length > MAX_MESSAGES ? filtered.slice(-MAX_MESSAGES) : filtered;
-  const lastPreview = computeLastPreview(capped);
-  const lastActivityAt = resolveLastMessageTimestamp(capped, updatedAt);
-
-  return {
-    source: 'copilot',
-    sessionId,
-    messages: capped,
-    lastPreview,
-    updatedAt: lastActivityAt,
-  };
+  return finalizeLinearTranscript('copilot', state, sessionId, updatedAt, false);
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -1636,19 +1972,85 @@ async function readOrParseClaudeFile(
     return cached;
   }
 
+  const inc = incrementalTranscriptCache.get(filePath);
+  if (inc && inc.kind === 'claude' && inc.sessionId === sessionId) {
+    try {
+      const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
+      if (chunk) {
+        for (const line of chunk.linesToApply) {
+          applyClaudeJsonlLine(inc.state, line);
+        }
+        pruneClaudeParseState(inc.state);
+        if (chunk.appliedText) {
+          for (const title of extractTitlesFromText(chunk.appliedText)) {
+            inc.titles.add(title);
+          }
+        }
+        inc.mtimeMs = stat.mtimeMs;
+        inc.size = stat.size;
+        inc.nextReadOffset = chunk.nextReadOffset;
+        inc.anchorBytes = chunk.anchorBytes;
+
+        const { transcript, continuedInSessionId } = finalizeClaudeTranscript(
+          inc.state,
+          sessionId,
+          Math.round(stat.mtimeMs),
+          true,
+        );
+        const entry: CachedTranscriptEntry = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          transcript,
+          continuedInSessionId,
+          titles: new Set(inc.titles),
+        };
+        transcriptCache.set(filePath, entry);
+        return entry;
+      }
+    } catch {
+      incrementalTranscriptCache.delete(filePath);
+    }
+  }
+
   let raw: string;
+  let truncatedHead: boolean;
   try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
+    const tail = await readTailUtf8(filePath, stat.size);
+    raw = tail.text;
+    truncatedHead = tail.truncatedHead;
   } catch {
     return null;
   }
 
-  const { transcript, continuedInSessionId } = parseClaudeJsonlContent(
-    raw,
+  const state = createClaudeParseState();
+  for (const line of raw.split(/\r?\n/)) {
+    applyClaudeJsonlLine(state, line);
+  }
+  pruneClaudeParseState(state);
+
+  const titles = extractTitlesFromText(raw);
+  const cursor = computeInitialIncrementalCursor(raw, stat.size, truncatedHead);
+  if (cursor) {
+    incrementalTranscriptCache.set(filePath, {
+      kind: 'claude',
+      sessionId,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      nextReadOffset: cursor.nextReadOffset,
+      anchorBytes: cursor.anchorBytes,
+      titles: new Set(titles),
+      state,
+    });
+  } else {
+    incrementalTranscriptCache.delete(filePath);
+  }
+
+  const { transcript, continuedInSessionId } = finalizeClaudeTranscript(
+    state,
     sessionId,
     Math.round(stat.mtimeMs),
+    Boolean(cursor),
   );
-  const titles = extractTitlesFromText(raw);
   const entry: CachedTranscriptEntry = {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
@@ -1949,6 +2351,38 @@ function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: s
   return false;
 }
 
+async function readCodexSessionIdFromHead(filePath: string, size: number): Promise<string | null> {
+  const head = await readFileHead(filePath, size, 4096);
+  for (const rawLine of head.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as Record<string, unknown>;
+      if (entry.type === 'session_meta' && entry.payload && typeof entry.payload === 'object') {
+        const rawId = (entry.payload as Record<string, unknown>).id;
+        if (typeof rawId === 'string' && rawId.trim()) {
+          return rawId.trim();
+        }
+        break;
+      }
+    } catch {
+      if (line.includes('"session_meta"')) {
+        const m = /"id"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(line);
+        if (m) {
+          try {
+            const decoded = JSON.parse(`"${m[1]}"`) as string;
+            if (decoded.trim()) return decoded.trim();
+          } catch {
+            if (m[1].trim()) return m[1].trim();
+          }
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
 async function readOrParseCodexFile(
   filePath: string,
   sessionId: string,
@@ -1966,14 +2400,84 @@ async function readOrParseCodexFile(
     return cached.transcript;
   }
 
+  const resolvedSessionId =
+    sessionId ||
+    (await readCodexSessionIdFromHead(filePath, stat.size)) ||
+    path.basename(filePath, '.jsonl');
+
+  const inc = incrementalTranscriptCache.get(filePath);
+  if (inc && inc.kind === 'codex' && inc.sessionId === resolvedSessionId) {
+    try {
+      const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
+      if (chunk) {
+        for (const line of chunk.linesToApply) {
+          applyCodexJsonlLine(inc.state, line);
+        }
+        pruneLinearParseState(inc.state);
+        inc.mtimeMs = stat.mtimeMs;
+        inc.size = stat.size;
+        inc.nextReadOffset = chunk.nextReadOffset;
+        inc.anchorBytes = chunk.anchorBytes;
+
+        const transcript = finalizeLinearTranscript(
+          'codex',
+          inc.state,
+          resolvedSessionId,
+          Math.round(stat.mtimeMs),
+          true,
+        );
+        transcriptCache.set(filePath, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          transcript,
+          continuedInSessionId: null,
+          titles: new Set(),
+        });
+        return transcript;
+      }
+    } catch {
+      incrementalTranscriptCache.delete(filePath);
+    }
+  }
+
   let raw: string;
+  let truncatedHead: boolean;
   try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
+    const tail = await readTailUtf8(filePath, stat.size);
+    raw = tail.text;
+    truncatedHead = tail.truncatedHead;
   } catch {
     return null;
   }
 
-  const transcript = parseCodexJsonlContent(raw, sessionId, Math.round(stat.mtimeMs));
+  const state = createCodexParseState();
+  for (const line of raw.split(/\r?\n/)) {
+    applyCodexJsonlLine(state, line);
+  }
+  pruneLinearParseState(state);
+
+  const cursor = computeInitialIncrementalCursor(raw, stat.size, truncatedHead);
+  if (cursor) {
+    incrementalTranscriptCache.set(filePath, {
+      kind: 'codex',
+      sessionId: resolvedSessionId,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      nextReadOffset: cursor.nextReadOffset,
+      anchorBytes: cursor.anchorBytes,
+      state,
+    });
+  } else {
+    incrementalTranscriptCache.delete(filePath);
+  }
+
+  const transcript = finalizeLinearTranscript(
+    'codex',
+    state,
+    resolvedSessionId,
+    Math.round(stat.mtimeMs),
+    Boolean(cursor),
+  );
 
   transcriptCache.set(filePath, {
     mtimeMs: stat.mtimeMs,
@@ -2124,14 +2628,79 @@ async function readOrParseCopilotFile(
     return cached.transcript;
   }
 
+  const inc = incrementalTranscriptCache.get(filePath);
+  if (inc && inc.kind === 'copilot' && inc.sessionId === sessionId) {
+    try {
+      const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
+      if (chunk) {
+        for (const line of chunk.linesToApply) {
+          applyCopilotJsonlLine(inc.state, line);
+        }
+        pruneLinearParseState(inc.state);
+        inc.mtimeMs = stat.mtimeMs;
+        inc.size = stat.size;
+        inc.nextReadOffset = chunk.nextReadOffset;
+        inc.anchorBytes = chunk.anchorBytes;
+
+        const transcript = finalizeLinearTranscript(
+          'copilot',
+          inc.state,
+          sessionId,
+          Math.round(stat.mtimeMs),
+          true,
+        );
+        transcriptCache.set(filePath, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          transcript,
+          continuedInSessionId: null,
+          titles: new Set(),
+        });
+        return transcript;
+      }
+    } catch {
+      incrementalTranscriptCache.delete(filePath);
+    }
+  }
+
   let raw: string;
+  let truncatedHead: boolean;
   try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
+    const tail = await readTailUtf8(filePath, stat.size);
+    raw = tail.text;
+    truncatedHead = tail.truncatedHead;
   } catch {
     return null;
   }
 
-  const transcript = parseCopilotEventsJsonl(raw, sessionId, Math.round(stat.mtimeMs));
+  const state = createCopilotParseState();
+  for (const line of raw.split(/\r?\n/)) {
+    applyCopilotJsonlLine(state, line);
+  }
+  pruneLinearParseState(state);
+
+  const cursor = computeInitialIncrementalCursor(raw, stat.size, truncatedHead);
+  if (cursor) {
+    incrementalTranscriptCache.set(filePath, {
+      kind: 'copilot',
+      sessionId,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      nextReadOffset: cursor.nextReadOffset,
+      anchorBytes: cursor.anchorBytes,
+      state,
+    });
+  } else {
+    incrementalTranscriptCache.delete(filePath);
+  }
+
+  const transcript = finalizeLinearTranscript(
+    'copilot',
+    state,
+    sessionId,
+    Math.round(stat.mtimeMs),
+    Boolean(cursor),
+  );
 
   transcriptCache.set(filePath, {
     mtimeMs: stat.mtimeMs,
@@ -2937,13 +3506,32 @@ async function readOrParsePiFile(
   }
 
   let raw: string;
+  let truncatedHead: boolean;
   try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
+    const tail = await readTailUtf8(filePath, stat.size, MAX_PI_TAIL_READ_BYTES);
+    raw = tail.text;
+    truncatedHead = tail.truncatedHead;
   } catch {
     return null;
   }
 
-  const transcript = parsePiJsonlContent(raw, fallbackSessionId, Math.round(stat.mtimeMs));
+  let resolvedFallbackSessionId = fallbackSessionId;
+  if (truncatedHead) {
+    const head = await readFileHead(filePath, stat.size, 4096);
+    const firstLine = head.split(/\r?\n/, 1)[0]?.trim();
+    if (firstLine) {
+      try {
+        const parsed = JSON.parse(firstLine) as Record<string, unknown>;
+        if (parsed.type === 'session' && typeof parsed.id === 'string' && parsed.id.trim()) {
+          resolvedFallbackSessionId = parsed.id.trim();
+        }
+      } catch {
+        // Ignore malformed head line; use fallbackSessionId
+      }
+    }
+  }
+
+  const transcript = parsePiJsonlContent(raw, resolvedFallbackSessionId, Math.round(stat.mtimeMs));
   if (!transcript) return null;
 
   transcriptCache.set(filePath, {
