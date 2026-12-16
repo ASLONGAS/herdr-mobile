@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Permanent, zero-flakiness, 100% isolated Playwright E2E regression suite
- * for Herdr Mobile Web (10 suites covering mobile 390x844 & desktop 1280x800).
+ * Playwright E2E regression suite for Herdr Mobile Web on mobile and desktop.
  *
  * Usage:
  *   npm run build && npm run test:e2e
@@ -501,6 +500,20 @@ async function getCardTitles(page) {
   return page.locator('aside [role="button"] h3').allTextContents();
 }
 
+async function assertSelectedOptionInView(option) {
+  // Playwright visibility alone doesn't account for clipping by a scroll container.
+  await waitFor(
+    () => option.evaluate((row) => new Promise((resolve) => {
+      const observer = new IntersectionObserver(([entry]) => {
+        observer.disconnect();
+        resolve(row.getAttribute('aria-selected') === 'true' && entry.intersectionRatio >= 0.99);
+      });
+      observer.observe(row);
+    })),
+    { label: 'keyboard-selected option fully in view' },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Suite 1: Default Recent ranking, Workspace tabs, Recent/Grouped toggle & Search
 // ---------------------------------------------------------------------------
@@ -589,6 +602,7 @@ async function runSuite1(browser) {
         },
         {
           pane_id: 'p-new',
+          terminal_id: 'terminal-1',
           workspace_id: 'ws-1',
           tab_id: 't-new',
           focused: false,
@@ -696,6 +710,84 @@ async function runSuite1(browser) {
       label: 'clearing search restores 3 cards',
     });
 
+    // Make the switcher scroll without disturbing the ranking fixture above.
+    for (let i = 1; i <= 10; i++) await client.createTab({ label: `Extra ${i}`, cwd: tmpDir });
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('aside h3', { hasText: 'Extra 10' }).waitFor();
+    const switcher = page.getByRole('dialog', { name: 'Quick switcher' });
+    const jump = switcher.getByPlaceholder('Jump to session, agent, or folder...');
+    const options = switcher.getByRole('option');
+    await page.keyboard.press('Control+k');
+    await jump.dispatchEvent('keydown', { key: 'ArrowDown', isComposing: true });
+    await jump.press('ArrowUp');
+    await assertSelectedOptionInView(options.last());
+    await jump.press('ArrowDown');
+    await assertSelectedOptionInView(options.first());
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+
+    await jump.fill('checkout-ui');
+    await jump.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+    assert.ok(await switcher.isVisible(), 'IME confirmation must not select a session');
+    await jump.press('Tab');
+    const close = switcher.getByRole('button', { name: 'Close quick switcher' });
+    assert.ok(await close.evaluate((el) => document.activeElement === el), 'Tab should focus Close');
+    await page.keyboard.press('Enter');
+    await switcher.waitFor({ state: 'hidden' });
+    assert.ok(await page.locator('aside').isVisible(), 'Enter on Close must not open checkout-ui');
+
+    await page.keyboard.press('Control+k');
+    await jump.fill('api-gateway');
+    await jump.press('Enter');
+    await page.locator('main header h2', { hasText: 'api-gateway' }).waitFor();
+
+    // Complete A's upload only after B is active, without writing an actual upload.
+    let upload;
+    await page.route('**/api/upload', (route) => { upload = route; });
+    const back = page.getByRole('button', { name: 'Back to sessions' });
+    const composer = page.locator('main textarea');
+    const send = page.getByRole('button', { name: 'Send message' });
+    const attachment = page.getByRole('button', { name: 'Remove draft.png' });
+    const buffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
+    await composer.fill('gateway draft');
+    await page.locator('main input[type="file"]').setInputFiles({ name: 'draft.png', mimeType: 'image/png', buffer });
+    await waitFor(() => upload, { label: 'intercepted draft upload' });
+    await back.click();
+
+    // A transient empty snapshot must not discard drafts or their pending uploads.
+    const populated = client.snapshot;
+    client.snapshot = { ...populated, panes: [], agents: [] };
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('aside').getByText('No active sessions', { exact: true }).waitFor();
+    client.snapshot = populated;
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('aside h3', { hasText: 'checkout-ui' }).click();
+    await page.locator('main header h2', { hasText: 'checkout-ui' }).waitFor();
+    assert.ok(await page.getByRole('button', { name: 'Attach photo or screenshot' }).isEnabled());
+    await upload.fulfill({
+      json: {
+        ok: true, name: 'draft.png', path: path.join(tmpDir, 'draft.png'),
+        size: buffer.length, url: `data:image/png;base64,${SAMPLE_PNG_BASE64}`,
+      },
+    });
+    await (await upload.request().response()).finished();
+    assert.equal(await composer.inputValue(), '');
+    assert.ok(await send.isDisabled(), 'An empty second session must not be sendable');
+    assert.equal(await attachment.count(), 0, 'Late attachment leaked into checkout-ui');
+    await back.click();
+    await page.locator('aside h3', { hasText: 'api-gateway' }).click();
+    await attachment.waitFor({ state: 'visible' });
+    assert.equal(await composer.inputValue(), 'gateway draft');
+    assert.ok(await send.isEnabled());
+
+    // Unlike a transient disconnect, a replacement terminal can reuse the old pane ID.
+    client.snapshot.panes.find((p) => p.pane_id === 'p-new').terminal_id = 'terminal-2';
+    client.snapshot.tabs.find((t) => t.tab_id === 't-new').label = 'replacement-terminal';
+    client.emit('event', { type: 'snapshot_refresh' });
+    await page.locator('main header h2', { hasText: 'replacement-terminal' }).waitFor();
+    assert.equal(await composer.inputValue(), '');
+    assert.equal(await attachment.count(), 0, 'Replacement terminal inherited the prior image');
+    assert.ok(await send.isDisabled());
+
     await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
     ctx.assertNoErrors();
   } finally {
@@ -766,7 +858,10 @@ async function runSuite2(browser) {
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
-    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    const [socket] = await Promise.all([
+      page.waitForEvent('websocket', (ws) => new URL(ws.url()).pathname === '/ws/herdr'),
+      page.goto(srv.baseUrl, { waitUntil: 'networkidle' }),
+    ]);
 
     await waitFor(async () => (await getCardTitles(page)).length === 2, {
       label: 'initial 2 cards',
@@ -777,7 +872,15 @@ async function runSuite2(browser) {
     await midCard.click({ button: 'right' });
     const actionSheet = page.locator('[role="dialog"][aria-label="Session actions"]');
     await actionSheet.waitFor({ state: 'visible' });
-    await actionSheet.getByRole('button', { name: /Archive Session/ }).click();
+    const archiveUrl = '**/api/panes/*/archive';
+    const gatewayUrl = `${srv.baseUrl}/api/panes/p-new/archive`;
+    const afterPaint = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const settleArchive = async (trigger, expectedIds) => {
+      const [response] = await Promise.all([page.waitForResponse(archiveUrl), trigger()]);
+      assert.deepEqual((await response.json()).archivedPaneIds, expectedIds);
+      await afterPaint();
+    };
+    await settleArchive(() => actionSheet.getByRole('button', { name: /Archive Session/ }).click(), ['p-mid']);
 
     // Disappears from All, Undo toast visible
     await waitFor(
@@ -787,7 +890,61 @@ async function runSuite2(browser) {
       },
       { label: 'checkout-ui removed from All after archiving' },
     );
-    await page.getByRole('button', { name: 'Undo' }).waitFor({ state: 'visible' });
+    const undo = page.getByRole('button', { name: 'Undo', exact: true });
+    await undo.waitFor({ state: 'visible' });
+
+    // The server restores first, but its HTTP response arrives after the next Undo re-archives.
+    let releaseRestore;
+    let releaseArchive;
+    await page.route(archiveUrl, async (route) => {
+      if (route.request().postDataJSON().archived) {
+        releaseArchive = () => route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      releaseRestore = () => route.fulfill({ response });
+    });
+    try {
+      await undo.click();
+      await waitFor(() => releaseRestore, { label: 'server processed restore of checkout-ui' });
+      await midCard.waitFor({ state: 'visible' });
+      await undo.click();
+      await waitFor(() => releaseArchive, { label: 'pending re-archive of checkout-ui' });
+      await midCard.waitFor({ state: 'hidden' });
+
+      // Another client toggles p-new. Its broadcasts still see p-mid as restored.
+      const gateway = page.locator('aside h3', { hasText: 'api-gateway' });
+      for (const archived of [true, false]) {
+        const other = await page.request.post(gatewayUrl, { data: { archived } });
+        assert.ok(other.ok());
+        await gateway.waitFor({ state: archived ? 'hidden' : 'visible' });
+        assert.equal(await midCard.count(), 0, 'Broadcast overrode the pending re-archive');
+      }
+      await settleArchive(releaseArchive, ['p-mid']);
+      await midCard.waitFor({ state: 'hidden' });
+      await settleArchive(releaseRestore, []);
+    } finally {
+      await page.unroute(archiveUrl);
+    }
+    assert.deepEqual(app.archiveManager.getArchived('local'), ['p-mid']);
+    assert.deepEqual(await getCardTitles(page), ['api-gateway'], 'Late restore response undid the newer archive');
+
+    // The pending overlay may hide another client's restore, so observe both server broadcasts.
+    const gatewayChanged = (archived) => socket.waitForEvent('framereceived', ({ payload }) => {
+      const msg = JSON.parse(String(payload));
+      return msg.type === 'archived_changed' && msg.archivedPaneIds.includes('p-new') === archived;
+    });
+    let heldArchive;
+    await page.route(gatewayUrl, (route) => { heldArchive = route; }, { times: 1 });
+    await page.getByRole('button', { name: 'Actions for api-gateway', exact: true }).click();
+    await actionSheet.getByRole('button', { name: /Archive Session/ }).click();
+    await waitFor(() => heldArchive, { label: 'intercepted api-gateway archive' });
+    const [, stale] = await Promise.all([gatewayChanged(true), heldArchive.fetch()]);
+    await Promise.all([gatewayChanged(false), page.request.post(gatewayUrl, { data: { archived: false } })]);
+    await afterPaint();
+    await settleArchive(() => heldArchive.fulfill({ response: stale }), ['p-mid', 'p-new']);
+    assert.deepEqual(app.archiveManager.getArchived('local'), ['p-mid']);
+    assert.deepEqual(await getCardTitles(page), ['api-gateway'], 'Late archive overwrote a newer client restore');
 
     // Archived tab shows checkout-ui + Restore button
     const statusBar = page.locator('[role="tablist"][aria-label="Session status filters"]');
@@ -1558,6 +1715,23 @@ async function runSuite5(browser) {
   }
 }
 
+// Shared by the transcript continuity and full-screen picker checks.
+const CODEX_RESUME_PICKER = [
+  ' Resume a previous session',
+  '',
+  ' Filter:  Cwd  All    Status:  Active  Archived    Sort:  Updated  Created',
+  '',
+  ' Type to search',
+  '',
+  '    21m ago     Fix gateway catalog model check',
+  '  › 15d ago     Add streaming compression benchmarks',
+  '    30d ago     Refactor SSH tunnel reconnection',
+  ...Array.from({ length: 30 }, () => ''),
+  '────────────────────────────────────────────────────────────────────── 2 / 3 · 100% ─',
+  ' enter resume   ctrl+a archive   esc exit   ctrl+c exit   tab focus sort/filter   ←/→ change option',
+  ' ctrl+o comfortable view   ctrl+t transcript   ctrl+e expand   ↑/↓ browse',
+].join('\n');
+
 // ---------------------------------------------------------------------------
 // Suite 6: Structured Transcripts for Claude, Codex (cwd fallback), & Copilot (events.jsonl)
 // ---------------------------------------------------------------------------
@@ -1742,9 +1916,13 @@ async function runSuite6(browser) {
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
-    await page.goto(srv.baseUrl, { waitUntil: 'networkidle' });
+    const [socket] = await Promise.all([
+      page.waitForEvent('websocket', (ws) => new URL(ws.url()).pathname === '/ws/herdr'),
+      page.goto(srv.baseUrl, { waitUntil: 'networkidle' }),
+    ]);
 
     const main = page.locator('main');
+    const back = main.getByRole('button', { name: 'Back to sessions' });
 
     // Check Claude
     await page.locator('aside [role="button"]', { hasText: 'Claude Task' }).click();
@@ -1753,18 +1931,61 @@ async function runSuite6(browser) {
     assert.ok((await main.textContent())?.includes('Structured Claude transcript verified.'));
 
     // Check Codex (cwd fallback without agent_session)
-    await page.locator('button[aria-label="Back to sessions"]').click();
-    await page.locator('aside [role="button"]', { hasText: 'Codex Task' }).click();
-    await main.locator('.md-content strong', { hasText: 'Codex' }).waitFor({ state: 'visible' });
+    await back.click();
+    const codexCard = page.locator('aside [role="button"]', { hasText: 'Codex Task' });
+    const codexReply = main.locator('.md-content strong', { hasText: 'Codex' });
+    const codexPreview = 'Structured Codex transcript verified.';
+    await codexCard.click();
+    await codexReply.waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Codex$/ }).waitFor({ state: 'visible' });
     const codexDom = await main.textContent();
     assert.ok(codexDom.includes('hello codex'));
-    assert.ok(codexDom.includes('Structured Codex transcript verified.'));
+    assert.ok(codexDom.includes(codexPreview));
     assert.ok(!codexDom.includes('HIDDEN_WRAPPER_JUNK'), 'Codex wrapper leaked');
     assert.ok(!codexDom.includes('OpenAI Codex (v0.1.0)'), 'Codex raw banner leaked');
 
+    // Wait for the actual changed viewport before testing continuity, not the previous render.
+    const showCodex = async (clean) => {
+      const received = socket.waitForEvent('framereceived', ({ payload }) => {
+        const msg = JSON.parse(String(payload));
+        return msg.type === 'pane_output' && msg.paneId === 'p-codex' && msg.clean === clean;
+      });
+      client.paneContent['p-codex'] = { ansi: clean, clean };
+      await received;
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.ok(await codexReply.isVisible(), 'Codex viewport change displaced the structured reply');
+      assert.ok((await main.textContent()).includes('hello codex'), 'Codex lost the original prompt');
+    };
+    await showCodex([
+      ...Array.from({ length: 37 }, (_, i) => `  + const sample${i} = ${i};`),
+      '› Ask Codex to do anything',
+      `  gpt-5-codex · ${cwdCodex} · Main [default]`,
+    ].join('\n'));
+    await main.locator('textarea').fill('/resume');
+    await main.getByRole('button', { name: 'Send message' }).click();
+    await waitFor(() => client.calls.some((c) =>
+      c.method === 'promptAgent' && c.args[0] === 'p-codex' && c.args[1] === '/resume'
+    ), { label: 'Codex received /resume' });
+    await showCodex(CODEX_RESUME_PICKER);
+    const picker = main.getByTestId('interactive-command-panel');
+    await picker.getByText('Resume a previous session').waitFor();
+
+    // A changed title proves Home rendered a fresh preview snapshot during the picker.
+    await back.click();
+    client.snapshot.tabs[1].label = 'Codex Task (browsing)';
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await codexCard.getByText('Codex Task (browsing)', { exact: true }).waitFor();
+    assert.ok((await codexCard.innerText()).includes(codexPreview), 'Picker replaced the Home preview');
+    await codexCard.click();
+    await picker.getByRole('button', { name: 'Dismiss command output' }).click();
+    await waitFor(() => client.calls.some((c) =>
+      c.method === 'sendKeys' && c.args[0] === 'p-codex' && c.args[1].includes('Escape')
+    ), { label: 'Dismissing /resume sent Escape to Codex' });
+    await showCodex(codexVisible);
+    await picker.waitFor({ state: 'hidden' });
+
     // Check Copilot (events.jsonl with memory skip + tool pill)
-    await page.locator('button[aria-label="Back to sessions"]').click();
+    await back.click();
     await page.locator('aside [role="button"]', { hasText: 'Copilot Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Copilot' }).waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Copilot$/ }).waitFor({ state: 'visible' });
@@ -2311,6 +2532,8 @@ async function runSuite10(browser) {
     await page.locator('aside [role="button"] h3', { hasText: 'Local API' }).waitFor({ state: 'visible' });
     await page.locator('main header h2', { hasText: 'Local API' }).waitFor({ state: 'visible' });
     await page.locator('main', { hasText: 'LOCAL_API_LIVE_OUTPUT' }).waitFor({ state: 'visible' });
+    const composer = page.locator('main textarea');
+    await composer.fill('local draft');
 
     // Switch machine pill to gpu-box (identical pane_id 'w1:p1')
     const machineTabs = page.locator('[role="tablist"][aria-label="Machines"] [role="tab"]');
@@ -2331,6 +2554,20 @@ async function runSuite10(browser) {
       },
       { label: 'clean switch to gpu-box with zero local leakage' },
     );
+    assert.equal(await composer.inputValue(), '', 'Local draft leaked into the matching remote pane');
+    await composer.fill('remote draft');
+
+    // The remote identity and session title must both fit beside the mobile mode switch.
+    await page.locator('aside h3', { hasText: 'GPU Trainer' }).click();
+    await page.setViewportSize({ width: 320, height: 568 });
+    const header = page.locator('main header');
+    const title = await header.locator('h2', { hasText: 'GPU Trainer' }).boundingBox();
+    const badge = await header.locator('span:visible', { hasText: 'gpu-box' }).first().boundingBox();
+    const chat = await header.getByRole('button', { name: 'Chat', exact: true }).boundingBox();
+    assert.ok(title && title.width > 0, 'Remote title collapsed on a 320px screen');
+    assert.ok(badge && badge.width > 0 && chat && badge.x + badge.width <= chat.x, 'Remote badge overlaps Chat');
+    await assertNoHorizontalOverflow(page, 320);
+    await page.setViewportSize(DESKTOP_VIEWPORT);
 
     // Switch back to Local
     await machineTabs.filter({ hasText: 'Local' }).click();
@@ -2349,6 +2586,37 @@ async function runSuite10(browser) {
       },
       { label: 'clean switch back to Local with zero gpu-box leakage' },
     );
+    assert.equal(await composer.inputValue(), 'local draft');
+
+    // Archive the same ID on both machines so a misdirected Undo would change remote state.
+    app.archiveManager.setArchived('gpu-box', 'w1:p1', true);
+    await page.getByRole('button', { name: 'Actions for Local API', exact: true }).click();
+    const actions = page.getByRole('dialog', { name: 'Session actions' });
+    await actions.getByRole('button', { name: /Archive Session/ }).click();
+    await waitFor(() => app.archiveManager.getArchived('local').includes('w1:p1'), {
+      label: 'Local API archived on the server',
+    });
+    await machineTabs.filter({ hasText: 'gpu-box' }).click();
+    await page.locator('main header h2', { hasText: 'GPU Trainer' }).waitFor();
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await waitFor(() => !app.archiveManager.getArchived('local').includes('w1:p1'), {
+      label: 'Undo after switching machines restores Local API',
+    });
+    assert.deepEqual(app.archiveManager.getArchived('gpu-box'), ['w1:p1']);
+    assert.deepEqual(await getCardTitles(page), [], 'GPU Trainer should remain archived');
+    assert.equal(await composer.inputValue(), 'remote draft');
+
+    // The in-session menu has its own confirmation, separate from the list action sheet.
+    const closedPanes = (client) => client.calls.filter((c) => c.method === 'closePane').map((c) => c.args[0]);
+    await header.getByRole('button', { name: 'Session actions' }).click();
+    await header.getByRole('button', { name: 'Close Pane' }).click();
+    const confirmClose = header.getByRole('button', { name: 'Tap again to terminate terminal' });
+    await confirmClose.waitFor();
+    assert.deepEqual(closedPanes(gpuClient), [], 'First tap must only arm Close Pane');
+    await confirmClose.click();
+    await waitFor(() => closedPanes(gpuClient).length > 0, { label: 'confirmed close on gpu-box' });
+    assert.deepEqual(closedPanes(gpuClient), ['w1:p1']);
+    assert.deepEqual(closedPanes(localClient), []);
 
     await assertNoHorizontalOverflow(page, DESKTOP_VIEWPORT.width);
     ctx.assertNoErrors();
@@ -2497,9 +2765,11 @@ async function runSuite11(browser) {
     await slashBtn.waitFor({ state: 'visible' });
     await slashBtn.click();
 
-    const listbox = page.locator('[role="listbox"]');
+    const listbox = page.getByRole('listbox', { name: 'Command suggestions' });
     await listbox.waitFor({ state: 'visible' });
     assert.ok((await listbox.innerText()).includes('/model'), 'Expected /model in slash hints');
+    await textarea.press('ArrowUp');
+    await assertSelectedOptionInView(listbox.getByRole('option').last());
 
     // Filter to /mo and trigger Run /model directly from the hint popup
     await textarea.fill('/mo');
@@ -2708,14 +2978,22 @@ async function runSuite11(browser) {
     await listbox.waitFor({ state: 'visible' });
     const skillOption = listbox.locator('[role="option"]', { hasText: '$e2e-skill' }).first();
     await skillOption.waitFor({ state: 'visible' });
-    await skillOption.locator('button').first().click();
+    const skillButton = skillOption.locator('button').first();
+    await skillButton.click();
     assert.equal(await textarea.inputValue(), '$e2e-skill ');
 
-    await textarea.fill('hello after model switch');
-    await waitFor(async () => (await textarea.inputValue()) === 'hello after model switch', {
-      label: 'Composer reflects follow-up text before Send click',
+    // Select all immediately after insertion; a stale caret update must not collapse the selection.
+    await textarea.fill('$e2e');
+    await skillButton.evaluate(async (button) => {
+      button.click();
+      await Promise.resolve();
+      const input = document.querySelector('main textarea');
+      input.focus();
+      input.select();
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     });
-    await page.waitForTimeout(100);
+    await page.keyboard.insertText('hello after model switch');
+    assert.equal(await textarea.inputValue(), 'hello after model switch');
     await page.locator('button[aria-label="Send message"]').click();
     await waitFor(
       async () =>
@@ -3318,22 +3596,7 @@ async function runSuite12(browser) {
     // 2h. Real Codex `/resume` full-screen picker with 30 blank padding rows, bottom progress
     // divider ("──── 2 / 3 · 100% ─"), and multi-shortcut footer renders `/resume` title and ALL
     // 3 clickable session rows (never chopped off by the bottom footer divider!)
-    const codexResumePicker = [
-      ' Resume a previous session',
-      '',
-      ' Filter:  Cwd  All    Status:  Active  Archived    Sort:  Updated  Created',
-      '',
-      ' Type to search',
-      '',
-      '    21m ago     Fix gateway catalog model check',
-      '  › 15d ago     Add streaming compression benchmarks',
-      '    30d ago     Refactor SSH tunnel reconnection',
-      ...Array.from({ length: 30 }, () => ''),
-      '────────────────────────────────────────────────────────────────────── 2 / 3 · 100% ─',
-      ' enter resume   ctrl+a archive   esc exit   ctrl+c exit   tab focus sort/filter   ←/→ change option',
-      ' ctrl+o comfortable view   ctrl+t transcript   ctrl+e expand   ↑/↓ browse',
-    ].join('\n');
-    mainClient.paneContent['p-menu'] = { ansi: codexResumePicker, clean: codexResumePicker };
+    mainClient.paneContent['p-menu'] = { ansi: CODEX_RESUME_PICKER, clean: CODEX_RESUME_PICKER };
     await panel.waitFor({ state: 'visible', timeout: 6000 });
     await waitFor(
       async () => {
@@ -3550,7 +3813,7 @@ async function runSuite12(browser) {
 
 const SUITES = [
   {
-    name: 'Default Recent ranking, Workspace tabs, Recent/Grouped toggle, & Search (390x844)',
+    name: 'Recent/Grouped ranking, Workspace tabs, Search, Quick Switcher & per-session drafts (390x844)',
     run: runSuite1,
   },
   {
@@ -3586,7 +3849,7 @@ const SUITES = [
     run: runSuite9,
   },
   {
-    name: 'Multi-Machine (Local <-> gpu-box identical pane_id w1:p1) & Desktop Master-Detail (1280x800)',
+    name: 'Multi-machine drafts & Archive Undo with identical pane IDs, Desktop Master-Detail (1280x800)',
     run: runSuite10,
   },
   {
@@ -3604,6 +3867,12 @@ async function main() {
   const executablePath = resolveChromiumExecutable(playwright);
 
   let browser = null;
+  let appHome;
+  const originalEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    HERDR_BIN: process.env.HERDR_BIN,
+  };
   let passed = 0;
   let failed = 0;
   const startedAt = Date.now();
@@ -3613,6 +3882,13 @@ async function main() {
       headless: true,
       ...(executablePath ? { executablePath } : {}),
     });
+
+    // Resolve and launch the browser before isolating app home lookups.
+    appHome = makeTempDir('home');
+    process.env.HOME = appHome;
+    process.env.USERPROFILE = appHome;
+    // Raw TUI starts in Herdr mode before the Shell PTY test selects Shell.
+    process.env.HERDR_BIN = process.execPath;
 
     for (let i = 0; i < SUITES.length; i++) {
       const suite = SUITES[i];
@@ -3629,9 +3905,14 @@ async function main() {
       }
     }
   } finally {
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     if (browser) {
       await browser.close().catch(() => {});
     }
+    if (appHome) fs.rmSync(appHome, { recursive: true, force: true });
   }
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);

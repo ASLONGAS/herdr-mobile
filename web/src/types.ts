@@ -299,6 +299,10 @@ export type HerdrServerMessage =
       machineId?: string;
       archivedPaneIds: string[];
       autoRestoredPaneIds?: string[];
+      /** Echo of the client-supplied archive request ID that caused this change, if any. */
+      opId?: string;
+      /** Pane the echoed `opId` targeted (present together with `opId`). */
+      paneId?: string;
     }
   | {
       type: 'pane_output';

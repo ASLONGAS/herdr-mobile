@@ -269,6 +269,36 @@ export function App() {
       .catch(() => {});
   }, [healthChecked, authRequired]);
 
+  // Archive state: the hook's `archivedPaneIds` is the authoritative server list. Pending
+  // user intents (latest per [machineId, paneId]) are an immutable Map, overlaid for display
+  // until retired by: the server broadcast echoing their opId, settling of the latest REST
+  // request, auto-restore, or close. The ref holds the same Map for synchronous checks.
+  type ArchiveIntent = { opId: string; machineId: string; paneId: string; archived: boolean };
+  const [archiveIntents, setArchiveIntents] = useState(() => new Map<string, ArchiveIntent>());
+  const archiveIntentsRef = useRef(archiveIntents);
+  const updateArchiveIntents = useCallback(
+    (update: (next: Map<string, ArchiveIntent>) => void) => {
+      const next = new Map(archiveIntentsRef.current);
+      update(next);
+      archiveIntentsRef.current = next;
+      setArchiveIntents(next);
+    },
+    []
+  );
+  const retireArchiveIntent = useCallback(
+    (key: string, opId?: string) => {
+      const intent = archiveIntentsRef.current.get(key);
+      if (!intent || (opId !== undefined && intent.opId !== opId)) return;
+      updateArchiveIntents((next) => next.delete(key));
+    },
+    [updateArchiveIntents]
+  );
+  const handleArchiveAck = useCallback(
+    (machineId: string, paneId: string, opId: string) =>
+      retireArchiveIntent(JSON.stringify([machineId, paneId]), opId),
+    [retireArchiveIntent]
+  );
+
   const {
     socketState,
     herdrConnected,
@@ -291,7 +321,7 @@ export function App() {
     sendKeys,
     sendText,
     sendPrompt,
-  } = useHerdrSocket(healthChecked && !authRequired, push.endpoint);
+  } = useHerdrSocket(healthChecked && !authRequired, push.endpoint, handleArchiveAck);
 
   const activeMachine = useMemo(
     () => machines.find((m) => m.id === activeMachineId) ?? null,
@@ -327,20 +357,45 @@ export function App() {
   const tabsByIdRef = useRef(tabsById);
   tabsByIdRef.current = tabsById;
 
+  const displayedArchivedPaneIds = useMemo(() => {
+    const set = new Set(archivedPaneIds);
+    let changed = false;
+    for (const intent of archiveIntents.values()) {
+      if (intent.machineId !== activeMachineId || set.has(intent.paneId) === intent.archived) {
+        continue;
+      }
+      changed = true;
+      if (intent.archived) set.add(intent.paneId);
+      else set.delete(intent.paneId);
+    }
+    return changed ? [...set] : archivedPaneIds;
+  }, [archivedPaneIds, archiveIntents, activeMachineId]);
+
   // Notify user when an archived pane is auto-restored because it became blocked
   useEffect(() => {
     if (!lastAutoRestored || lastAutoRestored.paneIds.length === 0) return;
     const panes = snapshotRef.current?.panes ?? [];
     const tabs = tabsByIdRef.current;
     const ids = lastAutoRestored.paneIds;
+    // Auto-restore events arrive for the machine that is active right now.
+    const originMachineId = activeMachineIdRef.current;
+    // A server auto-restore is newer than any pending archive intent for those panes:
+    // drop the intent so it neither hides the restore nor reconciles/rolls back later.
+    for (const id of ids) retireArchiveIntent(JSON.stringify([originMachineId, id]));
     if (ids.length === 1) {
-      const pane = panes.find((p) => p.pane_id === ids[0]);
+      const paneId = ids[0];
+      const pane = panes.find((p) => p.pane_id === paneId);
       const title = pane ? getPaneTitle(pane, tabs.get(pane.tab_id)) : 'Session';
       showToast(`"${title}" needs input — restored from Archive`, {
         actionLabel: 'Open',
         durationMs: 4500,
         onAction: () => {
-          setSelectedPaneId(ids[0]);
+          if (activeMachineIdRef.current !== originMachineId) {
+            // User switched machines since the toast appeared; go back to the origin pane.
+            navigateToPaneRef.current(originMachineId, paneId);
+            return;
+          }
+          setSelectedPaneId(paneId);
           setMobileScreen('session');
           setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
         },
@@ -350,7 +405,7 @@ export function App() {
         durationMs: 4500,
       });
     }
-  }, [lastAutoRestored, showToast]);
+  }, [lastAutoRestored, showToast, retireArchiveIntent]);
 
   // Auto-select focused pane on initial snapshot (desktop) or keep selection valid
   useEffect(() => {
@@ -746,52 +801,63 @@ export function App() {
     setNewModalOpen(true);
   }, []);
 
-  const handleArchivePaneRef = useRef<(pane: PaneInfo, archived: boolean) => Promise<void>>(
-    async () => {}
-  );
-
   const handleArchivePane = useCallback(
-    async (pane: PaneInfo, archived: boolean) => {
+    (pane: PaneInfo, archived: boolean) => {
+      // Capture the originating machine, pane ID and title now so a later Undo
+      // targets the same pane even after the user switches machines.
+      const machineId = activeMachineIdRef.current;
+      const paneId = pane.pane_id;
       const title = getPaneTitle(pane, tabsByIdRef.current.get(pane.tab_id));
-      const targetMachineId = activeMachineIdRef.current;
+      const targetKey = JSON.stringify([machineId, paneId]);
 
-      setArchivedPaneIds((prev) =>
-        archived
-          ? prev.includes(pane.pane_id)
-            ? prev
-            : [...prev, pane.pane_id]
-          : prev.filter((id) => id !== pane.pane_id)
-      );
+      const apply = async (next: boolean): Promise<void> => {
+        // Ephemeral unique operation ID; the server echoes it on the matching broadcast.
+        const opId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        updateArchiveIntents((intents) =>
+          intents.set(targetKey, { opId, machineId, paneId, archived: next })
+        );
+        // False once superseded, acknowledged by its broadcast, or cancelled.
+        const isLatest = () => archiveIntentsRef.current.get(targetKey)?.opId === opId;
 
-      showToast(archived ? `Archived "${title}"` : `Restored "${title}"`, {
-        actionLabel: 'Undo',
-        durationMs: 4000,
-        onAction: () => {
-          void handleArchivePaneRef.current(pane, !archived);
-        },
-      });
+        showToast(next ? `Archived "${title}"` : `Restored "${title}"`, {
+          actionLabel: 'Undo',
+          durationMs: 4000,
+          onAction: () => {
+            void apply(!next);
+          },
+        });
 
-      try {
-        const res = await api.setPaneArchived(pane.pane_id, archived, targetMachineId);
-        if (activeMachineIdRef.current === targetMachineId && Array.isArray(res.archivedPaneIds)) {
-          setArchivedPaneIds(res.archivedPaneIds);
-        }
-      } catch {
-        if (activeMachineIdRef.current === targetMachineId) {
-          setArchivedPaneIds((prev) =>
-            archived
-              ? prev.filter((id) => id !== pane.pane_id)
-              : prev.includes(pane.pane_id)
+        try {
+          const res = await api.setPaneArchived(paneId, next, machineId, opId);
+          // Latest, unacknowledged intent succeeded: its broadcast was missed (socket down or
+          // older server), so reconcile only this target from the reply.
+          if (
+            isLatest() &&
+            activeMachineIdRef.current === machineId &&
+            Array.isArray(res.archivedPaneIds)
+          ) {
+            const serverArchived = res.archivedPaneIds.includes(paneId);
+            setArchivedPaneIds((prev) =>
+              prev.includes(paneId) === serverArchived
                 ? prev
-                : [...prev, pane.pane_id]
-          );
+                : serverArchived
+                  ? [...prev, paneId]
+                  : prev.filter((id) => id !== paneId)
+            );
+          }
+        } catch {
+          if (isLatest()) showToast('Failed to update archive');
+        } finally {
+          // Settling the latest intent drops its overlay; on failure this reverts the
+          // pane to the authoritative server state.
+          retireArchiveIntent(targetKey, opId);
         }
-        showToast('Failed to update archive');
-      }
+      };
+
+      return apply(archived);
     },
-    [setArchivedPaneIds, showToast]
+    [retireArchiveIntent, setArchivedPaneIds, showToast, updateArchiveIntents]
   );
-  handleArchivePaneRef.current = handleArchivePane;
 
   const handleRenamePane = useCallback(
     async (pane: PaneInfo, label: string) => {
@@ -812,18 +878,40 @@ export function App() {
     [activeMachineId, activeMachineLabel, showToast]
   );
 
+  const selectedPaneIdRef = useRef(selectedPaneId);
+  selectedPaneIdRef.current = selectedPaneId;
+
+  // Throws on failure so callers can surface the error. After the (possibly slow)
+  // response, only touch UI state if the user is still on the originating machine,
+  // and only leave the session view if the closed pane is still the selected one.
   const handleCloseSpecificPane = useCallback(
     async (pane: PaneInfo) => {
-      await api.closePane(pane.pane_id, activeMachineId);
-      setArchivedPaneIds((prev) => prev.filter((id) => id !== pane.pane_id));
-      if (selectedPaneId === pane.pane_id) {
-        setSelectedPaneId(null);
-        setMobileScreen('list');
+      const machineId = activeMachineIdRef.current;
+      const paneId = pane.pane_id;
+      const terminalId = pane.terminal_id;
+      await api.closePane(paneId, machineId);
+      // Confirmed close: forget the original terminal's draft even if the user has since
+      // switched machines (pane IDs can be reused by a replacement terminal).
+      composerRef.current?.discardDraft(machineId, paneId, terminalId);
+      if (activeMachineIdRef.current === machineId) {
+        // A newer terminal may already occupy the same pane ID; leave its UI state alone.
+        const current = snapshotRef.current?.panes.find((p) => p.pane_id === paneId);
+        const replaced = Boolean(terminalId && current && current.terminal_id !== terminalId);
+        if (!replaced) {
+          retireArchiveIntent(JSON.stringify([machineId, paneId]));
+          setArchivedPaneIds((prev) => prev.filter((id) => id !== paneId));
+          if (selectedPaneIdRef.current === paneId) {
+            setSelectedPaneId(null);
+            setMobileScreen('list');
+          }
+        }
+        refreshSnapshot();
+      } else {
+        retireArchiveIntent(JSON.stringify([machineId, paneId]));
       }
-      refreshSnapshot();
       showToast('Session closed');
     },
-    [activeMachineId, selectedPaneId, refreshSnapshot, setArchivedPaneIds, showToast]
+    [retireArchiveIntent, refreshSnapshot, setArchivedPaneIds, showToast]
   );
 
   const handleCopyTranscript = useCallback(async () => {
@@ -876,18 +964,23 @@ export function App() {
     [activePane, activeMachineId, refreshSnapshot, showToast]
   );
 
+  // In-session menu Close Pane needs a second tap; dismissing the menu or any
+  // target change (including A -> B -> A, or a replacement terminal reusing the
+  // pane ID) disarms it.
+  const [closeArmed, setCloseArmed] = useState(false);
+  useEffect(() => {
+    setCloseArmed(false);
+  }, [menuOpen, activeMachineId, activePane?.pane_id, activePane?.terminal_id]);
+
   const handleClosePane = useCallback(async () => {
     if (!activePane) return;
     setMenuOpen(false);
     try {
-      await api.closePane(activePane.pane_id, activeMachineId);
-      refreshSnapshot();
-      setMobileScreen('list');
-      showToast('Pane closed');
+      await handleCloseSpecificPane(activePane);
     } catch {
       showToast('Failed to close pane');
     }
-  }, [activePane, activeMachineId, refreshSnapshot, showToast]);
+  }, [activePane, handleCloseSpecificPane, showToast]);
 
   const handleSendPrompt = useCallback(
     async (text: string) => {
@@ -1007,7 +1100,7 @@ export function App() {
           previews={previews}
           paneActivity={mergedPaneActivity}
           selectedPaneId={selectedPaneId}
-          archivedPaneIds={archivedPaneIds}
+          archivedPaneIds={displayedArchivedPaneIds}
           socketState={socketState}
           herdrConnected={herdrConnected}
           machines={machines}
@@ -1079,19 +1172,34 @@ export function App() {
                     {viewMode === 'tui' ? 'Herdr TUI' : activeTitle}
                   </h2>
                   {activeMachineId !== 'local' && (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300">
+                    <span className="hidden shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300 sm:inline-flex">
                       <Server className="h-2.5 w-2.5 shrink-0" />
                       <span className="max-w-[72px] truncate">{activeMachineLabel}</span>
                     </span>
                   )}
                 </div>
-                {viewMode !== 'tui' && (activeFolder || activeStatus) && (
-                  <p className="truncate text-[11px] text-zinc-500">
-                    {activeFolder
-                      ? activeStatus && activeStatus.status !== 'unknown'
-                        ? `${activeFolder} · ${activeStatus.label}`
-                        : activeFolder
-                      : activeStatus?.label}
+                {(activeMachineId !== 'local' ||
+                  (viewMode !== 'tui' && (activeFolder || activeStatus))) && (
+                  <p className="flex min-w-0 items-center gap-1 text-[11px] text-zinc-500">
+                    {/* Small remote screens: the machine name takes the whole second line so the
+                        title keeps line one; folder/status return from sm up. */}
+                    {activeMachineId !== 'local' && (
+                      <span className="inline-flex min-w-0 items-center gap-1 font-semibold text-sky-300 sm:hidden">
+                        <Server className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{activeMachineLabel}</span>
+                      </span>
+                    )}
+                    {viewMode !== 'tui' && (activeFolder || activeStatus) && (
+                      <span
+                        className={`truncate ${activeMachineId !== 'local' ? 'hidden sm:inline' : ''}`}
+                      >
+                        {activeFolder
+                          ? activeStatus && activeStatus.status !== 'unknown'
+                            ? `${activeFolder} · ${activeStatus.label}`
+                            : activeFolder
+                          : activeStatus?.label}
+                      </span>
+                    )}
                   </p>
                 )}
               </div>
@@ -1251,16 +1359,21 @@ export function App() {
                       {tunnelActive && <span className="h-2 w-2 rounded-full bg-emerald-400" />}
                     </button>
 
-                    {activePane && (
+                    {activePane && viewMode !== 'tui' && (
                       <>
                         <div className="my-1 h-px bg-white/[0.07]" />
                         <button
                           type="button"
-                          onClick={() => void handleClosePane()}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+                          onClick={() => {
+                            if (closeArmed) void handleClosePane();
+                            else setCloseArmed(true);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs font-medium hover:bg-rose-500/15 ${
+                            closeArmed ? 'bg-rose-500/20 text-rose-200' : 'text-rose-300'
+                          }`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          <span>Close Pane</span>
+                          <span>{closeArmed ? 'Tap again to terminate terminal' : 'Close Pane'}</span>
                         </button>
                       </>
                     )}
@@ -1394,22 +1507,21 @@ export function App() {
         </div>
 
         {/* Bottom Composer & Quick Controls */}
-        {(activePane || viewMode === 'tui') && (
-          <MobileComposer
-            ref={composerRef}
-            pane={activePane}
-            tab={activeTab}
-            machineId={activeMachineId}
-            expectedBrand={
-              activePane ? launchedAgents[`${activeMachineId}:${activePane.pane_id}`] : undefined
-            }
-            viewMode={viewMode}
-            onSendPrompt={handleSendPrompt}
-            onSendKeys={handleSendKeys}
-            onSendText={handleSendText}
-            onSendRawInput={handleSendRawInput}
-          />
-        )}
+        <MobileComposer
+          ref={composerRef}
+          pane={activePane}
+          panes={snapshot?.panes}
+          tab={activeTab}
+          machineId={activeMachineId}
+          expectedBrand={
+            activePane ? launchedAgents[`${activeMachineId}:${activePane.pane_id}`] : undefined
+          }
+          viewMode={viewMode}
+          onSendPrompt={handleSendPrompt}
+          onSendKeys={handleSendKeys}
+          onSendText={handleSendText}
+          onSendRawInput={handleSendRawInput}
+        />
       </main>
 
       {/* Modals */}

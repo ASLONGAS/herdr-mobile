@@ -170,6 +170,42 @@ const sessionHeadCwdCache = new Map<string, CachedHeadCwd>();
 const remoteTranscriptCache = new Map<string, RemoteTranscriptCacheEntry>();
 const remoteTranscriptInFlight = new Map<string, Promise<ChatTranscript | null>>();
 
+// One local JSONL parse per file at a time: overlapping callers wait, re-stat, and then reuse the
+// cache or incremental cursor instead of losing the cursor race and re-reading a 3-16 MB tail.
+// Cached ChatTranscript objects are shared across polls that diff them with isDeepStrictEqual,
+// so they must never be mutated after publishing.
+const localTranscriptReadInFlight = new Map<string, Promise<void>>();
+
+async function coalesceLocalTranscriptRead<T>(
+  filePath: string,
+  read: (stat: fs.Stats) => Promise<T | null>,
+): Promise<T | null> {
+  for (;;) {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+      if (!stat.isFile()) return null;
+    } catch {
+      return null;
+    }
+    const flight = localTranscriptReadInFlight.get(filePath);
+    if (flight) {
+      await flight;
+      continue;
+    }
+    const result = read(stat);
+    const done = result.then(() => undefined, () => undefined);
+    localTranscriptReadInFlight.set(filePath, done);
+    try {
+      return await result;
+    } finally {
+      if (localTranscriptReadInFlight.get(filePath) === done) {
+        localTranscriptReadInFlight.delete(filePath);
+      }
+    }
+  }
+}
+
 const TITLE_LOOKUP_TTL_MS = 3000;
 const REMOTE_TRANSCRIPT_TTL_MS = 4000;
 const CWD_FALLBACK_MAX_AGE_MS = 12 * 3600 * 1000;
@@ -335,6 +371,7 @@ export function clearTranscriptCaches(): void {
   titleLookupCache.clear();
   sessionHeadCwdCache.clear();
   remoteTranscriptCache.clear();
+  localTranscriptReadInFlight.clear();
 }
 
 export function normalizeFsPath(p: string): string {
@@ -482,7 +519,77 @@ export function isFreshGeminiScreen(visibleText?: string): boolean {
   return true;
 }
 
+const CODEX_BANNER_RE = /^(?:>_\s*)?OpenAI Codex\b/i;
+// Composer placeholders Codex rotates through on an empty prompt.
+const CODEX_PLACEHOLDER_PROMPT_RE =
+  /^(?:Ask Codex to do anything|Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Run \/review on my current changes|Use \/skills to list available skills)$/i;
+const CODEX_STARTUP_CHROME_RE =
+  /^(?:model:\s|directory:\s|update available\b|see full release notes\b|run\s+(?:powershell|npm|brew|bun|pnpm|yarn)\b|to get started\b|you are using openai codex\b|⚠|\/[a-z][\w-]*\s+[-–—]\s)/i;
+const CODEX_FOOTER_RE = /\d+%\s+(?:context\s+)?left\b|\?\s+for shortcuts\b|\bfor agents\b/i;
+const CODEX_DIVIDER_RE = /^[\s─━═╭╮╰╯┌┐└┘│┃║]+$/;
+
+/**
+ * True only when every visible line is Codex startup chrome (banner box, update notice, tips,
+ * placeholder composer, footer) AND a banner or placeholder positively identifies a new session.
+ * Any other text (prose, code, diffs, tool output) means a conversation is on screen.
+ */
 export function isFreshCodexScreen(visibleText?: string): boolean {
+  if (!visibleText) return false;
+  let hasContent = false;
+  let hasStartupEvidence = false;
+  let inTip = false;
+  for (const rawLine of visibleText.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/^\s*[│┃║]\s?/, '')
+      .replace(/\s?[│┃║]\s*$/, '')
+      .trim();
+    if (!line) {
+      inTip = false;
+      continue;
+    }
+    hasContent = true;
+    if (CODEX_DIVIDER_RE.test(line)) continue;
+    if (CODEX_BANNER_RE.test(line)) {
+      hasStartupEvidence = true;
+      continue;
+    }
+    const prompt = /^[›❯>]\s*(.*)$/.exec(line);
+    if (prompt) {
+      const text = prompt[1].trim();
+      if (!text) continue;
+      if (CODEX_PLACEHOLDER_PROMPT_RE.test(text)) {
+        hasStartupEvidence = true;
+        continue;
+      }
+      return false;
+    }
+    if (/^tip:/i.test(line)) {
+      inTip = true;
+      continue;
+    }
+    if (inTip && /^\s{2,}\S/.test(rawLine)) continue;
+    inTip = false;
+    const chrome = line.replace(/^[•●]\s+/, '');
+    if (CODEX_STARTUP_CHROME_RE.test(chrome)) continue;
+    if (CODEX_FOOTER_RE.test(line)) continue;
+    if (line.includes('·') && extractCodexStatusBarCwd(line)) continue;
+    return false;
+  }
+  // A blank viewport (Codex still booting) has nothing to attach a chat to.
+  return !hasContent || hasStartupEvidence;
+}
+
+/** Codex `/resume` or `/fork` session picker: its rows are other sessions' titles. */
+export function isCodexSessionPickerScreen(visibleText?: string): boolean {
+  return Boolean(
+    visibleText &&
+      /^\s*(?:Resume|Fork) (?:a )?(?:previous )?(?:session|conversation|thread)\b/im.test(visibleText) &&
+      /\benter\s+(?:to\s+)?(?:resume|fork|select)\b/i.test(visibleText),
+  );
+}
+
+// Copilot's legacy fresh-screen heuristic (prompt-only screens); Codex uses isFreshCodexScreen.
+function isFreshPromptOnlyScreen(visibleText?: string): boolean {
   if (!visibleText) return false;
   const lines = visibleText.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -500,6 +607,7 @@ export function isFreshCodexScreen(visibleText?: string): boolean {
     if (/^\s*[›❯>]\s+\S/.test(rawLine)) {
       if (/>\s*_\s*OpenAI Codex/i.test(line) || /OpenAI Codex/i.test(line)) continue;
       if (/\bRun\s+powershell\b/i.test(line)) continue;
+      if (/^[›❯>]\s+Ask Codex to do anything$/i.test(line)) continue;
       return false;
     }
   }
@@ -987,13 +1095,11 @@ async function readTailUtf8(
   size: number,
   maxBytes = MAX_TAIL_READ_BYTES,
 ): Promise<{ text: string; truncatedHead: boolean }> {
-  if (size <= maxBytes) {
-    const text = await fs.promises.readFile(filePath, 'utf8');
-    return { text, truncatedHead: false };
-  }
+  // Limit even whole-file reads to the stat snapshot; a later append belongs to the next poll.
   const start = Math.max(0, size - maxBytes);
   const buf = await readByteRange(filePath, start, size - start);
   const raw = buf.toString('utf8');
+  if (start === 0) return { text: raw, truncatedHead: false };
   const nl = raw.indexOf('\n');
   const text = nl >= 0 ? raw.slice(nl + 1) : raw;
   return { text, truncatedHead: true };
@@ -1060,21 +1166,25 @@ async function readIncrementalAppendChunk(
   statSize: number,
   inc: IncrementalTranscriptBase,
 ): Promise<{
+  fromSize: number;
   linesToApply: string[];
   appliedText: string;
   nextReadOffset: number;
   anchorBytes: Buffer;
 } | null> {
-  if (statSize <= inc.size || inc.nextReadOffset > statSize) {
+  // Pane and preview reads may overlap. Capture one cursor and only apply the result
+  // if no other reader has advanced the shared parser while this I/O was pending.
+  const { size: fromSize, nextReadOffset: offset, anchorBytes: previousAnchor } = inc;
+  if (statSize <= fromSize || offset > statSize) {
     return null;
   }
-  const deltaLen = statSize - inc.nextReadOffset;
+  const deltaLen = statSize - offset;
   if (deltaLen <= 0 || deltaLen > MAX_INCREMENTAL_DELTA_BYTES) {
     return null;
   }
 
-  const anchorLen = Math.min(inc.anchorBytes.length, inc.nextReadOffset);
-  const readStart = inc.nextReadOffset - anchorLen;
+  const anchorLen = Math.min(previousAnchor.length, offset);
+  const readStart = offset - anchorLen;
   const totalLen = anchorLen + deltaLen;
 
   let buf: Buffer;
@@ -1089,10 +1199,7 @@ async function readIncrementalAppendChunk(
 
   if (anchorLen > 0) {
     const actualAnchor = buf.subarray(0, anchorLen);
-    const expectedAnchor =
-      anchorLen === inc.anchorBytes.length
-        ? inc.anchorBytes
-        : inc.anchorBytes.subarray(inc.anchorBytes.length - anchorLen);
+    const expectedAnchor = previousAnchor.subarray(previousAnchor.length - anchorLen);
     if (!actualAnchor.equals(expectedAnchor)) {
       return null;
     }
@@ -1128,12 +1235,12 @@ async function readIncrementalAppendChunk(
     }
   }
 
-  const nextReadOffset = inc.nextReadOffset + parsedDeltaBytes;
+  const nextReadOffset = offset + parsedDeltaBytes;
   const anchorEndInBuf = anchorLen + parsedDeltaBytes;
   const anchorStartInBuf = Math.max(0, anchorEndInBuf - INCREMENTAL_ANCHOR_BYTES);
   const anchorBytes = Buffer.from(buf.subarray(anchorStartInBuf, anchorEndInBuf));
 
-  return { linesToApply, appliedText, nextReadOffset, anchorBytes };
+  return { fromSize, linesToApply, appliedText, nextReadOffset, anchorBytes };
 }
 
 function createClaudeParseState(): ClaudeParseState {
@@ -2018,18 +2125,20 @@ async function findClaudeSessionFile(
   return null;
 }
 
-async function readOrParseClaudeFile(
+function readOrParseClaudeFile(
   filePath: string,
   sessionId: string,
 ): Promise<CachedTranscriptEntry | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseClaudeFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseClaudeFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<CachedTranscriptEntry | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached;
@@ -2039,7 +2148,7 @@ async function readOrParseClaudeFile(
   if (inc && inc.kind === 'claude' && inc.sessionId === sessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyClaudeJsonlLine(inc.state, line);
         }
@@ -2524,18 +2633,20 @@ async function readCodexSessionIdFromHead(filePath: string, size: number): Promi
   return null;
 }
 
-async function readOrParseCodexFile(
+function readOrParseCodexFile(
   filePath: string,
   sessionId: string,
 ): Promise<ChatTranscript | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseCodexFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseCodexFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<ChatTranscript | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached.transcript;
@@ -2550,7 +2661,7 @@ async function readOrParseCodexFile(
   if (inc && inc.kind === 'codex' && inc.sessionId === resolvedSessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyCodexJsonlLine(inc.state, line);
         }
@@ -2704,6 +2815,10 @@ export async function findCodexSessionFileByCwd(
   if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
     return null;
   }
+  // Picker rows are titles from other sessions, not evidence of a completed switch.
+  if (isCodexSessionPickerScreen(visibleText)) {
+    return null;
+  }
 
   // Scan across all date directories (up to MAX_CODEX_SCAN_FILES) BEFORE sorting by mtimeMs so
   // sessions created weeks/months ago and just resumed via `/resume` rise to the top!
@@ -2844,18 +2959,20 @@ export async function readCodexTranscriptByCwd(
   return readOrParseCodexFile(filePath, path.basename(filePath, '.jsonl'));
 }
 
-async function readOrParseCopilotFile(
+function readOrParseCopilotFile(
   filePath: string,
   sessionId: string,
 ): Promise<ChatTranscript | null> {
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
+  return coalesceLocalTranscriptRead(filePath, (stat) =>
+    parseCopilotFileAtStat(filePath, sessionId, stat),
+  );
+}
 
+async function parseCopilotFileAtStat(
+  filePath: string,
+  sessionId: string,
+  stat: fs.Stats,
+): Promise<ChatTranscript | null> {
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached.transcript;
@@ -2865,7 +2982,7 @@ async function readOrParseCopilotFile(
   if (inc && inc.kind === 'copilot' && inc.sessionId === sessionId) {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
-      if (chunk) {
+      if (chunk && inc.size === chunk.fromSize) {
         for (const line of chunk.linesToApply) {
           applyCopilotJsonlLine(inc.state, line);
         }
@@ -2954,7 +3071,7 @@ async function findCopilotSessionFileByCwd(
   const targetCwd = normalizeFsPath(cwd);
   if (!targetCwd) return null;
 
-  if (visibleText !== undefined && isFreshCodexScreen(visibleText)) {
+  if (visibleText !== undefined && isFreshPromptOnlyScreen(visibleText)) {
     return null;
   }
 
@@ -4237,6 +4354,9 @@ const transcriptAdapters: TranscriptAdapter[] = [
     read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
       const agentSession = pane.agent_session;
       const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+      // A positively identified welcome banner means a new conversation, even when Herdr still
+      // reports the previous session's metadata.
+      if (opts?.visibleText?.trim() && isFreshCodexScreen(opts.visibleText)) return null;
       if (value) {
         const bySession = await readCodexTranscript(value, agentSession?.kind, opts);
         // If the user ran `/resume` inside Codex, Herdr's cached `agent_session` may still point

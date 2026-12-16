@@ -46,6 +46,7 @@ import {
   encodePiSessionDir,
   extractCodexStatusBarCwd,
   hasTranscriptAdapterFor,
+  isFreshCodexScreen,
   isFreshGeminiScreen,
   isFreshOpenCodeScreen,
   isFreshPiScreen,
@@ -2816,6 +2817,12 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
         visibleText: freshBanner,
       });
       assert.equal(freshChat, null);
+      const placeholderBanner = freshBanner.replace('› ', '› Ask Codex to do anything');
+      assert.equal(
+        await readPaneTranscript(codexPane, { codexSessionsDir, visibleText: placeholderBanner }),
+        null,
+        'A placeholder is not a new prompt and must not load the previous conversation',
+      );
 
       // 3. Server /api/snapshot preview also returns '' for fresh Codex banner (no banner noise or stale chat)
       const mock = new MockHerdrClient();
@@ -3137,6 +3144,16 @@ describe('1-tap session creation and folder picker APIs', () => {
 });
 
 describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
+  const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!fn()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Condition not met within ${timeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
   function makeSamePaneIdMock(label: string, cwd: string, outputText: string): MockHerdrClient {
     const client = new MockHerdrClient();
     client.snapshot = {
@@ -3302,16 +3319,6 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     const { port } = await app.start();
     let ws: WebSocket | null = null;
 
-    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
-      const start = Date.now();
-      while (!fn()) {
-        if (Date.now() - start > timeoutMs) {
-          throw new Error(`Condition not met within ${timeoutMs}ms`);
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    };
-
     try {
       ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
       const received: Array<Record<string, unknown>> = [];
@@ -3407,10 +3414,385 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
           (m) => m.type === 'pane_output' && m.machineId === 'local' && m.clean === 'LOCAL_MUTATED',
         ),
       );
+
+      // The reconnect handshake can deliver all frames in one socket read. Emit them
+      // synchronously so the test does not depend on TCP packetization or compression.
+      received.length = 0;
+      const [peer] = app.wssHerdr.clients;
+      for (const msg of [
+        { type: 'select_machine', machineId: 'gpu' },
+        { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+        { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+      ]) {
+        peer.emit('message', Buffer.from(JSON.stringify(msg)), false);
+      }
+      await waitUntil(() => [...localMock.calls, ...gpuMock.calls].some((c) => c.method === 'sendKeys'));
+      assert.ok(!localMock.calls.some((c) => c.method === 'sendKeys'));
+      assert.ok(gpuMock.calls.some((c) => c.method === 'sendKeys'));
+      await waitUntil(() => received.some(
+        (m) => m.type === 'pane_output' && m.machineId === 'gpu' && m.clean === 'GPU_MUTATED',
+      ));
     } finally {
       ws?.close();
       await app.close();
     }
+  });
+
+  describe('/ws/herdr frame ordering across machine switches', () => {
+    type Frame = Record<string, unknown>;
+    // Parks one gpu ensureConnected call; `entered` counts calls that reached it.
+    const makeGate = () => {
+      let release!: () => void;
+      let fail!: (err: Error) => void;
+      const promise = new Promise<void>((resolve, reject) => {
+        release = resolve;
+        fail = reject;
+      });
+      promise.catch(() => {});
+      return { promise, release, fail, entered: 0 };
+    };
+    type Gate = ReturnType<typeof makeGate>;
+    const inputMethods = new Set(['sendKeys', 'sendText', 'promptAgent']);
+
+    async function setup() {
+      const localMock = makeSamePaneIdMock('LocalWork', path.join(os.tmpdir(), 'herdr-ws-local'), 'LOCAL_OUT');
+      const gpuMock = makeSamePaneIdMock('GpuWork', '/srv/herdr-ws-gpu', 'GPU_OUT');
+      const machineManager = new MachineManager({
+        localClient: localMock,
+        discoverMachines: false,
+        machines: [{ id: 'gpu', label: 'gpu', target: 'gpu', session: 'default', client: gpuMock }],
+      });
+      const gpuGates: Gate[] = [];
+      const realEnsure = machineManager.ensureConnected.bind(machineManager);
+      machineManager.ensureConnected = async (machineId?: string) => {
+        const gate = machineId === 'gpu' ? gpuGates.shift() : undefined;
+        if (gate) {
+          gate.entered += 1;
+          await gate.promise;
+        }
+        return realEnsure(machineId);
+      };
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: localMock,
+        machineManager,
+        autoConnectHerdr: false,
+        pollFastMs: 35,
+        pollIdleMs: 70,
+      });
+      const { port } = await app.start();
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/herdr`);
+      const received: Frame[] = [];
+      ws.on('message', (raw) => received.push(JSON.parse(raw.toString('utf8')) as Frame));
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitUntil(() => received.some((m) => m.type === 'status' && m.machineId === 'local'));
+      const [peer] = app.wssHerdr.clients;
+      // Emit synchronously so all frames land in one tick, like a single socket read.
+      const emit = (...frames: unknown[]) => {
+        for (const f of frames) peer.emit('message', Buffer.from(JSON.stringify(f)), false);
+      };
+      const snapshots = (machineId: string) =>
+        received.filter((m) => m.type === 'snapshot' && m.machineId === machineId).length;
+      // Deterministic barrier: drain pending server microtasks, then round-trip a refresh on
+      // the selected machine. Server writes are FIFO, so any earlier frame has arrived.
+      const barrier = async (machineId: string) => {
+        await new Promise((r) => setImmediate(r));
+        const before = snapshots(machineId);
+        emit({ type: 'refresh_snapshot', machineId });
+        await waitUntil(() => snapshots(machineId) > before);
+      };
+      return {
+        localMock,
+        gpuMock,
+        gpuGates,
+        received,
+        emit,
+        barrier,
+        snapshots,
+        inputs: (mock: MockHerdrClient) => mock.calls.filter((c) => inputMethods.has(c.method)),
+        errors: () => received.filter((m) => m.type === 'error'),
+        hasOutput: (machineId: string) =>
+          received.some((m) => m.type === 'pane_output' && m.machineId === machineId),
+        close: async () => {
+          ws.close();
+          await app.close();
+        },
+      };
+    }
+
+    it('lets local→remote→local preempt a parked remote connect without misrouting input', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        t.emit(
+          { type: 'select_machine', machineId: 'local' },
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+          { type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['x'] },
+        );
+        // Local completes while the gpu connect is still parked.
+        await waitUntil(() => t.inputs(t.localMock).length === 1 && t.hasOutput('local'));
+        gate.release();
+        await waitUntil(() => t.errors().length === 1);
+        await t.barrier('local');
+        assert.deepEqual(t.inputs(t.localMock), [{ method: 'sendKeys', args: ['w1:p1', ['x']] }]);
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.equal(t.snapshots('gpu'), 0);
+        assert.equal(t.hasOutput('gpu'), false);
+        assert.deepEqual(t.errors(), [
+          { type: 'error', machineId: 'gpu', message: 'Input not sent: machine selection changed' },
+        ]);
+        // A superseded subscribe is not restored by a later select of that machine.
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('treats a snapshot error during select as failed, then restores the subscribe on a later refresh', async () => {
+      const t = await setup();
+      try {
+        const failingSelect = [
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'refresh_snapshot', machineId: 'gpu' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        ];
+        // Switching to another machine discards the parked subscribe.
+        t.gpuMock.failGetSnapshotWith = new Error('herdr server not running');
+        t.emit(...failingSelect);
+        await waitUntil(() => t.errors().length === 1);
+        t.emit({ type: 'select_machine', machineId: 'local' });
+        await waitUntil(() => t.snapshots('local') === 2);
+        t.gpuMock.failGetSnapshotWith = null;
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.received.some((m) => m.type === 'snapshot' && m.machineId === 'gpu' && m.connected));
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+
+        // Same machine: a plain refresh (tab wake, no new select) restores it.
+        t.gpuMock.failGetSnapshotWith = new Error('herdr server not running');
+        t.received.length = 0;
+        t.emit(...failingSelect);
+        await waitUntil(() => t.errors().length === 1);
+        assert.ok(t.received.some((m) => m.type === 'snapshot' && m.machineId === 'gpu' && m.connected === false));
+        assert.equal(t.errors()[0].machineId, 'gpu');
+        assert.match(String(t.errors()[0].message), /^Input not sent: .*not running/);
+        t.gpuMock.failGetSnapshotWith = null;
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => t.hasOutput('gpu'));
+        await t.barrier('gpu');
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        assert.equal(t.errors().length, 1);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('does not remember a subscribe for another machine that waited on a failed select', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+        );
+        await waitUntil(() => gate.entered === 1);
+        gate.fail(new Error('ssh: connect to host gpu timed out'));
+        await waitUntil(() => t.errors().length === 1);
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        await t.barrier('gpu');
+        assert.equal(t.hasOutput('gpu'), false);
+        assert.equal(t.hasOutput('local'), false);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('drops refresh results and errors that complete after an A→B→A switch', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        const failing = makeGate();
+        const succeeding = makeGate();
+        t.gpuGates.push(failing, succeeding);
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' }, { type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => failing.entered === 1 && succeeding.entered === 1);
+        t.received.length = 0;
+        t.emit({ type: 'select_machine', machineId: 'local' }, { type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        failing.fail(new Error('ssh: gpu went away'));
+        succeeding.release();
+        await t.barrier('gpu');
+        assert.equal(t.snapshots('gpu'), 2, 'stale refresh snapshot leaked');
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('reports dependent input after a delayed connect rejection, then recovers on retry without replay', async () => {
+      const t = await setup();
+      try {
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'subscribe_pane', machineId: 'gpu', paneId: 'w1:p1' },
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'ls' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        gate.fail(new Error('ssh: connect to host gpu timed out'));
+        const notSent = () => t.errors().filter((m) => String(m.message).startsWith('Input not sent'));
+        await waitUntil(() => notSent().length === 2);
+        // Drain only: a refresh barrier would itself restore the parked subscribe.
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(t.inputs(t.gpuMock), []);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        assert.ok(t.received.some((m) => m.type === 'status' && m.machineId === 'gpu' && m.error));
+        for (const err of t.errors()) assert.equal(err.machineId, 'gpu');
+        for (const err of notSent()) assert.match(String(err.message), /timed out/);
+
+        // The client may retry without re-sending subscribe; the failed one is restored.
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'gpu' },
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'pwd' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => t.inputs(t.gpuMock).length === 2 && t.hasOutput('gpu'));
+        await t.barrier('gpu');
+        assert.deepEqual(t.inputs(t.gpuMock), [
+          { method: 'sendText', args: ['w1:p1', 'pwd'] },
+          { method: 'sendKeys', args: ['w1:p1', ['enter']] },
+        ]);
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('keeps pane text ahead of Enter while the remote connect is slow', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit(
+          { type: 'pane_text', machineId: 'gpu', paneId: 'w1:p1', text: 'make test' },
+          { type: 'pane_keys', machineId: 'gpu', paneId: 'w1:p1', keys: ['enter'] },
+        );
+        await waitUntil(() => gate.entered === 1);
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(t.inputs(t.gpuMock), [], 'Enter overtook the parked text');
+        gate.release();
+        await waitUntil(() => t.inputs(t.gpuMock).length === 2);
+        assert.deepEqual(t.inputs(t.gpuMock), [
+          { method: 'sendText', args: ['w1:p1', 'make test'] },
+          { method: 'sendKeys', args: ['w1:p1', ['enter']] },
+        ]);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('drops stale subscribe/refresh silently and suppresses a stale refresh failure after switching', async () => {
+      const t = await setup();
+      try {
+        t.emit({ type: 'select_machine', machineId: 'gpu' });
+        await waitUntil(() => t.snapshots('gpu') === 1);
+        // No selection is pending: these frames explicitly target the machine just left.
+        t.received.length = 0;
+        t.emit(
+          { type: 'subscribe_pane', machineId: 'local', paneId: 'w1:p1' },
+          { type: 'refresh_snapshot', machineId: 'local' },
+          { type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['q'] },
+        );
+        await t.barrier('gpu');
+        const staleInput = { type: 'error', machineId: 'local', message: 'Input not sent: machine is not selected' };
+        assert.deepEqual(t.errors(), [staleInput]);
+        assert.equal(t.snapshots('local'), 0);
+        assert.deepEqual(t.inputs(t.localMock), []);
+
+        const gate = makeGate();
+        t.gpuGates.push(gate);
+        t.emit({ type: 'refresh_snapshot', machineId: 'gpu' });
+        await waitUntil(() => gate.entered === 1);
+        t.emit({ type: 'select_machine', machineId: 'local' });
+        await waitUntil(() => t.snapshots('local') === 1);
+        gate.fail(new Error('ssh: gpu went away'));
+        await t.barrier('local');
+        assert.deepEqual(t.errors(), [staleInput]);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('never falls back to the previous machine after an unknown machine selection fails', async () => {
+      const t = await setup();
+      try {
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'ghost' },
+          { type: 'pane_text', machineId: 'ghost', paneId: 'w1:p1', text: 'dependent' },
+        );
+        await waitUntil(() => t.errors().length === 2);
+        t.emit({ type: 'pane_text', paneId: 'w1:p1', text: 'untargeted' });
+        await waitUntil(() => t.errors().length === 3);
+        assert.deepEqual(t.inputs(t.localMock), []);
+        for (const err of t.errors()) assert.equal(err.machineId, 'ghost');
+
+        t.received.length = 0;
+        t.emit(
+          { type: 'select_machine', machineId: 'local' },
+          { type: 'pane_text', machineId: 'local', paneId: 'w1:p1', text: 'ok' },
+        );
+        await waitUntil(() => t.inputs(t.localMock).length === 1);
+        await t.barrier('local');
+        assert.deepEqual(t.errors(), []);
+      } finally {
+        await t.close();
+      }
+    });
+
+    it('rejects malformed frames without unhandled listener rejections', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      const t = await setup();
+      try {
+        t.received.length = 0;
+        t.emit(null, 42, 'str', { type: 'client_presence', visible: true });
+        t.emit({ type: 'pane_keys', machineId: 'local', paneId: 'w1:p1', keys: ['q'] });
+        await waitUntil(() => t.inputs(t.localMock).length === 1);
+        await t.barrier('local');
+        assert.equal(t.errors().length, 3);
+        assert.deepEqual(unhandled, []);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        await t.close();
+      }
+    });
   });
 
   it('connects HerdrClient over TCP when tcpHost/tcpPort are configured', async () => {
@@ -3476,16 +3858,6 @@ describe('multi-machine Herdr support (Local + remote SSH machines)', () => {
     const { port } = await app.start();
     const baseUrl = `http://127.0.0.1:${port}`;
     let ws: WebSocket | null = null;
-
-    const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
-      const start = Date.now();
-      while (!fn()) {
-        if (Date.now() - start > timeoutMs) {
-          throw new Error(`Condition not met within ${timeoutMs}ms`);
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    };
 
     try {
       // 1. Fetch initial snapshot for gpu while connected
@@ -4158,6 +4530,7 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       const archivedChangedMsg = await archivedChangedPromise;
       assert.equal(archivedChangedMsg.machineId, 'local');
       assert.deepEqual(archivedChangedMsg.archivedPaneIds, ['pane-shell']);
+      assert.equal('opId' in archivedChangedMsg, false);
 
       // Verify persistence on disk and reload via ArchiveManager
       const rawDisk = JSON.parse(
@@ -4193,7 +4566,7 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       const unarchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ archived: false }),
+        body: JSON.stringify({ archived: false, opId: 'op-test-1' }),
       });
       assert.equal(unarchiveRes.status, 200);
       assert.deepEqual(await unarchiveRes.json(), {
@@ -4203,6 +4576,8 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
       });
       const unarchiveWsMsg = await unarchiveWsPromise;
       assert.deepEqual(unarchiveWsMsg.archivedPaneIds, []);
+      assert.equal(unarchiveWsMsg.opId, 'op-test-1');
+      assert.equal(unarchiveWsMsg.paneId, 'pane-shell');
 
       // Reject non-boolean archived value with 400
       const badArchiveRes = await fetch(`${baseUrl}/api/panes/pane-shell/archive`, {
@@ -5467,7 +5842,10 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
           message: {
             id: 'msg-diff-1',
             role: 'assistant',
-            content: [{ type: 'text', text: 'All unit tests passed.' }],
+            content: [
+              { type: 'text', text: 'All unit tests passed.' },
+              { type: 'tool_use', id: 'tool-diff', name: 'Read', input: { file_path: 'report' } },
+            ],
           },
         }),
       ].join('\n') + '\n';
@@ -5541,9 +5919,125 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
       assert.equal(secondOut.chat, undefined);
       assert.equal(secondOut.ansi, '\x1b[32mSpinner 2\x1b[0m');
       assert.equal(secondOut.clean, 'Spinner 2');
+
+      // Tool results update an existing message without advancing its timestamp or the viewport.
+      const resultPromise = waitForWsMessage(ws, (m) => m.type === 'pane_output' && m.revision === 3);
+      const result = JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'tool-diff', content: 'report ready' }] },
+      });
+      await fs.promises.appendFile(sessionFile, `${result}\n`);
+      const resultOut = await resultPromise;
+      assert.equal(resultOut.ansiUnchanged, true);
+      assert.equal(resultOut.cleanUnchanged, true);
+      const resultChat = resultOut.chat as { messages: Array<{ tools?: Array<{ status: string; output: string }> }> };
+      assert.equal(resultChat.messages.length, 2);
+      assert.equal(resultChat.messages[1].tools?.[0].status, 'done');
+      assert.equal(resultChat.messages[1].tools?.[0].output, 'report ready');
     } finally {
       ws?.close();
       await app.close();
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('applies an appended JSONL row once when preview and pane reads overlap', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-overlap-'));
+    const file = path.join(tmpRoot, 'rollout-overlap.jsonl');
+    const row = (content: string) => JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content },
+      // Consecutive records can end in identical metadata, including the rewrite anchor.
+      metadata: 'x'.repeat(80),
+    }) + '\n';
+    const read = () => readCodexTranscript(file, 'path', { codexSessionsDir: tmpRoot });
+    try {
+      await fs.promises.writeFile(file, row('first'));
+      await read();
+      await fs.promises.appendFile(file, row('second'));
+      const reads = await Promise.all(Array.from({ length: 6 }, read));
+      for (const result of [...reads, await read()]) {
+        assert.deepEqual(result?.messages.map((m) => m.text), ['first', 'second']);
+      }
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces overlapping JSONL reads into one shared snapshot without redundant tail reads', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-coalesce-'));
+    const file = path.join(tmpRoot, 'rollout-coalesce.jsonl');
+    const row = (content: string) => JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content },
+    }) + '\n';
+    const read = () => readCodexTranscript(file, 'path', { codexSessionsDir: tmpRoot });
+    const originalOpen = fs.promises.open;
+    let opens = 0;
+    // When set, the next open of `file` signals `onGate` and waits for `gate` (holds a read in flight).
+    let gate: Promise<void> | null = null;
+    let onGate = () => {};
+    fs.promises.open = ((...args: Parameters<typeof originalOpen>) => {
+      if (path.resolve(String(args[0])) !== path.resolve(file)) return originalOpen(...args);
+      opens++;
+      const held = gate;
+      gate = null;
+      if (!held) return originalOpen(...args);
+      onGate();
+      return held.then(() => originalOpen(...args));
+    }) as typeof originalOpen;
+    try {
+      // A >3 MB file with too few visible messages takes the bounded 3 MB + 16 MB expansion path.
+      const filler = JSON.stringify({ type: 'event_msg', payload: { type: 'noise', blob: 'z'.repeat(4096) } });
+      await fs.promises.writeFile(
+        file,
+        row('first') + `${filler}\n`.repeat(Math.ceil((3.5 * 1024 * 1024) / filler.length)),
+      );
+
+      // Cold overlapping readers: one bounded tail parse, one shared immutable snapshot.
+      opens = 0;
+      const cold = await Promise.all(Array.from({ length: 6 }, read));
+      assert.equal(opens, 2, 'one 3 MB tail read plus one 16 MB expansion, not one per reader');
+      for (const result of cold) assert.equal(result, cold[0]);
+      assert.deepEqual(cold[0]?.messages.map((m) => m.text), ['first']);
+
+      // Overlapping readers after an append: a single incremental chunk read, no full fallback.
+      await fs.promises.appendFile(file, row('second'));
+      opens = 0;
+      const appended = await Promise.all(Array.from({ length: 6 }, read));
+      assert.equal(opens, 1, 'race-losing readers must not fall back to the whole tail');
+      for (const result of appended) assert.equal(result, appended[0]);
+      assert.notEqual(appended[0], cold[0]);
+      assert.deepEqual(appended[0]?.messages.map((m) => m.text), ['first', 'second']);
+      assert.deepEqual(cold[0]?.messages.map((m) => m.text), ['first'], 'published snapshot stays immutable');
+
+      // A reader that sees a newer append while another read is held in flight must not get the
+      // older snapshot, and must catch up incrementally rather than re-reading the whole tail.
+      await fs.promises.appendFile(file, row('third'));
+      let release = () => {};
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      const gateHit = new Promise<void>((resolve) => { onGate = resolve; });
+      const inFlight = read();
+      await gateHit;
+      await fs.promises.appendFile(file, row('fourth'));
+      opens = 0;
+      const newer = read();
+      release();
+      assert.deepEqual((await inFlight)?.messages.map((m) => m.text), ['first', 'second', 'third']);
+      assert.deepEqual((await newer)?.messages.map((m) => m.text), ['first', 'second', 'third', 'fourth']);
+      assert.equal(opens, 1);
+
+      // Rewrite/truncation still falls back to a fresh parse.
+      await fs.promises.writeFile(file, row('rewritten'));
+      const rewritten = await Promise.all(Array.from({ length: 3 }, read));
+      for (const result of rewritten) {
+        assert.deepEqual(result?.messages.map((m) => m.text), ['rewritten']);
+      }
+    } finally {
+      fs.promises.open = originalOpen;
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
@@ -5910,6 +6404,253 @@ describe('Codex /resume cross-CWD, old date folders, stale agent_session, and ad
       assert.ok(resolvedC);
       assert.equal(resolvedC.sessionId, 'rollout-2026-10-30T15-06-49-resumed-real-session');
       assert.match(resolvedC.lastPreview, /GPT.6\.3 Preview/);
+
+      // Merely browsing /resume lists other prompts, including the exact title of this rollout.
+      const picker = [
+        ' Resume a previous session',
+        '  21m ago   Check whether GPT-6.3-Preview is available',
+        '› 15d ago   Add streaming compression benchmarks',
+        ' enter resume   ctrl+a archive   esc exit',
+      ].join('\n');
+      const browsing = await readPaneTranscript(paneWithStaleSession, {
+        codexSessionsDir,
+        visibleText: picker,
+      });
+      assert.equal(browsing?.lastPreview, 'Hi. What would you like help with?');
+      assert.equal(
+        await readPaneTranscript(paneWithoutSession, { codexSessionsDir, visibleText: picker }),
+        null,
+      );
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the resolved Codex chat and preview while /resume or /fork pickers are open, and only treats real banners as fresh', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-picker-'));
+    const codexSessionsDir = path.join(tmpRoot, 'sessions');
+    const dayDir = path.join(codexSessionsDir, '2026', '12', '17');
+    const repoCwd = path.join(tmpRoot, 'repo');
+    await fs.promises.mkdir(dayDir, { recursive: true });
+
+    const writeSession = async (
+      id: string,
+      prompt: string,
+      reply: string,
+      ageMs: number,
+    ): Promise<void> => {
+      const filePath = path.join(dayDir, `rollout-2026-12-17T09-00-00-${id}.jsonl`);
+      const lines = [
+        { timestamp: '2026-12-17T01:00:00.000Z', type: 'session_meta', payload: { id, cwd: repoCwd } },
+        {
+          timestamp: '2026-12-17T01:00:01.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] },
+        },
+        {
+          timestamp: '2026-12-17T01:00:02.000Z',
+          type: 'response_item',
+          payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] },
+        },
+      ];
+      await fs.promises.writeFile(filePath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      const ts = new Date(Date.now() - ageMs);
+      await fs.promises.utimes(filePath, ts, ts);
+    };
+
+    try {
+      // Target chat (older) plus a newer same-cwd chat that a cwd fallback would wrongly pick.
+      await writeSession(
+        'target-chat',
+        'Refactor the pane poller',
+        'Poller refactor finished.\n\nThe poller now keeps the previous transcript while the picker is open.\nconst keepPreviousTranscript = true;\n- removed stale fallback branch',
+        60_000,
+      );
+      await writeSession('newer-chat', 'Add streaming compression benchmarks', 'Benchmarks added.', 5_000);
+      await writeSession('stale-agent-chat', 'Say hello', 'Hello there from the stale session.', 120_000);
+
+      const footer = `  gpt-5.4 high · 100% left · ${repoCwd}`;
+      // Long unbulleted assistant tail (bullet scrolled off) above the placeholder composer.
+      const longTail = [
+        '  The poller now keeps the previous transcript while the picker is open.',
+        '  const keepPreviousTranscript = true;',
+        '  - removed stale fallback branch',
+        '',
+        '› Ask Codex to do anything',
+        footer,
+      ].join('\n');
+      const realBanner = [
+        '╭────────────────────────────────────────────╮',
+        '│ >_ OpenAI Codex (v0.120.0)                 │',
+        '│                                            │',
+        '│ model:     gpt-5.4 high   /model to change │',
+        `│ directory: ${repoCwd} │`,
+        '╰────────────────────────────────────────────╯',
+        '',
+        '  Tip: Use /fork to branch the current conversation into a new',
+        '  thread without losing the original.',
+        '',
+        '› Ask Codex to do anything',
+        '',
+        footer,
+      ].join('\n');
+      const picker = [
+        ' Resume a previous session',
+        '  1m ago    Refactor the pane poller',
+        '› 5s ago    Add streaming compression benchmarks',
+        ' enter resume   ctrl+a archive   esc exit',
+      ].join('\n');
+      const forkPicker = picker.replace('Resume a previous session', 'Fork a previous session').replace('enter resume', 'enter fork');
+
+      assert.equal(isFreshCodexScreen(longTail), false, 'assistant prose/code/diff is not a fresh banner');
+      assert.equal(isFreshCodexScreen('  + added line\n  - removed line\n› Ask Codex to do anything\n' + footer), false);
+      assert.equal(isFreshCodexScreen(realBanner), true);
+      assert.equal(isFreshCodexScreen(picker), false);
+
+      const standalone = await readPaneTranscript(
+        { pane_id: 'p', agent: 'codex', cwd: repoCwd },
+        { codexSessionsDir, visibleText: longTail },
+      );
+      assert.equal(standalone?.sessionId, 'rollout-2026-12-17T09-00-00-target-chat');
+
+      const mock = new MockHerdrClient();
+      mock.snapshot.panes = [
+        { pane_id: 'pane-cx', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'codex', cwd: repoCwd, pid: 101 },
+        {
+          pane_id: 'pane-stale',
+          workspace_id: 'ws-1',
+          tab_id: 'tab-1',
+          agent: 'codex',
+          cwd: repoCwd,
+          pid: 102,
+          agent_session: { agent: 'codex', kind: 'id', value: 'stale-agent-chat' },
+        },
+        { pane_id: 'pane-cold', workspace_id: 'ws-1', tab_id: 'tab-1', agent: 'codex', cwd: repoCwd, pid: 103 },
+      ];
+      mock.snapshot.agents = [];
+      const setScreen = (paneId: string, text: string) => {
+        mock.paneContent[paneId] = { ansi: text, clean: text };
+      };
+      setScreen('pane-cx', longTail);
+      setScreen('pane-stale', longTail);
+      setScreen('pane-cold', picker);
+
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        previewRefreshMs: 0,
+        transcriptReaderOptions: { codexSessionsDir },
+      });
+      const { port } = await app.start();
+      const base = `http://127.0.0.1:${port}`;
+      const previews = async () =>
+        ((await (await fetch(`${base}/api/snapshot`)).json()) as { previews: Record<string, string> }).previews;
+      const chatOf = async (paneId: string) =>
+        ((await (await fetch(`${base}/api/pane/${paneId}/messages`)).json()) as {
+          chat: { sessionId: string; lastPreview: string } | null;
+        }).chat;
+      const targetId = 'rollout-2026-12-17T09-00-00-target-chat';
+      try {
+        let pv = await previews();
+        assert.equal((await chatOf('pane-cx'))?.sessionId, targetId);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+        const targetPreview = pv['pane-cx'];
+        assert.ok(targetPreview);
+        // Cold picker: no mapping => no unrelated chat and no picker row text in the preview.
+        assert.equal(await chatOf('pane-cold'), null);
+        assert.equal(pv['pane-cold'], '');
+
+        // Opening /resume (and /fork) keeps the same pane's resolved chat across HTTP and Home previews.
+        for (const screen of [picker, forkPicker]) {
+          setScreen('pane-cx', screen);
+          setScreen('pane-stale', screen);
+          pv = await previews();
+          assert.equal(pv['pane-cx'], targetPreview);
+          assert.equal(pv['pane-stale'], targetPreview, 'stale agent_session must not replace the resumed chat');
+          assert.equal((await chatOf('pane-cx'))?.sessionId, targetId);
+          assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+        }
+
+        // A blank read neither remembers nor forgets.
+        setScreen('pane-stale', '');
+        await chatOf('pane-stale');
+        setScreen('pane-stale', picker);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+
+        // A terminal identity change invalidates the mapping.
+        mock.snapshot.panes[0].pid = 201;
+        pv = await previews();
+        assert.equal(await chatOf('pane-cx'), null);
+        assert.equal(pv['pane-cx'], '');
+
+        // A pane leaving the snapshot drops its mapping, even if the same id/identity returns.
+        const stalePane = mock.snapshot.panes[1];
+        mock.snapshot.panes = mock.snapshot.panes.filter((p) => p !== stalePane);
+        await previews();
+        mock.snapshot.panes.push(stalePane);
+        await previews();
+        assert.equal((await chatOf('pane-stale'))?.sessionId, 'stale-agent-chat');
+
+        // Leaving the picker resumes normal resolution.
+        setScreen('pane-stale', longTail);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, targetId);
+
+        // A positively identified welcome banner serves neither the stale Herdr session nor the
+        // newest same-cwd chat, and clears the remembered mapping.
+        setScreen('pane-stale', realBanner);
+        setScreen('pane-cold', realBanner);
+        pv = await previews();
+        assert.equal(pv['pane-stale'], '');
+        assert.equal(pv['pane-cold'], '');
+        assert.equal(await chatOf('pane-stale'), null);
+        assert.equal(await chatOf('pane-cold'), null);
+        setScreen('pane-stale', picker);
+        assert.equal((await chatOf('pane-stale'))?.sessionId, 'stale-agent-chat');
+      } finally {
+        await app.close();
+      }
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a cold Copilot welcome screen from loading the newest same-cwd chat', async () => {
+    clearTranscriptCaches();
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-copilot-cold-'));
+    const copilotSessionStateDir = path.join(tmpRoot, 'copilot-session-state');
+    const repoCwd = path.join(tmpRoot, 'repo');
+    const sessionDir = path.join(copilotSessionStateDir, 'copilot-previous');
+    await fs.promises.mkdir(sessionDir, { recursive: true });
+    try {
+      const events = [
+        { type: 'session.start', id: 'e0', timestamp: '2026-12-17T01:00:00Z', data: { context: { cwd: repoCwd } } },
+        { type: 'user.message', id: 'e1', timestamp: '2026-12-17T01:00:01Z', data: { messageId: 'u1', content: 'Fix the flaky build' } },
+        { type: 'assistant.message', id: 'e2', timestamp: '2026-12-17T01:00:02Z', data: { content: 'The build is fixed.' } },
+      ];
+      await fs.promises.writeFile(
+        path.join(sessionDir, 'events.jsonl'),
+        events.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      );
+      const pane = { pane_id: 'pane-copilot', agent: 'copilot', cwd: repoCwd };
+      const welcome = [
+        ' GitHub Copilot v0.0.380',
+        ' Describe a task to get started.',
+        '',
+        ' Tip: /model Select AI model',
+        '',
+        '❯ ',
+        ` ${repoCwd}    gpt-5 (1x)`,
+      ].join('\n');
+      assert.equal(await readPaneTranscript(pane, { copilotSessionStateDir, visibleText: welcome }), null);
+      const active = await readPaneTranscript(pane, {
+        copilotSessionStateDir,
+        visibleText: '❯ Fix the flaky build\n● The build is fixed.\n❯ ',
+      });
+      assert.equal(active?.lastPreview, 'The build is fixed.');
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });

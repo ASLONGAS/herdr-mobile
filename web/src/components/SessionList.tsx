@@ -38,6 +38,7 @@ import {
   getPaneDisplayInfo,
   getPaneTitle,
   getStatusMeta,
+  paneMatchesQuery,
 } from '../utils/format';
 import { SessionActionSheet } from './SessionActionSheet';
 
@@ -309,21 +310,12 @@ export function SessionList({
         }
       }
 
-      if (!q) return true;
-
-      const tab = tabsById.get(pane.tab_id);
-      const ws = workspacesById.get(pane.workspace_id);
-      const title = getPaneTitle(pane, tab).toLowerCase();
-      const folder = basenamePath(pane.cwd).toLowerCase();
-      const agent = (pane.display_agent || pane.agent || getAgentMeta(pane, tab).label).toLowerCase();
-      const preview = (previews[pane.pane_id] || '').toLowerCase();
-      const wsLabel = (ws?.label || '').toLowerCase();
-      return (
-        title.includes(q) ||
-        folder.includes(q) ||
-        agent.includes(q) ||
-        preview.includes(q) ||
-        wsLabel.includes(q)
+      return paneMatchesQuery(
+        pane,
+        q,
+        tabsById.get(pane.tab_id),
+        workspacesById.get(pane.workspace_id)?.label,
+        previews[pane.pane_id]
       );
     });
   }, [workspaceScopedPanes, archivedSet, filter, query, tabsById, workspacesById, previews]);

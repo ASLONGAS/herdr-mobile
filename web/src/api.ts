@@ -141,12 +141,12 @@ export const api = {
         body: JSON.stringify({}),
       }
     ),
-  setPaneArchived: (paneId: string, archived: boolean, machine?: string) =>
+  setPaneArchived: (paneId: string, archived: boolean, machine?: string, opId?: string) =>
     request<{ ok: boolean; machineId: string; archivedPaneIds: string[] }>(
       `/api/panes/${encodeURIComponent(paneId)}/archive`,
       {
         method: 'POST',
-        body: JSON.stringify({ machine, archived }),
+        body: JSON.stringify({ machine, archived, opId }),
       }
     ),
   renamePane: (paneId: string, label: string, tabId?: string, machine?: string) =>
