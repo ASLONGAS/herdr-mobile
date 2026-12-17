@@ -1,6 +1,6 @@
 {
   "name": "herdr-mobile",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "type": "module",
   "license": "MIT",
   "author": "ASLONGAS",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "git+https://github.com/ASLONGAS/herdr-mobile.git"
   },
-  "homepage": "https://github.com/ASLONGAS/herdr-mobile#readme",
+  "homepage": "https://aslongas.github.io/herdr-mobile/",
   "bugs": {
     "url": "https://github.com/ASLONGAS/herdr-mobile/issues"
   },
