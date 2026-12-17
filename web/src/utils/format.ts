@@ -616,6 +616,8 @@ export const KEY_TO_ANSI: Record<string, string> = {
   Escape: '\x1b',
   Tab: '\t',
   'Shift+Tab': '\x1b[Z',
+  'Shift+Left': '\x1b[1;2D',
+  'Shift+Right': '\x1b[1;2C',
   'Ctrl+C': '\x03',
   'Ctrl+D': '\x04',
   'Ctrl+Z': '\x1a',

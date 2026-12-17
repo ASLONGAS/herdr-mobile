@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -630,6 +631,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     options.archiveManager ?? new ArchiveManager({ configPath: options.archiveConfigPath });
 
   const staticDir = options.staticDir ?? path.resolve(__dirname, '../../web/dist');
+  // Fingerprint the built frontend index.html so standalone iOS PWAs (which have no browser
+  // refresh button) detect a new deployment on WS reconnect and auto-reload cleanly.
+  const uiBuildId: string | null = (() => {
+    try {
+      const indexHtml = fs.readFileSync(path.join(staticDir, 'index.html'));
+      return crypto.createHash('sha1').update(indexHtml).digest('hex').slice(0, 12);
+    } catch {
+      return null;
+    }
+  })();
   const autoConnectHerdr = options.autoConnectHerdr ?? true;
   const pollFastMs = options.pollFastMs ?? 180;
   const pollIdleMs = options.pollIdleMs ?? 600;
@@ -792,6 +803,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       connecting: entry?.connecting ?? false,
       ...(entry?.error ? { error: entry.error } : {}),
       tunnelUrl: tunnelStatus.url,
+      ...(uiBuildId ? { uiBuildId } : {}),
     };
   }
 

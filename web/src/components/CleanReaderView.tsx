@@ -630,6 +630,249 @@ function ThinkingDisclosure({ thinking }: { thinking: string }) {
   );
 }
 
+interface StructuredQuestionGroup {
+  title: string;
+  options: Array<{ label: string; description?: string }>;
+}
+
+interface StructuredQuestionData {
+  kind: 'ask_user' | 'questions';
+  message?: string;
+  groups: StructuredQuestionGroup[];
+}
+
+const QUESTION_TOOL_NAME_RE =
+  /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message)$/i;
+
+function parseStructuredQuestionTool(tool: ChatToolCall): StructuredQuestionData | null {
+  if (!QUESTION_TOOL_NAME_RE.test(tool.name.trim())) return null;
+  const rawInput = tool.input?.trim();
+  if (!rawInput) return null;
+
+  let parsed: Record<string, unknown>;
+  try {
+    const val = JSON.parse(rawInput) as unknown;
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+    parsed = val as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const groups: StructuredQuestionGroup[] = [];
+
+  // Format 1: Codex request_user_input_async / request_user_input / Claude AskUserQuestion
+  // { questions: [{ title?, question?, header?, options: [string | { label?, title?, description? }] }] }
+  if (Array.isArray(parsed.questions)) {
+    for (const rawQ of parsed.questions) {
+      if (!rawQ || typeof rawQ !== 'object') continue;
+      const q = rawQ as Record<string, unknown>;
+      const title =
+        (typeof q.question === 'string' && q.question.trim()) ||
+        (typeof q.title === 'string' && q.title.trim()) ||
+        (typeof q.header === 'string' && q.header.trim()) ||
+        'Choose an option';
+      const opts: Array<{ label: string; description?: string }> = [];
+      if (Array.isArray(q.options)) {
+        for (const rawOpt of q.options) {
+          if (typeof rawOpt === 'string' && rawOpt.trim()) {
+            opts.push({ label: rawOpt.trim() });
+          } else if (rawOpt && typeof rawOpt === 'object') {
+            const o = rawOpt as Record<string, unknown>;
+            const label =
+              (typeof o.label === 'string' && o.label.trim()) ||
+              (typeof o.title === 'string' && o.title.trim()) ||
+              (typeof o.const === 'string' && o.const.trim()) ||
+              '';
+            const description =
+              typeof o.description === 'string' && o.description.trim()
+                ? o.description.trim()
+                : undefined;
+            if (label) opts.push({ label, description });
+          }
+        }
+      }
+      if (opts.length > 0) {
+        groups.push({ title, options: opts });
+      }
+    }
+    if (groups.length > 0) {
+      return { kind: 'questions', groups };
+    }
+  }
+
+  // Format 2: Copilot CLI ask_user ({ message?, requestedSchema: { properties: { ...: { title?, oneOf?, enum? } } } } or { question, choices })
+  const message =
+    (typeof parsed.message === 'string' && parsed.message.trim()) ||
+    (typeof parsed.question === 'string' && parsed.question.trim()) ||
+    undefined;
+
+  const schema =
+    parsed.requestedSchema && typeof parsed.requestedSchema === 'object'
+      ? (parsed.requestedSchema as Record<string, unknown>)
+      : null;
+  const props =
+    schema?.properties && typeof schema.properties === 'object'
+      ? (schema.properties as Record<string, unknown>)
+      : null;
+
+  if (props) {
+    for (const [key, rawField] of Object.entries(props)) {
+      if (!rawField || typeof rawField !== 'object') continue;
+      const field = rawField as Record<string, unknown>;
+      const title =
+        (typeof field.title === 'string' && field.title.trim()) ||
+        (typeof field.description === 'string' && field.description.trim()) ||
+        key;
+      const opts: Array<{ label: string; description?: string }> = [];
+      if (Array.isArray(field.oneOf)) {
+        for (const rawChoice of field.oneOf) {
+          if (!rawChoice || typeof rawChoice !== 'object') continue;
+          const c = rawChoice as Record<string, unknown>;
+          const label =
+            (typeof c.title === 'string' && c.title.trim()) ||
+            (typeof c.const === 'string' && c.const.trim()) ||
+            '';
+          if (label) opts.push({ label });
+        }
+      } else if (Array.isArray(field.enum)) {
+        for (const v of field.enum) {
+          if (typeof v === 'string' && v.trim()) opts.push({ label: v.trim() });
+        }
+      }
+      if (opts.length > 0) {
+        groups.push({ title, options: opts });
+      }
+    }
+  } else if (Array.isArray(parsed.choices)) {
+    const opts = parsed.choices
+      .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      .map((label) => ({ label: label.trim() }));
+    if (opts.length > 0) {
+      groups.push({ title: message || 'Choose an option', options: opts });
+    }
+  }
+
+  if (groups.length > 0) {
+    return { kind: 'ask_user', message, groups };
+  }
+  return null;
+}
+
+function StructuredQuestionCard({
+  data,
+  toolStatus,
+  canReplyDirectly,
+  canControlRunningAskUser,
+  onQuickPrompt,
+  onSendKeys,
+}: {
+  data: StructuredQuestionData;
+  toolStatus: ChatToolCall['status'];
+  canReplyDirectly: boolean;
+  canControlRunningAskUser: boolean;
+  onQuickPrompt?: (text: string) => void;
+  onSendKeys?: (keys: string[]) => Promise<void> | void;
+}) {
+  const [pickedLabel, setPickedLabel] = useState<string | null>(null);
+  const interactive =
+    !pickedLabel &&
+    ((canControlRunningAskUser && Boolean(onSendKeys)) ||
+      (canReplyDirectly && Boolean(onQuickPrompt)));
+
+  const handlePick = (optIndex: number, label: string) => {
+    if (!interactive) return;
+    setPickedLabel(label);
+    if (canControlRunningAskUser && onSendKeys) {
+      const keys = [...Array.from({ length: optIndex }, () => 'Down'), 'Enter'];
+      void onSendKeys(keys);
+    } else if (canReplyDirectly && onQuickPrompt) {
+      onQuickPrompt(label);
+    }
+  };
+
+  return (
+    <div
+      data-testid="structured-question-card"
+      className={`rounded-2xl border px-3.5 py-2.5 ${
+        interactive
+          ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
+          : 'border-white/[0.08] bg-[#121217]/90'
+      }`}
+    >
+      {data.message && (
+        <p className="mb-1.5 text-[13px] font-medium text-zinc-100">{data.message}</p>
+      )}
+      <div className="space-y-2">
+        {data.groups.map((group, gIdx) => (
+          <div key={gIdx} className="space-y-1.5">
+            {group.title && group.title !== data.message && (
+              <div className="text-[12px] font-semibold text-zinc-300">{group.title}</div>
+            )}
+            <div className="flex flex-col gap-1.5">
+              {group.options.map((opt, optIdx) => {
+                const isPicked = pickedLabel === opt.label;
+                if (interactive) {
+                  return (
+                    <button
+                      key={optIdx}
+                      type="button"
+                      data-testid="structured-question-option"
+                      onClick={() => handlePick(optIdx, opt.label)}
+                      className="flex w-full flex-col items-start rounded-xl border border-white/10 bg-[#151821] px-3 py-2 text-left transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/12 active:scale-[0.99]"
+                    >
+                      <span className="text-[13px] font-medium text-zinc-100">{opt.label}</span>
+                      {opt.description && (
+                        <span className="mt-0.5 text-[11.5px] text-zinc-400">{opt.description}</span>
+                      )}
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    key={optIdx}
+                    data-testid="structured-question-option"
+                    className={`flex w-full flex-col items-start rounded-xl border px-3 py-1.5 text-left ${
+                      isPicked
+                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                        : 'border-white/[0.06] bg-white/[0.025] text-zinc-300'
+                    }`}
+                  >
+                    <span className="text-[12.5px]">{opt.label}</span>
+                    {opt.description && (
+                      <span className="mt-0.5 text-[11px] text-zinc-500">{opt.description}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+      {canControlRunningAskUser && onSendKeys && !pickedLabel && (
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.07] pt-2">
+          <span className="text-[11px] text-zinc-400">Tap an option to answer</span>
+          <button
+            type="button"
+            onClick={() => void onSendKeys(['Escape'])}
+            className="rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/10 hover:text-white"
+          >
+            Esc
+          </button>
+        </div>
+      )}
+      {pickedLabel && (
+        <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-emerald-300">
+          <Check className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">Sent: {pickedLabel}</span>
+        </div>
+      )}
+      {!interactive && !pickedLabel && toolStatus === 'running' && (
+        <div className="mt-1.5 text-[11px] text-zinc-500">Use the option panel below to respond</div>
+      )}
+    </div>
+  );
+}
+
 function ToolCallPill({ tool }: { tool: ChatToolCall }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -1079,10 +1322,11 @@ export function CleanReaderView({
       >
         {hasChat && chat ? (
           <div className="mx-auto max-w-3xl space-y-5 px-4 pt-[calc(var(--safe-top-effective,0px)+3.5rem)] pb-4 sm:px-5 sm:pt-16">
-            {chat.messages.map((msg) => {
+            {chat.messages.map((msg, msgIdx) => {
               const attachedImages = messageImageMap.get(msg.id);
               const tsMs = parseTimestampMs(msg.timestamp);
               const relTime = tsMs ? formatRelativeTime(tsMs) : '';
+              const hasLaterUserMsg = chat.messages.slice(msgIdx + 1).some((m) => m.role === 'user');
 
               if (msg.role === 'user') {
                 return (
@@ -1121,12 +1365,40 @@ export function CleanReaderView({
                   {/* Collapsible Thinking */}
                   {msg.thinking?.trim() && <ThinkingDisclosure thinking={msg.thinking} />}
 
-                  {/* Collapsible Tool Call Pills */}
+                  {/* Collapsible Tool Call Pills & Structured Question Cards */}
                   {msg.tools && msg.tools.length > 0 && (
                     <div className="flex flex-col gap-1.5 py-0.5">
-                      {msg.tools.map((tool) => (
-                        <ToolCallPill key={tool.id} tool={tool} />
-                      ))}
+                      {msg.tools.map((tool) => {
+                        const questionData = parseStructuredQuestionTool(tool);
+                        const canControlRunningAskUser = Boolean(
+                          questionData?.kind === 'ask_user' &&
+                            tool.status === 'running' &&
+                            !interactivePanel &&
+                            onSendKeys
+                        );
+                        const canReplyDirectly = Boolean(
+                          questionData &&
+                            questionData.kind === 'questions' &&
+                            !hasLaterUserMsg &&
+                            !interactivePanel &&
+                            onQuickPrompt
+                        );
+                        return (
+                          <div key={tool.id} className="space-y-1.5">
+                            <ToolCallPill tool={tool} />
+                            {questionData && (
+                              <StructuredQuestionCard
+                                data={questionData}
+                                toolStatus={tool.status}
+                                canReplyDirectly={canReplyDirectly}
+                                canControlRunningAskUser={canControlRunningAskUser}
+                                onQuickPrompt={onQuickPrompt}
+                                onSendKeys={onSendKeys}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

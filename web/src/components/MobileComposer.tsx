@@ -187,6 +187,8 @@ const QUICK_KEYS: { label: string; key: string; tuiOnly?: boolean }[] = [
   { label: '↓', key: 'Down' },
   { label: '←', key: 'Left' },
   { label: '→', key: 'Right' },
+  { label: '⇧←', key: 'Shift+Left' },
+  { label: '⇧→', key: 'Shift+Right' },
   { label: 'Enter', key: 'Enter' },
   { label: 'PgUp', key: 'PageUp', tuiOnly: true },
   { label: 'PgDn', key: 'PageDown', tuiOnly: true },
@@ -1328,6 +1330,19 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
                         }`}
                       >
                         <Slash className="h-4 w-4" />
+                      </button>
+                    )}
+
+                    {isAgentChatContext && effectiveBrand === 'codex' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleKeyTap('Shift+Left', '⇧←')}
+                        disabled={!pane}
+                        aria-label="Send Shift+Left"
+                        title="Send Shift+← (Codex options / agents)"
+                        className="flex h-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] px-2 font-mono text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white active:scale-95 disabled:opacity-40"
+                      >
+                        ⇧←
                       </button>
                     )}
 

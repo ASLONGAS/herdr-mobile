@@ -1798,6 +1798,32 @@ async function runSuite6(browser) {
           content: [{ type: 'output_text', text: 'Structured **Codex** transcript verified.' }],
         },
       },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'function_call',
+          call_id: 'call-q-async',
+          name: 'request_user_input_async',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                title: 'Choose a plan',
+                options: ['1. Inspect layout', '2. Review diff', '3. Run tests'],
+              },
+            ],
+          }),
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'function_call_output',
+          call_id: 'call-q-async',
+          output: '{"accepted":true}',
+        },
+      },
     ];
     fs.writeFileSync(codexFile, codexLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
 
@@ -1943,6 +1969,35 @@ async function runSuite6(browser) {
     assert.ok(codexDom.includes(codexPreview));
     assert.ok(!codexDom.includes('HIDDEN_WRAPPER_JUNK'), 'Codex wrapper leaked');
     assert.ok(!codexDom.includes('OpenAI Codex (v0.1.0)'), 'Codex raw banner leaked');
+
+    // Verify Codex request_user_input_async renders as a clickable structured question card
+    const qCard = main.getByTestId('structured-question-card');
+    await qCard.waitFor({ state: 'visible' });
+    assert.equal(await qCard.getByTestId('structured-question-option').count(), 3);
+    await qCard.getByTestId('structured-question-option').nth(1).click();
+    await waitFor(
+      () =>
+        client.calls.some(
+          (c) => c.method === 'promptAgent' && c.args[0] === 'p-codex' && c.args[1] === '2. Review diff',
+        ),
+      { label: 'Clicking Codex request_user_input_async option sends the selected choice' },
+    );
+
+    // Verify 1-tap Shift+Left button on Codex composer sends ['Shift+Left']
+    const shiftLeftBtn = main.getByRole('button', { name: 'Send Shift+Left' });
+    await shiftLeftBtn.waitFor({ state: 'visible' });
+    await shiftLeftBtn.click();
+    await waitFor(
+      () =>
+        client.calls.some(
+          (c) =>
+            c.method === 'sendKeys' &&
+            c.args[0] === 'p-codex' &&
+            Array.isArray(c.args[1]) &&
+            c.args[1][0] === 'Shift+Left',
+        ),
+      { label: 'Codex composer ⇧← button sends Shift+Left key' },
+    );
 
     // Wait for the actual changed viewport before testing continuity, not the previous render.
     const showCodex = async (clean) => {
@@ -3640,6 +3695,73 @@ async function runSuite12(browser) {
       await page.locator('[data-testid="interactive-command-panel"]').count(),
       0,
       'Codex scrollback hint above idle prompt must not trigger a phantom interactive panel',
+    );
+
+    // 2j. Copilot CLI "Copilot needs information." dialog on initial render (default row 1 has
+    // only "✓ " with NO "❯" cursor) AND after pressing Down ("✓ " on row 1 + "❯" on row 2)
+    const copilotNeedsInfoDefault = [
+      ' ○ Asking user Which style do you prefer?',
+      '────────────────────────────────────────────────────────────────────────────',
+      ' Copilot needs information.',
+      ' Which style do you prefer?',
+      '',
+      ' Style:',
+      ' ✓ Orange tabby · curled tail',
+      '   Tuxedo cat · yarn ball',
+      '   Black cat · crescent moon',
+      '   Other (type your answer)',
+      '',
+      ' ↑/↓ select · enter accept · ctrl+d decline · esc cancel',
+      '────────────────────────────────────────────────────────────────────────────',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = {
+      ansi: copilotNeedsInfoDefault,
+      clean: copilotNeedsInfoDefault,
+    };
+    await panel.waitFor({ state: 'visible', timeout: 6000 });
+    await waitFor(
+      async () => {
+        const text = await panel.innerText();
+        const optCount = await panel.locator('[data-testid="interactive-menu-option"]').count();
+        const selText = await panel
+          .locator('[data-testid="interactive-menu-option"][data-selected="true"]')
+          .first()
+          .innerText()
+          .catch(() => '');
+        return (
+          text.includes('Choose an option') &&
+          text.includes('Copilot needs information.') &&
+          optCount === 4 &&
+          selText.includes('Orange tabby')
+        );
+      },
+      { label: 'Copilot needs information default state renders all 4 options without ❯ cursor' },
+    );
+
+    const copilotNeedsInfoAfterDown = copilotNeedsInfoDefault.replace(
+      '   Tuxedo cat · yarn ball',
+      ' ❯ Tuxedo cat · yarn ball',
+    );
+    mainClient.paneContent['p-menu'] = {
+      ansi: copilotNeedsInfoAfterDown,
+      clean: copilotNeedsInfoAfterDown,
+    };
+    await waitFor(
+      async () => {
+        const optCount = await panel.locator('[data-testid="interactive-menu-option"]').count();
+        const selText = await panel
+          .locator('[data-testid="interactive-menu-option"][data-selected="true"]')
+          .first()
+          .innerText()
+          .catch(() => '');
+        const firstText = await panel
+          .locator('[data-testid="interactive-menu-option"]')
+          .first()
+          .innerText()
+          .catch(() => '');
+        return optCount === 4 && firstText.includes('Orange tabby') && selText.includes('Tuxedo cat');
+      },
+      { label: 'Copilot needs information after Down preserves row 1 and highlights row 2' },
     );
 
     // Reset p-menu to baseline so interactive panel is out of the way for composer tests

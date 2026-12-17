@@ -87,6 +87,7 @@ export function useHerdrSocket(
   const reconnectTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
   const autoRestoredSeqRef = useRef(0);
+  const uiBuildIdRef = useRef<string | null>(null);
   const activeMachineIdRef = useRef<string>('local');
   const machinesRef = useRef<MachineSummary[]>([]);
   const pushEndpointRef = useRef<string | null>(pushEndpoint);
@@ -298,6 +299,16 @@ export function useHerdrSocket(
           break;
         }
         case 'status': {
+          if (typeof msg.uiBuildId === 'string' && msg.uiBuildId) {
+            if (uiBuildIdRef.current && uiBuildIdRef.current !== msg.uiBuildId) {
+              // Server restarted with a newer frontend bundle; reload so standalone iOS PWAs
+              // (which have no browser refresh button) don't stay stuck on stale JS in memory.
+              uiBuildIdRef.current = msg.uiBuildId;
+              window.location.reload();
+              return;
+            }
+            uiBuildIdRef.current = msg.uiBuildId;
+          }
           if (msg.tunnelUrl !== undefined) {
             setTunnelUrl(msg.tunnelUrl ?? null);
           }

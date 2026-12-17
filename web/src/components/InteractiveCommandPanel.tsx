@@ -51,13 +51,13 @@ const TUI_PLACEHOLDER_PROMPT_RE =
 const BARE_PROMPT_RE = /^[❯›>$]\s*$/;
 
 const INTERACTIVE_HEADER_RE =
-  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|permissions|approval|approvals|agent|auth)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help(?:\s|$)|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b|^Do\s+you\s+want\s+to\b|^Would\s+you\s+like\s+to\b|^Allow\s+|^Confirm\b|^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool)\b/i;
+  /^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|permissions|approval|approvals|agent|auth)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|^[A-Za-z][A-Za-z0-9 _-]{0,24}\s+needs\s+(?:information|input|your\s+input|confirmation)\b|^Select\s+Model\s+and\s+Effort\b|^Model\s+Selection\b|^Help(?:\s|$)|^Keyboard\s+shortcuts\b|^Hotkeys\b|^Session\s+(?:cost|status|usage)\b|^Context\s+Usage\b|^MCP\s+servers?\b|^Settings\b|^Permissions\b|^Connect\s+a?\s*provider\b|^Do\s+you\s+want\s+to\b|^Would\s+you\s+like\s+to\b|^Allow\s+|^Confirm\b|^(?:Bash command|Edit file|Write file|Read file|Create file|Delete file|Run command|MCP tool)\b/i;
 
 const PERMISSION_CONFIRM_HEADER_RE =
   /^(?:Do\s+you\s+want\s+to|Would\s+you\s+like\s+to|Allow\s+|Confirm\b)/i;
 
 const INTERACTIVE_HINT_RE =
-  /\benter\s+(?:to\s+)?(?:select|confirm|resume|fork|open|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|(?:^|\s)↑\/↓(?:\s|$)|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
+  /\benter\s+(?:to\s+)?(?:select|confirm|accept|session|resume|fork|open|set\s+as\s+default)\b|\besc\s+(?:to\s+)?(?:back|cancel|exit|close)\b|\besc\/enter\b|(?:^|\s)↑\/↓(?:\s|$)|\buse\s+arrow\s+keys\b|\bpress\s+esc\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b|\bnavigate\s*·\s*enter\b|\bs\s+to\s+use\s+this\s+session\s+only\b/i;
 
 const EFFORT_SLIDER_RE =
   /(?:^[◐◑◒◓◉○●▌▍▎▏]\s+.*effort\b|←\s*[\/·]?\s*→|\bto\s+adjust\b.*\beffort\b|\beffort\b.*←\s*[\/·]?\s*→|[▌▍▎▏]{2,})/i;
@@ -67,12 +67,13 @@ const PROGRESS_DIVIDER_RE = /^[─━═┄┅┈┉]{4,}\s*(\S.*?\S)\s*[─━�
 const MORE_ITEMS_SCROLL_RE = /^(?:…|\.{3})\s*\+(\d+)\s+(\w+)/i;
 
 const INTERACTIVE_MENU_SIGNAL_RE =
-  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|approval)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|\benter\s+(?:to\s+)?(?:select|confirm|resume|fork|open|set\s+as\s+default)\b|\besc\/enter\b|(?:^|\s)↑\/↓\s+(?:to\s+(?:navigate|select|move)|browse)\b|\b(?:press\s+)?esc\s+to\s+cancel\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
+  /^(?:→|❯|›|▸|►|●)\s+(?:\d+\.\s+\S+|\S+(?:.*(?:✓|✔|\(current\)|\(default\)|\(recommended\))|\s+\[[^\]]+\]))|^Model Name:\s*\S+|^(?:Select|Choose|Pick|Switch)\s+(?:a\s+)?(?:model|models|reasoning|effort|provider|theme|session|conversation|thread|permission|approval)\b|^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|^[A-Za-z][A-Za-z0-9 _-]{0,24}\s+needs\s+(?:information|input|your\s+input|confirmation)\b|\benter\s+(?:to\s+)?(?:select|confirm|accept|session|resume|fork|open|set\s+as\s+default)\b|\besc\/enter\b|(?:^|\s)↑\/↓\s+(?:(?:to\s+)?(?:navigate|select|move)|browse)\b|\b(?:press\s+)?esc\s+(?:to\s+)?(?:cancel|back)\b|\bpress\s+ctrl\+p\s+to\s+see\s+all\s+available\s+actions\b/i;
 
 const TERMINAL_STATUS_FOOTER_RE =
   /^(?:\$[\d.]+\s*\([^)]*\)\s*)?\d+(?:\.\d+)?%\/\d+[kKmM]?\s*\([^)]*\)|^~\s+\d+\.\d+\.\d+$|^~$|^~[/\\]\S*$|\bbypass permissions on\b|\bshift\+tab to cycle\b|\|\s*Context\s+\d+[kKmM]?\s*\(\d+%\)|^\[OMC#|\bctx:\[|\bpayload est\s*~|\bconsider \/compact\b|^branch:\S|\bInteractive\s*·\s*Manual Approval\b|\bctrl\+t show reasoning\b|\bSession:\s*[\d.]+\s*AIC\b|\bnew task\?\s*\/clear\b|\btab\s+agents\b.*\bctrl\+p\b|\bno sandbox\b|\bworkspace\s*\(\/directory\)|^\d+\s+tasks?\s*\(\d+\s+done|Scroll wheel is sending arrow keys|\?\s+for\s+shortcuts\b|←\s+for\s+agents\b|\bf2\s+to\s+view\b|\b\d+\s+warnings?\s*·\s*f2\b|\b(?:low|medium|high|xhigh|max)\s*·\s*(?:~(?:[/\\]|\s|$)|[A-Za-z]:[/\\]|\/)|\b\d+%\s+(?:context\s+)?left\b|^↓\s*Back\s+to\s+bottom\b|^Earlier\s+messages\s+available\b/i;
 
-const ASK_USER_TAB_STRIP_RE = /^(?:[←→]\s*)?[☐☑✓]\s+|\bSubmit\s+answers\b/i;
+const ASK_USER_TAB_STRIP_RE =
+  /^(?:[←→]\s*)?[☐☑]\s+|^(?:[←→]\s+[✓✔]\s+|[✓✔]\s+\S+(?:\s+\S+)*\s{2,}[☐☑✓✔]\s+)|\bSubmit\s+answers\b/i;
 const LOOKS_LIKE_UNNUMBERED_OPTION_RE =
   /(?:✓|✔|\[[^\]]+\]|\((?:current|default|recommended|active|anthropic|openai|google|github|copilot|bedrock|vertex)\)|^(?:claude|gpt|o[134]|gemini|deepseek|llama|qwen|mistral|sonnet|opus|haiku|codex)[\s._/-]|^(?:anthropic|openai|google|azure|bedrock|vertex|openrouter|xai|deepseek|groq|ollama|mistral|cohere)\/)/i;
 
@@ -329,6 +330,7 @@ function parseInteractiveMenuItems(lines: string[]): {
     /^(?:Model Name|Provider|Context|Cost|Pricing|Switch between|Applies to|Use arrow|Press|Tip:|Note:|Search:|Filter:|Type to (?:filter|search)|Updated\s+Branch|Updated\s+CWD|Current model:|Showing \d+|Effort:|Thinking effort)/i.test(
       line
     ) ||
+    /(?:[:：?？。])\s*$/.test(line) ||
     /^[•●⏺✻⎿└├⚠←]/.test(line);
 
   // In Claude Code terminals, user prompts ("❯ ...") and assistant replies ("● ...") share the
@@ -397,6 +399,28 @@ function parseInteractiveMenuItems(lines: string[]): {
           optionLineIndices.add(i);
           changed = true;
         }
+      }
+    }
+  } else if (hasHeader && hasHint && allNumberedOptionNumbers.size === 0 && cursorLineIndices.size === 0) {
+    // Some CLIs (e.g. Copilot CLI's "Copilot needs information." dialog on initial render)
+    // highlight the default row via ANSI color or a leading "✓ " without a "❯" glyph until
+    // the user presses Down. Recover the contiguous option block strictly between header and hint.
+    const hintIdx = lines.findIndex((l) => isInteractiveHintLine(l));
+    const searchEnd = hintIdx > 0 ? hintIdx : lines.length;
+    const candidateBlock: number[] = [];
+    for (let i = searchEnd - 1; i >= 0; i--) {
+      const trimmed = lines[i].trim();
+      if (isMetaOrChrome(trimmed)) {
+        if (candidateBlock.length > 0) break;
+        continue;
+      }
+      candidateBlock.unshift(i);
+    }
+    if (candidateBlock.length >= 2) {
+      const checkedIdx = candidateBlock.find((idx) => /^[✓✔]\s+/.test(lines[idx].trim()));
+      cursorLineIndices.add(checkedIdx ?? candidateBlock[0]);
+      for (const idx of candidateBlock) {
+        optionLineIndices.add(idx);
       }
     }
   }
@@ -472,11 +496,11 @@ function parseInteractiveMenuItems(lines: string[]): {
       // Merge wrapped 2-3 line questions (e.g. "How does this dialog look on your phone" +
       // "— and do you want to publish v0.4.2 now?") into ONE bold header instead of monospace boxes.
       const parts = [line.replace(/\s{2,}/g, ' · ')];
-      if (/[?？]$/.test(line)) {
+      if (/[?？]$/.test(line) && !PERMISSION_CONFIRM_HEADER_RE.test(line)) {
         let merged = 0;
         while (merged < 3 && items.length > 0) {
           const prevItem = items[items.length - 1];
-          if (prevItem.kind !== 'text' || /^[❯●⏺✻*\-•]/.test(prevItem.text)) break;
+          if (prevItem.kind !== 'text' || /^[❯●⏺✻*\-•│┃║]/.test(prevItem.text)) break;
           items.pop();
           const prevText = prevItem.text.trim();
           if (prevText) {
@@ -542,7 +566,11 @@ function parseInteractiveMenuItems(lines: string[]): {
       const { label: rawLabel, description } = splitOptionLabelAndDesc(body);
       // Strip redundant raw checkmark when we already show the dedicated [current] badge
       const label = isCurrent
-        ? rawLabel.replace(/\s*[✓✔]\s*$/g, '').replace(/\s+[✓✔]\s+/g, ' ').trim()
+        ? rawLabel
+            .replace(/^[✓✔]\s+/g, '')
+            .replace(/\s*[✓✔]\s*$/g, '')
+            .replace(/\s+[✓✔]\s+/g, ' ')
+            .trim()
         : rawLabel;
       const optIdx = optionCount++;
       if (isSelected) {
@@ -822,6 +850,11 @@ export function extractInteractiveCommandPanel(
   )
     ? 'Approval'
     : lines.some((l) => ASK_USER_TAB_STRIP_RE.test(l)) ||
+        lines.some((l) =>
+          /^[A-Za-z][A-Za-z0-9 _-]{0,24}\s+needs\s+(?:information|input|your\s+input|confirmation)\b/i.test(
+            l
+          )
+        ) ||
         (optionCount > 0 && items.some((it) => it.kind === 'header' && it.text.endsWith('?')))
       ? 'Choose an option'
       : lines.some((l) => /^(?:Resume|Fork)\s+(?:a\s+previous\s+)?session\b|\benter\s+(?:to\s+)?resume\b/i.test(l))

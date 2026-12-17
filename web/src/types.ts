@@ -324,6 +324,7 @@ export type HerdrServerMessage =
       herdrConnected: boolean;
       connecting?: boolean;
       tunnelUrl: string | null;
+      uiBuildId?: string;
       error?: string;
     }
   | {

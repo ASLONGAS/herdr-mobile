@@ -60,6 +60,10 @@ function mapTerminalInput(data: string): { kind: 'keys'; keys: string[] } | { ki
       return { kind: 'keys', keys: ['Tab'] };
     case '\x1b[Z':
       return { kind: 'keys', keys: ['Shift+Tab'] };
+    case '\x1b[1;2D':
+      return { kind: 'keys', keys: ['Shift+Left'] };
+    case '\x1b[1;2C':
+      return { kind: 'keys', keys: ['Shift+Right'] };
     case '\x03':
       return { kind: 'keys', keys: ['Ctrl+C'] };
     case '\x04':

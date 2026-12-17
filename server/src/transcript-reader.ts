@@ -51,7 +51,16 @@ export interface TranscriptReaderOptions {
 
 const MAX_MESSAGES = 80;
 const MAX_TOOL_INPUT_CHARS = 800;
+const MAX_QUESTION_TOOL_INPUT_CHARS = 4000;
 const MAX_TOOL_OUTPUT_CHARS = 1500;
+
+function getToolInputCharLimit(toolName: string): number {
+  return /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message)$/i.test(
+    toolName.trim(),
+  )
+    ? MAX_QUESTION_TOOL_INPUT_CHARS
+    : MAX_TOOL_INPUT_CHARS;
+}
 const MAX_THINKING_CHARS = 1200;
 const MAX_PREVIEW_CHARS = 120;
 const MAX_CONTINUED_IN_HOPS = 5;
@@ -1437,7 +1446,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
             id: toolId,
             name: toolName,
             summary: summarizeToolCall(toolName, rec.input),
-            input: serializeTruncated(rec.input, MAX_TOOL_INPUT_CHARS),
+            input: serializeTruncated(rec.input, getToolInputCharLimit(toolName)),
             status: 'running',
           };
           if (!targetMsg.tools) {
@@ -1738,7 +1747,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
       id: callId,
       name: toolName,
       summary: summarizeToolCall(toolName, rawInput),
-      input: serializeTruncated(rawInput, MAX_TOOL_INPUT_CHARS),
+      input: serializeTruncated(rawInput, getToolInputCharLimit(toolName)),
       status: 'running',
     };
 
@@ -1934,7 +1943,7 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
         id: toolCallId,
         name,
         summary: summarizeToolCall(name, req.arguments),
-        input: serializeTruncated(req.arguments, MAX_TOOL_INPUT_CHARS),
+        input: serializeTruncated(req.arguments, getToolInputCharLimit(name)),
         status: 'running',
       };
       if (!state.currentAssistant.tools) {
@@ -1960,7 +1969,7 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
         existing.summary = toolTitle;
       }
       if (!existing.input && data.arguments !== undefined) {
-        existing.input = serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS);
+        existing.input = serializeTruncated(data.arguments, getToolInputCharLimit(existing.name));
       }
     } else {
       if (!state.currentAssistant) {
@@ -1980,7 +1989,7 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
         id,
         name,
         summary: toolTitle || summarizeToolCall(name, data.arguments),
-        input: serializeTruncated(data.arguments, MAX_TOOL_INPUT_CHARS),
+        input: serializeTruncated(data.arguments, getToolInputCharLimit(name)),
         status: 'running',
       };
       if (!state.currentAssistant.tools) {

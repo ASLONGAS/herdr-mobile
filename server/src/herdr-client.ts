@@ -418,7 +418,28 @@ export class HerdrClient extends EventEmitter implements IHerdrClient {
   }
 
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
-    await this.rpc('pane.send_keys', { pane_id: paneId, keys });
+    try {
+      await this.rpc('pane.send_keys', { pane_id: paneId, keys });
+    } catch (err) {
+      // Fallback for modifier+arrow keys (e.g. Shift+Left for Codex) on Herdr builds
+      // whose pane.send_keys rejects modifier arrow names with invalid_key.
+      const isInvalidKey =
+        err instanceof HerdrRpcError &&
+        (err.code === 'invalid_key' || /unsupported key/i.test(err.message));
+      if (!isInvalidKey) throw err;
+      const vtSeqMap: Record<string, string> = {
+        'shift+left': '\x1b[1;2D',
+        'shift+right': '\x1b[1;2C',
+        'shift+up': '\x1b[1;2A',
+        'shift+down': '\x1b[1;2B',
+      };
+      const translated = keys.map((k) => vtSeqMap[k.trim().toLowerCase()]);
+      if (translated.every((seq): seq is string => Boolean(seq))) {
+        await this.rpc('pane.send_text', { pane_id: paneId, text: translated.join('') });
+        return;
+      }
+      throw err;
+    }
   }
 
   async sendText(paneId: string, text: string): Promise<void> {
