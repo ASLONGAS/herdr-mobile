@@ -15,6 +15,7 @@
   </p>
 
   <p>
+    <a href="https://aslongas.github.io/herdr-mobile/zh/"><strong>项目官网</strong></a> ·
     <a href="README.md">English</a> · <strong>简体中文</strong>
   </p>
 

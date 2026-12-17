@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#050507" />
+    <title>herdr-mobile — Claude Mobile &amp; Codex Mobile for Your Local Coding Agents</title>
+    <meta
+      name="description"
+      content="An iOS-grade mobile chat & terminal cockpit for Claude Code, Codex CLI, Copilot CLI, Gemini CLI, Pi, OpenCode, and Shell — local-first over a private Microsoft DevTunnel."
+    />
+    <link rel="canonical" href="https://aslongas.github.io/herdr-mobile/" />
+    <link rel="alternate" hreflang="en" href="https://aslongas.github.io/herdr-mobile/" />
+    <link rel="alternate" hreflang="zh-Hans" href="https://aslongas.github.io/herdr-mobile/zh/" />
+    <link rel="alternate" hreflang="x-default" href="https://aslongas.github.io/herdr-mobile/" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="herdr-mobile — Native Mobile Cockpit for Local Coding Agents" />
+    <meta
+      property="og:description"
+      content="Control Claude Code, Codex CLI, Copilot CLI, Gemini CLI, Pi, and OpenCode from your iPhone — zero VPS, zero third-party cloud relay."
+    />
+    <meta property="og:url" content="https://aslongas.github.io/herdr-mobile/" />
+    <meta
+      property="og:image"
+      content="https://aslongas.github.io/herdr-mobile/screenshots/desktop.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="./assets/site.css" />
+  </head>
+  <body>
+    <div class="ambient-stage" aria-hidden="true">
+      <div class="ambient-grid"></div>
+    </div>
+
+    <header class="nav-wrap">
+      <nav class="nav-bar" aria-label="Primary">
+        <a class="brand" href="./">
+          <img src="./icon.svg" alt="herdr-mobile" width="28" height="28" />
+          <span>herdr-mobile</span>
+        </a>
+
+        <div class="nav-links">
+          <a href="#experience">Experience</a>
+          <a href="#features">Features</a>
+          <a href="#compare">Compare</a>
+          <a href="#quickstart">Quick Start</a>
+        </div>
+
+        <div class="nav-actions">
+          <div class="lang-pill" role="group" aria-label="Language">
+            <a href="./" class="active" data-lang="en" aria-current="page">EN</a>
+            <a href="./zh/" data-lang="zh">中文</a>
+          </div>
+          <a
+            class="btn-pill"
+            href="https://github.com/ASLONGAS/herdr-mobile"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </div>
+      </nav>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="eyebrow">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>Local-First · Private Microsoft DevTunnel · MIT Open Source</span>
+          </div>
+
+          <h1>
+            Your local coding agents.<br />
+            <span class="accent">Crafted for iPhone.</span>
+          </h1>
+
+          <p class="hero-sub">
+            Keep running Claude Code, Codex CLI, Copilot CLI, Gemini CLI, Pi, and OpenCode in your
+            real desktop terminal — then approve, steer, switch models, and ship from your pocket.
+          </p>
+
+          <div class="cmd-dock" role="region" aria-label="Install command">
+            <code><span class="prompt">$</span>npx herdr-mobile@latest --tunnel</code>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="npx herdr-mobile@latest --tunnel"
+              data-copied="Copied ✓"
+            >
+              Copy
+            </button>
+          </div>
+
+          <div class="hero-meta">
+            <span>Node.js 20+</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>Windows · macOS · Linux</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>Zero Cloud Lock-In</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>Free iOS Push</span>
+          </div>
+
+          <!-- 3-Phone Titanium Stage -->
+          <div class="phone-stage" aria-label="Mobile screenshots">
+            <div class="iphone-frame phone-left" data-zoom title="Click to enlarge">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="./screenshots/mobile-home.png"
+                  alt="herdr-mobile Home Feed with multi-machine switcher and recent ranking"
+                />
+              </div>
+            </div>
+
+            <div class="iphone-frame phone-center" data-zoom title="Click to enlarge">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="./screenshots/mobile-chat.png"
+                  alt="herdr-mobile structured chat view with diffs, callouts, and inline images"
+                />
+              </div>
+            </div>
+
+            <div class="iphone-frame phone-right" data-zoom title="Click to enlarge">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="./screenshots/mobile-model-picker.png"
+                  alt="herdr-mobile clickable /model picker and reasoning effort slider"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Supported Agents Strip -->
+      <section class="agent-strip reveal" aria-label="Supported agents">
+        <div class="container">
+          <div class="agent-strip-label">6 Built-In Structured Adapters + Universal PTY</div>
+          <div class="agent-pills">
+            <span class="agent-chip"><i style="background:#f59e0b"></i>Claude Code</span>
+            <span class="agent-chip"><i style="background:#10b981"></i>Codex CLI</span>
+            <span class="agent-chip"><i style="background:#38bdf8"></i>Copilot CLI</span>
+            <span class="agent-chip"><i style="background:#60a5fa"></i>Gemini CLI</span>
+            <span class="agent-chip"><i style="background:#a78bfa"></i>Pi</span>
+            <span class="agent-chip"><i style="background:#f472b6"></i>OpenCode</span>
+            <span class="agent-chip"><i style="background:#a1a1aa"></i>Local &amp; SSH Shells</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive iOS Spotlight -->
+      <section id="experience" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Mobile Experience</span>
+            <h2>Every terminal nuance, translated to touch.</h2>
+            <p>
+              Tap through real Retina captures — structured chat, native clickable TUI pickers,
+              keyboard-aware slash menus, and one-tap session launching.
+            </p>
+          </div>
+
+          <div class="spotlight-card">
+            <div class="spotlight-tabs" role="tablist" aria-label="Feature previews">
+              <button
+                type="button"
+                role="tab"
+                aria-selected="true"
+                class="spotlight-tab active"
+                data-src="./screenshots/mobile-chat.png"
+                data-alt="Structured Mobile Chat"
+              >
+                <div class="spotlight-tab-title">
+                  <span>Structured Chat &amp; Inline Visuals</span>
+                  <span class="spotlight-tab-badge">Chat</span>
+                </div>
+                <p>
+                  Reads local JSONL/SQLite transcripts directly with diffs, KaTeX math, collapsible
+                  tools, structured question cards, and tap-to-zoom images — zero desktop scroll
+                  glitches.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="./screenshots/mobile-model-picker.png"
+                data-alt="Clickable /model and option dialogs"
+              >
+                <div class="spotlight-tab-title">
+                  <span>Native Clickable TUI Pickers</span>
+                  <span class="spotlight-tab-badge">/model · /resume</span>
+                </div>
+                <p>
+                  Turns terminal menus — Claude approvals, AskUserQuestion, Copilot needs
+                  information, Codex /resume &amp; /model — into touch-friendly cards with effort
+                  sliders and instant Esc close.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="./screenshots/mobile-slash-hints.png"
+                data-alt="Slash commands and local skills picker"
+              >
+                <div class="spotlight-tab-title">
+                  <span>Live / Commands &amp; $ Skills</span>
+                  <span class="spotlight-tab-badge">/ · $</span>
+                </div>
+                <p>
+                  Auto-discovers per-agent slash commands and installed skills from ~/.claude,
+                  ~/.codex, ~/.agents, and your workspace — cleanly sized above the iOS keyboard.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="./screenshots/mobile-home.png"
+                data-alt="Recent-first multi-machine home feed"
+              >
+                <div class="spotlight-tab-title">
+                  <span>Built for 10+ Concurrent Agents</span>
+                  <span class="spotlight-tab-badge">Recent</span>
+                </div>
+                <p>
+                  Recent-first ranking by real message time, Workspace tabs with live blocked dots,
+                  long-press Archive with Undo, and auto-restore the instant an agent needs input.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="./screenshots/mobile-new-session.png"
+                data-alt="One-tap new session launcher"
+              >
+                <div class="spotlight-tab-title">
+                  <span>1-Tap New Agent Session</span>
+                  <span class="spotlight-tab-badge">Launch</span>
+                </div>
+                <p>
+                  Pick a folder and launch Claude, Codex, Copilot, Gemini, Pi, OpenCode, or Shell
+                  straight from your phone with a clean branded welcome canvas.
+                </p>
+              </button>
+            </div>
+
+            <div class="spotlight-visual">
+              <div class="iphone-frame" data-zoom title="Click to enlarge">
+                <div class="iphone-screen">
+                  <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                  <img
+                    id="spotlight-img"
+                    class="spotlight-img"
+                    src="./screenshots/mobile-chat.png"
+                    alt="Structured Mobile Chat"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Apple-style Bento Features -->
+      <section id="features" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Architecture</span>
+            <h2>Engineered like a native tool, not a cloud wrapper.</h2>
+            <p>
+              Everything runs on your own machine next to Herdr TUI. Your code, transcripts, and
+              credentials never touch a third-party app server.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <article class="bento-card span-7">
+              <div class="bento-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </div>
+              <h3>Chat + Term + Real PTY TUI in one app</h3>
+              <p>
+                Read cleanly in Chat, inspect raw ANSI colors in Term with Fit/Wide scroll, or drop
+                into a real ConPTY/PTY shell (`ttyd`-style) with CJK-ready Cmd &amp; Live keystroke
+                modes — even for vim, sudo, or any brand-new CLI agent.
+              </p>
+              <div class="mode-pills" aria-hidden="true">
+                <span class="active">Chat</span>
+                <span>Term</span>
+                <span>TUI</span>
+              </div>
+            </article>
+
+            <article class="bento-card span-5">
+              <div class="bento-icon amber">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              </div>
+              <h3>Free iOS Lock-Screen Push</h3>
+              <p>
+                Built-in VAPID Web Push notifies you when an agent blocks for approval or finishes —
+                silent while the app is open, deep-linked to the exact pane on tap.
+              </p>
+              <div class="ios-push-mockup" aria-hidden="true">
+                <img src="./icon.svg" alt="" width="36" height="36" />
+                <div style="flex:1;min-width:0">
+                  <div class="ios-push-top">
+                    <span>[gpu-box] API Refactor needs input</span>
+                    <span class="ios-push-time">now</span>
+                  </div>
+                  <div class="ios-push-body">Do you want to run npm test? Tap to approve.</div>
+                </div>
+              </div>
+            </article>
+
+            <article class="bento-card span-5">
+              <div class="bento-icon sky">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              </div>
+              <h3>Multi-Machine SSH Switcher</h3>
+              <p>
+                Auto-discovers your saved Herdr SSH hosts and bridges them over persistent localhost
+                socket forwarding. Jump between your workstation and remote Linux GPU boxes in one
+                tap.
+              </p>
+              <div class="machine-switch-mockup" aria-hidden="true">
+                <span class="machine-chip">Local · Windows</span>
+                <span class="machine-chip active">● gpu-box · Linux SSH</span>
+              </div>
+            </article>
+
+            <article class="bento-card span-7">
+              <div class="bento-icon violet">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </div>
+              <h3>Zero-Config Private Microsoft DevTunnel</h3>
+              <p>
+                Automatically installs the official Microsoft Dev Tunnels CLI, persists a fixed
+                HTTPS URL across restarts, enforces private account-only auth (401 to anyone else),
+                and runs a 2-minute keepalive watchdog that self-heals after laptop sleep. Add
+                <code>--token</code> for an optional second passphrase lock.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Desktop Cockpit -->
+      <section class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">iPad &amp; Desktop</span>
+            <h2>Master-detail cockpit on big screens.</h2>
+            <p>
+              The same lightweight PWA expands into a split-pane command center with ⌘K quick
+              switching, per-session drafts, and instant multi-machine navigation.
+            </p>
+          </div>
+
+          <div class="desktop-window" data-zoom title="Click to enlarge">
+            <div class="window-chrome" aria-hidden="true">
+              <div class="traffic-lights">
+                <span style="background:#ff5f57"></span>
+                <span style="background:#febc2e"></span>
+                <span style="background:#28c840"></span>
+              </div>
+              <div class="window-url">https://your-private-id-7681.devtunnels.ms</div>
+              <div style="width:47px"></div>
+            </div>
+            <img
+              src="./screenshots/desktop.png"
+              alt="herdr-mobile desktop master-detail interface"
+              loading="lazy"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Comparison -->
+      <section id="compare" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Why herdr-mobile</span>
+            <h2>Keep your real terminal. Gain a native phone UI.</h2>
+            <p>
+              Unlike cloud mobile apps or headless agent IDEs that replace your terminal,
+              herdr-mobile mirrors and controls the exact TUI sessions you already run.
+            </p>
+          </div>
+
+          <div class="compare-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th class="col-ours">herdr-mobile</th>
+                  <th>Headless Agent IDEs<br /><span style="font-weight:400;opacity:.75">(T3 Code / Paseo)</span></th>
+                  <th>Official Cloud Apps</th>
+                  <th>Raw SSH / ttyd</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Keep native terminal TUI workflow</td>
+                  <td class="col-ours">✓ Seamless mirror</td>
+                  <td>Replaces terminal</td>
+                  <td>Cloud only</td>
+                  <td>✓ Raw TUI</td>
+                </tr>
+                <tr>
+                  <td>6+ Coding Agents + arbitrary Shell</td>
+                  <td class="col-ours">✓ Unified + PTY</td>
+                  <td>✓ SDK / ACP agents</td>
+                  <td>Single vendor</td>
+                  <td>✓ Raw only</td>
+                </tr>
+                <tr>
+                  <td>Native /model, /resume &amp; approval cards</td>
+                  <td class="col-ours">✓ Touch-native</td>
+                  <td>✓ Custom GUI</td>
+                  <td>Partial</td>
+                  <td>None</td>
+                </tr>
+                <tr>
+                  <td>First-class Windows (ConPTY + Named Pipe)</td>
+                  <td class="col-ours">✓ Native</td>
+                  <td>Desktop app</td>
+                  <td>Cloud only</td>
+                  <td>Needs SSH/tmux</td>
+                </tr>
+                <tr>
+                  <td>Zero third-party cloud relay account</td>
+                  <td class="col-ours">✓ Private DevTunnel</td>
+                  <td>Relay or Tailscale</td>
+                  <td>Vendor cloud</td>
+                  <td>Self-hosted VPN</td>
+                </tr>
+                <tr>
+                  <td>Free iOS lock-screen push</td>
+                  <td class="col-ours">✓ VAPID PWA</td>
+                  <td>Native App</td>
+                  <td>Native App</td>
+                  <td>None</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Start -->
+      <section id="quickstart" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Quick Start</span>
+            <h2>From zero to iPhone in 60 seconds.</h2>
+            <p>
+              Missing Herdr TUI or DevTunnel? <code>herdr-mobile</code> offers a 1-tap installer and
+              downloads the official Microsoft CLI automatically.
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-card">
+              <span class="step-num">1</span>
+              <h3>Start Herdr TUI</h3>
+              <p>Launch Herdr TUI in one terminal and run Claude, Codex, Copilot, or any CLI inside it.</p>
+              <div class="code-chip">
+                <span>herdr</span>
+                <button type="button" data-copy="herdr" data-copied="Copied">Copy</button>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <span class="step-num">2</span>
+              <h3>Launch private tunnel</h3>
+              <p>Start the local mobile server and your persistent private Microsoft DevTunnel.</p>
+              <div class="code-chip">
+                <span>npx herdr-mobile@latest --tunnel</span>
+                <button
+                  type="button"
+                  data-copy="npx herdr-mobile@latest --tunnel"
+                  data-copied="Copied"
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <span class="step-num">3</span>
+              <h3>Scan QR on iPhone</h3>
+              <p>Sign in once with your Microsoft or GitHub account, then tap Share → Add to Home Screen for full-screen PWA &amp; push alerts.</p>
+              <div class="code-chip">
+                <span>http://127.0.0.1:7681</span>
+                <button type="button" data-copy="http://127.0.0.1:7681" data-copied="Copied">
+                  Copy
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Final CTA -->
+      <section class="section reveal" style="padding-top: 28px">
+        <div class="container">
+          <div class="cta-banner">
+            <h2>Step away from your desk without losing momentum.</h2>
+            <p>
+              Open-source under the MIT license. Local-first by default, tested across mobile and
+              desktop on every release.
+            </p>
+            <div class="cta-actions">
+              <a
+                class="btn-pill lg"
+                href="https://github.com/ASLONGAS/herdr-mobile"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Star on GitHub
+              </a>
+              <a
+                class="btn-pill lg ghost"
+                href="https://www.npmjs.com/package/herdr-mobile"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                View on npm
+              </a>
+              <a class="btn-pill lg ghost" href="./zh/">切换至简体中文</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <span>MIT License © ASLONGAS · Built for Herdr TUI</span>
+        <div class="footer-links">
+          <a href="https://github.com/ASLONGAS/herdr-mobile" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://www.npmjs.com/package/herdr-mobile" target="_blank" rel="noopener noreferrer">npm</a>
+          <a href="https://herdr.dev/tui/" target="_blank" rel="noopener noreferrer">Herdr TUI</a>
+          <a href="./zh/">简体中文</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Screenshot Lightbox -->
+    <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Image preview">
+      <button type="button" class="lightbox-close" aria-label="Close preview">×</button>
+      <img id="lightbox-img" alt="" />
+    </div>
+
+    <script src="./assets/site.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#050507" />
+    <title>herdr-mobile — 本地 AI 编程助手的原生手机端（Herdr 手机端 / Claude Mobile / Codex Mobile）</title>
+    <meta
+      name="description"
+      content="用 iPhone、iPad 或任意浏览器优雅控制本地与远程的 Claude Code、Codex CLI、Copilot CLI、Gemini CLI、Pi、OpenCode 与 Shell —— 基于 Herdr TUI 与微软私有持久 DevTunnel，零第三方中转。"
+    />
+    <link rel="canonical" href="https://aslongas.github.io/herdr-mobile/zh/" />
+    <link rel="alternate" hreflang="en" href="https://aslongas.github.io/herdr-mobile/" />
+    <link rel="alternate" hreflang="zh-Hans" href="https://aslongas.github.io/herdr-mobile/zh/" />
+    <link rel="alternate" hreflang="x-default" href="https://aslongas.github.io/herdr-mobile/" />
+    <link rel="icon" type="image/svg+xml" href="../icon.svg" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="herdr-mobile — 本地 AI 编程助手的原生手机端" />
+    <meta
+      property="og:description"
+      content="不替代你的桌面终端，把正在跑的 Claude Code / Codex / Copilot / Gemini / Pi / OpenCode 变成原生手感的 iPhone 聊天与终端控制台。"
+    />
+    <meta property="og:url" content="https://aslongas.github.io/herdr-mobile/zh/" />
+    <meta
+      property="og:image"
+      content="https://aslongas.github.io/herdr-mobile/screenshots/desktop.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="../assets/site.css" />
+  </head>
+  <body>
+    <div class="ambient-stage" aria-hidden="true">
+      <div class="ambient-grid"></div>
+    </div>
+
+    <header class="nav-wrap">
+      <nav class="nav-bar" aria-label="主导航">
+        <a class="brand" href="./">
+          <img src="../icon.svg" alt="herdr-mobile" width="28" height="28" />
+          <span>herdr-mobile</span>
+        </a>
+
+        <div class="nav-links">
+          <a href="#experience">交互体验</a>
+          <a href="#features">核心能力</a>
+          <a href="#compare">方案对比</a>
+          <a href="#quickstart">快速上手</a>
+        </div>
+
+        <div class="nav-actions">
+          <div class="lang-pill" role="group" aria-label="语言切换">
+            <a href="../" data-lang="en">EN</a>
+            <a href="./" class="active" data-lang="zh" aria-current="page">中文</a>
+          </div>
+          <a
+            class="btn-pill"
+            href="https://github.com/ASLONGAS/herdr-mobile"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </div>
+      </nav>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="eyebrow">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>全本地直连 · 微软私有持久隧道 · MIT 开源</span>
+          </div>
+
+          <h1>
+            本地 AI 编程助手，<br />
+            <span class="accent">装进 iPhone 口袋。</span>
+          </h1>
+
+          <p class="hero-sub">
+            继续在工位用原生终端跑 Claude Code、Codex CLI、Copilot CLI、Gemini CLI、Pi 与
+            OpenCode —— 离开座位后，掏出手机即可审批、切换模型、恢复会话与实时操控。
+          </p>
+
+          <div class="cmd-dock" role="region" aria-label="启动命令">
+            <code><span class="prompt">$</span>npx herdr-mobile@latest --tunnel</code>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="npx herdr-mobile@latest --tunnel"
+              data-copied="已复制 ✓"
+            >
+              复制命令
+            </button>
+          </div>
+
+          <div class="hero-meta">
+            <span>Node.js 20+</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>Windows · macOS · Linux</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>零第三方中转</span>
+            <span class="dot" aria-hidden="true"></span>
+            <span>免费 iOS 锁屏推送</span>
+          </div>
+
+          <!-- 3-Phone Titanium Stage -->
+          <div class="phone-stage" aria-label="手机端实机截图">
+            <div class="iphone-frame phone-left" data-zoom title="点击放大查看">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="../screenshots/mobile-home.png"
+                  alt="手机端首页：多机切换、Workspace 标签与 Recent 最近排序"
+                />
+              </div>
+            </div>
+
+            <div class="iphone-frame phone-center" data-zoom title="点击放大查看">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="../screenshots/mobile-chat.png"
+                  alt="手机端结构化 Chat：Diff 高亮、Callout、折叠工具调用与内嵌图表"
+                />
+              </div>
+            </div>
+
+            <div class="iphone-frame phone-right" data-zoom title="点击放大查看">
+              <div class="iphone-screen">
+                <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                <img
+                  src="../screenshots/mobile-model-picker.png"
+                  alt="手机端原生可点 /model 模型卡片与推理力度滑块"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Supported Agents Strip -->
+      <section class="agent-strip reveal" aria-label="支持的编程助手">
+        <div class="container">
+          <div class="agent-strip-label">6 大内置结构化适配器 + 通用 PTY 终端</div>
+          <div class="agent-pills">
+            <span class="agent-chip"><i style="background:#f59e0b"></i>Claude Code</span>
+            <span class="agent-chip"><i style="background:#10b981"></i>Codex CLI</span>
+            <span class="agent-chip"><i style="background:#38bdf8"></i>Copilot CLI</span>
+            <span class="agent-chip"><i style="background:#60a5fa"></i>Gemini CLI</span>
+            <span class="agent-chip"><i style="background:#a78bfa"></i>Pi</span>
+            <span class="agent-chip"><i style="background:#f472b6"></i>OpenCode</span>
+            <span class="agent-chip"><i style="background:#a1a1aa"></i>本机与远程 SSH Shell</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive iOS Spotlight -->
+      <section id="experience" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">移动端体验</span>
+            <h2>把终端里的每个交互，都变成指尖触控。</h2>
+            <p>
+              点击下方功能卡片切换真实 Retina 截图 —— 结构化聊天、原生可点弹窗、斜杠与技能补全、
+              多会话队列与一键新建。
+            </p>
+          </div>
+
+          <div class="spotlight-card">
+            <div class="spotlight-tabs" role="tablist" aria-label="功能预览切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected="true"
+                class="spotlight-tab active"
+                data-src="../screenshots/mobile-chat.png"
+                data-alt="手机端结构化 Chat 视图"
+              >
+                <div class="spotlight-tab-title">
+                  <span>结构化聊天与内嵌图表</span>
+                  <span class="spotlight-tab-badge">Chat</span>
+                </div>
+                <p>
+                  直接解析本地 JSONL / SQLite 对话记录，支持 Diff 代码高亮、KaTeX 公式、折叠工具
+                  调用、结构化选项卡片与全屏看图，完全不干扰桌面终端滚动。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="../screenshots/mobile-model-picker.png"
+                data-alt="原生可点 /model 与选项弹窗"
+              >
+                <div class="spotlight-tab-title">
+                  <span>原生可点 TUI 交互卡片</span>
+                  <span class="spotlight-tab-badge">/model · /resume</span>
+                </div>
+                <p>
+                  自动把 Claude 审批 / AskUserQuestion、Copilot 选项弹窗、Codex /resume 列表与
+                  /model 推理力度菜单转换为触屏卡片，点完自动收起。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="../screenshots/mobile-slash-hints.png"
+                data-alt="/ 斜杠命令与 $ Skills 自动补全"
+              >
+                <div class="spotlight-tab-title">
+                  <span>实时 / 命令与 $ Skills 补全</span>
+                  <span class="spotlight-tab-badge">/ · $</span>
+                </div>
+                <p>
+                  自动扫描当前 Agent 内置斜杠命令以及 ~/.claude、~/.codex、~/.agents 与项目目录
+                  下的本地技能，针对 iOS 软键盘高度精准适配。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="../screenshots/mobile-home.png"
+                data-alt="按最近消息排序的多会话首页"
+              >
+                <div class="spotlight-tab-title">
+                  <span>专为 10+ 并发会话设计</span>
+                  <span class="spotlight-tab-badge">Recent</span>
+                </div>
+                <p>
+                  默认按最后一条真实消息时间置顶，支持工作区红黄状态点筛选、长按归档与 4 秒撤销，
+                  已归档会话一旦需要审批会自动弹回提醒。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected="false"
+                class="spotlight-tab"
+                data-src="../screenshots/mobile-new-session.png"
+                data-alt="手机端一键新建会话"
+              >
+                <div class="spotlight-tab-title">
+                  <span>手机端一键新建 Agent 会话</span>
+                  <span class="spotlight-tab-badge">Launch</span>
+                </div>
+                <p>
+                  选定工作目录即可一键启动 Claude、Codex、Copilot、Gemini、Pi、OpenCode 或
+                  Shell，秒出品牌欢迎页与快捷开场白。
+                </p>
+              </button>
+            </div>
+
+            <div class="spotlight-visual">
+              <div class="iphone-frame" data-zoom title="点击放大查看">
+                <div class="iphone-screen">
+                  <div class="ios-statusbar" aria-hidden="true"><span>9:41</span><div class="dynamic-island"></div><span class="ios-status-right">5G<span class="ios-battery"></span></span></div>
+                  <img
+                    id="spotlight-img"
+                    class="spotlight-img"
+                    src="../screenshots/mobile-chat.png"
+                    alt="手机端结构化 Chat 视图"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Apple-style Bento Features -->
+      <section id="features" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">系统架构</span>
+            <h2>像原生硬件一样克制，全本地零妥协。</h2>
+            <p>
+              服务直接运行在你的开发机上与 Herdr TUI 通信，代码、聊天记录与终端流绝不经过任何
+              第三方应用服务器。
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <article class="bento-card span-7">
+              <div class="bento-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </div>
+              <h3>Chat + Term + 真实 PTY TUI 三合一</h3>
+              <p>
+                平时用清爽的 Chat 视图阅读审批，需要细节时一秒切到 ANSI Term（支持 Fit/Wide
+                横向滚动），或直接接管真实 ConPTY / PTY 终端，完整支持中文拼音输入法与 Live
+                实时按键，vim / sudo / 新 CLI 全能操作。
+              </p>
+              <div class="mode-pills" aria-hidden="true">
+                <span class="active">Chat</span>
+                <span>Term</span>
+                <span>TUI</span>
+              </div>
+            </article>
+
+            <article class="bento-card span-5">
+              <div class="bento-icon amber">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              </div>
+              <h3>免费 iOS 锁屏推送通知</h3>
+              <p>
+                内置 VAPID Web Push（无需苹果开发者账号）：Agent 卡在审批或跑完任务立即推送，App
+                打开时不打扰，点击通知直达对应机器与会话。
+              </p>
+              <div class="ios-push-mockup" aria-hidden="true">
+                <img src="../icon.svg" alt="" width="36" height="36" />
+                <div style="flex:1;min-width:0">
+                  <div class="ios-push-top">
+                    <span>[gpu-box] API 重构等待审批</span>
+                    <span class="ios-push-time">刚刚</span>
+                  </div>
+                  <div class="ios-push-body">Do you want to run npm test? 轻点立即确认。</div>
+                </div>
+              </div>
+            </article>
+
+            <article class="bento-card span-5">
+              <div class="bento-icon sky">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              </div>
+              <h3>本机 + 远程 SSH 多机 1 秒切换</h3>
+              <p>
+                自动发现你配置好的 Herdr SSH 远端机器，通过持久化本地 Socket 转发，在 Windows
+                工作站和远程 Linux GPU 服务器之间一键无缝切换。
+              </p>
+              <div class="machine-switch-mockup" aria-hidden="true">
+                <span class="machine-chip">Local · Windows</span>
+                <span class="machine-chip active">● gpu-box · Linux SSH</span>
+              </div>
+            </article>
+
+            <article class="bento-card span-7">
+              <div class="bento-icon violet">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </div>
+              <h3>零配置微软私有持久化 DevTunnel</h3>
+              <p>
+                首次启动自动下载官方 <code>devtunnel</code> CLI，重启始终复用固定 HTTPS
+                域名，默认严格私有鉴权（除你本人账号外直接返回 401），内置 2 分钟看门狗在电脑休眠
+                断网后自动自愈重连，并支持 <code>--token</code> 叠加二次口令锁。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Desktop Cockpit -->
+      <section class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">iPad 与桌面端</span>
+            <h2>大屏自动展开为主从双栏控制台。</h2>
+            <p>
+              同一套轻量 PWA 在平板与电脑浏览器上自动切换为双栏视图，支持 ⌘K 极速跳转、独立草稿
+              保留与跨机实时监控。
+            </p>
+          </div>
+
+          <div class="desktop-window" data-zoom title="点击放大查看">
+            <div class="window-chrome" aria-hidden="true">
+              <div class="traffic-lights">
+                <span style="background:#ff5f57"></span>
+                <span style="background:#febc2e"></span>
+                <span style="background:#28c840"></span>
+              </div>
+              <div class="window-url">https://your-private-id-7681.devtunnels.ms</div>
+              <div style="width:47px"></div>
+            </div>
+            <img
+              src="../screenshots/desktop.png"
+              alt="herdr-mobile 桌面端主从双栏控制台"
+              loading="lazy"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Comparison -->
+      <section id="compare" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">为什么选择 herdr-mobile</span>
+            <h2>保留你的原生终端，只给它加上 iOS 级手机界面。</h2>
+            <p>
+              不同于会取代终端的无头 Agent IDE 或单厂商云端 App，herdr-mobile 直接镜像并操控你
+              电脑上原本就在跑的真实终端会话。
+            </p>
+          </div>
+
+          <div class="compare-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>核心能力</th>
+                  <th class="col-ours">herdr-mobile</th>
+                  <th>无头 Agent IDE<br /><span style="font-weight:400;opacity:.75">(T3 Code / Paseo)</span></th>
+                  <th>官方云端 App</th>
+                  <th>原始 SSH / ttyd</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>保留原有原生终端 TUI 工作流</td>
+                  <td class="col-ours">✓ 零迁移无缝镜像</td>
+                  <td>需迁入独立 GUI</td>
+                  <td>仅云端会话</td>
+                  <td>✓ 原始终端</td>
+                </tr>
+                <tr>
+                  <td>统一管理 6 大 Agent + 任意 Shell</td>
+                  <td class="col-ours">✓ 全支持 + PTY</td>
+                  <td>✓ SDK / ACP 协议</td>
+                  <td>锁死单一厂商</td>
+                  <td>✓ 仅裸终端</td>
+                </tr>
+                <tr>
+                  <td>原生 /model、/resume 与审批选项卡片</td>
+                  <td class="col-ours">✓ 触屏原生卡片</td>
+                  <td>✓ 自绘 GUI</td>
+                  <td>部分支持</td>
+                  <td>不支持</td>
+                </tr>
+                <tr>
+                  <td>Windows 原生一等支持（ConPTY / 命名管道）</td>
+                  <td class="col-ours">✓ 原生支持</td>
+                  <td>桌面客户端</td>
+                  <td>仅云端</td>
+                  <td>依赖 SSH/tmux</td>
+                </tr>
+                <tr>
+                  <td>零第三方云账号 / 零自建 VPS</td>
+                  <td class="col-ours">✓ 私有 DevTunnel</td>
+                  <td>官方 Relay / Tailscale</td>
+                  <td>厂商云端</td>
+                  <td>需自建内网穿透</td>
+                </tr>
+                <tr>
+                  <td>免费 iOS 锁屏推送</td>
+                  <td class="col-ours">✓ VAPID PWA</td>
+                  <td>原生 App</td>
+                  <td>原生 App</td>
+                  <td>不支持</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Start -->
+      <section id="quickstart" class="section reveal">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">快速上手</span>
+            <h2>60 秒内用 iPhone 连上你的工作站。</h2>
+            <p>
+              本机还没装 Herdr TUI 或 DevTunnel？<code>herdr-mobile</code> 启动时自动提供一键安装
+              与引导登录，无需任何前置折腾。
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-card">
+              <span class="step-num">1</span>
+              <h3>启动 Herdr TUI</h3>
+              <p>在一个终端运行 Herdr TUI，照常在里面启动 Claude、Codex、Copilot 或任意 CLI。</p>
+              <div class="code-chip">
+                <span>herdr</span>
+                <button type="button" data-copy="herdr" data-copied="已复制">复制</button>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <span class="step-num">2</span>
+              <h3>开启私有持久隧道</h3>
+              <p>在另一个终端启动手机端服务，自动创建固定 HTTPS 私有隧道并打印二维码。</p>
+              <div class="code-chip">
+                <span>npx herdr-mobile@latest --tunnel</span>
+                <button
+                  type="button"
+                  data-copy="npx herdr-mobile@latest --tunnel"
+                  data-copied="已复制"
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <span class="step-num">3</span>
+              <h3>iPhone 扫码添加到主屏幕</h3>
+              <p>用自己的微软或 GitHub 账号登录一次，在 Safari 点「分享 → 添加到主屏幕」即享全屏 PWA 与锁屏推送。</p>
+              <div class="code-chip">
+                <span>http://127.0.0.1:7681</span>
+                <button type="button" data-copy="http://127.0.0.1:7681" data-copied="已复制">
+                  复制
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Final CTA -->
+      <section class="section reveal" style="padding-top: 28px">
+        <div class="container">
+          <div class="cta-banner">
+            <h2>去倒杯咖啡，让 Agent 继续稳稳干活。</h2>
+            <p>
+              MIT 协议开源，默认完全本地优先。如果帮你省下了来回跑回工位的步数，欢迎给项目点一颗
+              Star。
+            </p>
+            <div class="cta-actions">
+              <a
+                class="btn-pill lg"
+                href="https://github.com/ASLONGAS/herdr-mobile"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                前往 GitHub 点 Star
+              </a>
+              <a
+                class="btn-pill lg ghost"
+                href="https://www.npmjs.com/package/herdr-mobile"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                查看 npm 包
+              </a>
+              <a class="btn-pill lg ghost" href="../">Switch to English</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <span>MIT 开源协议 © ASLONGAS · 基于 Herdr TUI 构建</span>
+        <div class="footer-links">
+          <a href="https://github.com/ASLONGAS/herdr-mobile" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://www.npmjs.com/package/herdr-mobile" target="_blank" rel="noopener noreferrer">npm</a>
+          <a href="https://herdr.dev/tui/" target="_blank" rel="noopener noreferrer">Herdr TUI</a>
+          <a href="../">English</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Screenshot Lightbox -->
+    <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="大图预览">
+      <button type="button" class="lightbox-close" aria-label="关闭预览">×</button>
+      <img id="lightbox-img" alt="" />
+    </div>
+
+    <script src="../assets/site.js" defer></script>
+  </body>
+</html>
