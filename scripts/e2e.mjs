@@ -467,6 +467,11 @@ async function createTrackedContext(browser, options = {}) {
   };
 }
 
+/** Option taps within 450 ms of a menu appearing or changing are ignored on purpose; wait past that. */
+async function settleOptionTapGuard(page) {
+  await page.waitForTimeout(500);
+}
+
 async function waitFor(fn, { timeout = 8000, interval = 50, label = 'condition' } = {}) {
   const deadline = Date.now() + timeout;
   let lastErr;
@@ -1780,6 +1785,150 @@ async function runSuite6(browser) {
           content: [{ type: 'input_text', text: '<environment_context>HIDDEN_WRAPPER_JUNK</environment_context>' }],
         },
       },
+      // An earlier, finished turn in paginated history: the model's only tool is an `exec` script,
+      // and the commands / edits it ran arrive as `item_completed` events without a call id.
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'run the checks' }] },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-exec-1',
+          name: 'exec',
+          input:
+            'const r = await Promise.allSettled([tools.exec_command({cmd: String.raw`npm test -- --grep fold`}), tools.exec_command({cmd: "git status --short"})]); text(r);',
+        },
+      },
+      {
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-item-1',
+            command: ['pwsh.exe', '-Command', 'npm test -- --grep fold'],
+            parsed_cmd: [{ type: 'unknown', cmd: 'npm test -- --grep fold' }],
+            status: 'failed',
+            aggregated_output: '1 failing\nAssertionError: FOLD_FAILURE_DETAIL',
+            exit_code: 1,
+          },
+        },
+      },
+      {
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-item-2',
+            command: ['pwsh.exe', '-Command', 'git status --short'],
+            parsed_cmd: [{ type: 'unknown', cmd: 'git status --short' }],
+            status: 'completed',
+            aggregated_output: ' M src/app.ts',
+            exit_code: 0,
+          },
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call-exec-1',
+          output: [{ type: 'input_text', text: 'Script completed\nWall time 1.0 seconds\nOutput:\n' }],
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-exec-2',
+          name: 'exec',
+          input:
+            'await tools.apply_patch(String.raw`*** Begin Patch\n*** Update File: src/app.ts\n@@\n-const a = 1;\n+const a = 2;\n*** End Patch`);',
+        },
+      },
+      {
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'FileChange',
+            id: 'exec-item-3',
+            changes: {
+              [path.join(cwdCodex, 'src', 'app.ts')]: {
+                type: 'update',
+                unified_diff: '@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n',
+                move_path: null,
+              },
+            },
+            status: 'completed',
+            stdout: 'Success. Updated the following files:\nM src/app.ts\n',
+            stderr: '',
+          },
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call-exec-2',
+          output: [{ type: 'input_text', text: 'Script completed\nWall time 0.2 seconds\nOutput:\n' }],
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-exec-3',
+          name: 'exec',
+          input: 'text(await tools.exec_command({cmd: "Get-Content README.md"}));',
+        },
+      },
+      {
+        type: 'event_msg',
+        timestamp: nowIso,
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'CommandExecution',
+            id: 'exec-item-4',
+            command: ['pwsh.exe', '-Command', 'Get-Content README.md'],
+            parsed_cmd: [{ type: 'read', cmd: 'Get-Content README.md', name: 'README.md', path: 'README.md' }],
+            status: 'completed',
+            aggregated_output: '# demo',
+            exit_code: 0,
+          },
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call-exec-3',
+          output: [{ type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' }],
+        },
+      },
+      {
+        type: 'response_item',
+        timestamp: nowIso,
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Checks finished with one failure.' }],
+        },
+      },
       {
         type: 'response_item',
         timestamp: nowIso,
@@ -1963,12 +2112,35 @@ async function runSuite6(browser) {
     const codexPreview = 'Structured Codex transcript verified.';
     await codexCard.click();
     await codexReply.waitFor({ state: 'visible' });
-    await main.locator('span', { hasText: /^Codex$/ }).waitFor({ state: 'visible' });
+    // Two Codex turns in the fixture, so two assistant labels.
+    await main.locator('span', { hasText: /^Codex$/ }).first().waitFor({ state: 'visible' });
     const codexDom = await main.textContent();
     assert.ok(codexDom.includes('hello codex'));
     assert.ok(codexDom.includes(codexPreview));
     assert.ok(!codexDom.includes('HIDDEN_WRAPPER_JUNK'), 'Codex wrapper leaked');
     assert.ok(!codexDom.includes('OpenAI Codex (v0.1.0)'), 'Codex raw banner leaked');
+
+    // The finished turn's `exec` scripts show as the commands and edits they ran: the failing
+    // command stays in view, the rest fold into one line that opens to colored diffs.
+    assert.ok(!codexDom.includes('tools.exec_command'), 'Raw exec script leaked into a tool row');
+    const failedRow = main.locator('button', { hasText: 'Shell · npm test -- --grep fold' });
+    await failedRow.waitFor({ state: 'visible' });
+    const fold = main.getByTestId('tool-fold');
+    await fold.waitFor({ state: 'visible' });
+    assert.equal(await fold.count(), 1, 'Expected exactly one folded finished turn');
+    assert.match(await fold.innerText(), /Ran 2 commands · 1 edit/);
+    assert.ok(!(await main.textContent()).includes('Shell · git status --short'), 'Folded steps must be hidden');
+    await fold.click();
+    await main.locator('button', { hasText: 'Shell · git status --short' }).waitFor({ state: 'visible' });
+    await main.locator('button', { hasText: 'Shell · Read README.md' }).waitFor({ state: 'visible' });
+    await main.locator('button', { hasText: 'Edit · app.ts' }).click();
+    const toolDiff = main.getByTestId('tool-diff');
+    await toolDiff.waitFor({ state: 'visible' });
+    const addedLine = toolDiff.locator('div', { hasText: /^\+const a = 2;$/ });
+    assert.match((await addedLine.getAttribute('class')) ?? '', /emerald/, 'Added diff line must be green');
+    await failedRow.click();
+    await main.locator('pre', { hasText: 'FOLD_FAILURE_DETAIL' }).waitFor({ state: 'visible' });
+    assert.ok((await main.textContent()).includes('[exit code 1]'), 'Failed command shows its exit code');
 
     // Verify Codex request_user_input_async renders as a clickable structured question card
     const qCard = main.getByTestId('structured-question-card');
@@ -2049,6 +2221,90 @@ async function runSuite6(browser) {
     assert.ok(copilotDom.includes('Structured Copilot transcript verified.'));
     assert.ok(!copilotDom.includes('SYNTHETIC_MEMORY_SECRET_DO_NOT_SHOW'), 'Copilot synthetic memory leaked');
     assert.ok(!copilotDom.includes('GitHub Copilot CLI v1.0'), 'Copilot raw banner leaked');
+
+    // A visited session's transcript is saved on the device ...
+    const codexSavedOnDevice = () =>
+      page.evaluate(
+        () =>
+          new Promise((resolve) => {
+            const req = indexedDB.open('herdr-mobile-cache');
+            // Never create the database from the test: only look at what the app wrote.
+            req.onupgradeneeded = () => req.transaction.abort();
+            req.onerror = () => resolve(false);
+            req.onsuccess = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('transcripts')) {
+                db.close();
+                resolve(false);
+                return;
+              }
+              const get = db.transaction('transcripts', 'readonly').objectStore('transcripts').get('local:p-codex');
+              get.onsuccess = () => {
+                db.close();
+                resolve(Boolean(get.result?.chat?.messages?.length));
+              };
+              get.onerror = () => {
+                db.close();
+                resolve(false);
+              };
+            };
+          }),
+      );
+    await waitFor(codexSavedOnDevice, { timeout: 6000, label: 'Visited Codex transcript saved on the device' });
+
+    // ... so a fresh page paints it at once, marked as updating and unable to answer, while the
+    // live read is held back; the live transcript then replaces it.
+    let releaseCodexRead = () => {};
+    const codexReadGate = new Promise((resolve) => {
+      releaseCodexRead = resolve;
+    });
+    const readPaneBeforeGate = client.readPane;
+    client.readPane = async (paneId, opts) => {
+      if (paneId === 'p-codex') await codexReadGate;
+      return readPaneBeforeGate.call(client, paneId, opts);
+    };
+    const page2 = await ctx.newPage();
+    try {
+      await page2.goto(`${srv.baseUrl}/?machine=local&pane=p-codex`, { waitUntil: 'domcontentloaded' });
+      const main2 = page2.locator('main');
+      const cachedBadge = main2.getByTestId('chat-cached-badge');
+      await cachedBadge.waitFor({ state: 'visible', timeout: 8000 });
+      assert.ok(
+        (await main2.textContent()).includes('Structured Codex transcript verified.'),
+        'The saved copy shows the conversation before the live read',
+      );
+      assert.equal(
+        await main2.locator('button[data-testid="structured-question-option"]').count(),
+        0,
+        'A saved copy must not offer answer buttons',
+      );
+      releaseCodexRead();
+      client.readPane = readPaneBeforeGate;
+      await cachedBadge.waitFor({ state: 'hidden', timeout: 8000 });
+      await main2.locator('button[data-testid="structured-question-option"]').first().waitFor({ state: 'visible' });
+
+      // Pressing on a session card starts fetching its transcript before the tap lands.
+      await main2.getByRole('button', { name: 'Back to sessions' }).click();
+      const claudeCard2 = page2.locator('aside [role="button"]', { hasText: 'Claude Task' });
+      await claudeCard2.waitFor({ state: 'visible' });
+      const box = await claudeCard2.boundingBox();
+      const prefetched = page2.waitForRequest(
+        (req) => new URL(req.url()).pathname === '/api/pane/p-claude/messages',
+        { timeout: 5000 },
+      );
+      await claudeCard2.dispatchEvent('pointerdown', {
+        button: 0,
+        isPrimary: true,
+        pointerType: 'touch',
+        clientX: box.x + 24,
+        clientY: box.y + 24,
+      });
+      await prefetched;
+    } finally {
+      releaseCodexRead();
+      client.readPane = readPaneBeforeGate;
+      await page2.close().catch(() => {});
+    }
 
     await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
     ctx.assertNoErrors();
@@ -3450,6 +3706,7 @@ async function runSuite12(browser) {
     const piOptions = panel.locator('[data-testid="interactive-menu-option"]');
     assert.ok((await piOptions.nth(0).innerText()).includes('anthropic/claude-sonnet-4'));
     assert.ok((await piOptions.nth(1).innerText()).includes('openai/gpt-5.4'));
+    await settleOptionTapGuard(page);
     await piOptions.nth(1).click();
     await waitFor(
       async () =>
@@ -3527,6 +3784,7 @@ async function runSuite12(browser) {
       { label: 'Multi-select AskUserQuestion renders Space toggle button' },
     );
     const keysBeforeSpace = mainClient.calls.filter((c) => c.method === 'sendKeys').length;
+    await settleOptionTapGuard(page);
     await panel.locator('[data-testid="interactive-menu-option"]').first().click();
     await waitFor(
       async () => mainClient.calls.filter((c) => c.method === 'sendKeys').length > keysBeforeSpace,
@@ -3593,6 +3851,72 @@ async function runSuite12(browser) {
     assert.equal(await permOptions.count(), 2);
     assert.ok((await permOptions.nth(0).innerText()).includes('1. Yes'));
     assert.ok((await permOptions.nth(1).innerText()).includes('2. No'));
+
+    const sentKeyCalls = () => mainClient.calls.filter((c) => c.method === 'sendKeys');
+
+    // 2e-guard. A tap landing right after the menu changed (it may have slid under the finger)
+    // is ignored.
+    const guardMenu = bashPermMenu.replace('  npm test', '  npm run lint');
+    const keysBeforeGuard = sentKeyCalls().length;
+    mainClient.paneContent['p-menu'] = { ansi: guardMenu, clean: guardMenu };
+    await waitFor(async () => (await panel.innerText()).includes('npm run lint'), {
+      interval: 10,
+      label: 'Changed approval menu rendered',
+    });
+    const changedAt = Date.now();
+    await permOptions.nth(1).click();
+    const tapDelayMs = Date.now() - changedAt;
+    await page.waitForTimeout(300);
+    if (tapDelayMs < 350) {
+      assert.equal(sentKeyCalls().length, keysBeforeGuard, `A tap ${tapDelayMs}ms after the menu changed must be ignored`);
+    }
+
+    // 2e-changed. Keys are worked out from a fresh read of the pane: if it shows a different
+    // menu by then, nothing is sent and the card says so.
+    await settleOptionTapGuard(page);
+    const keysBeforeChanged = sentKeyCalls().length;
+    const otherMenu = ['Edit file', 'Do you want to make this edit to app.ts?', '❯ 1. Yes', '  2. No', 'Esc to cancel'].join(
+      '\n',
+    );
+    const isPaneRead = (url) => url.pathname.startsWith('/api/pane/') && url.pathname.endsWith('/read');
+    await page.route(isPaneRead, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ text: otherMenu, paneId: 'p-menu', source: 'visible', format: 'text' }),
+      }),
+    );
+    await permOptions.nth(1).click();
+    await panel.getByTestId('interactive-menu-notice').waitFor({ state: 'visible' });
+    await page.waitForTimeout(200);
+    await page.unroute(isPaneRead);
+    assert.equal(sentKeyCalls().length, keysBeforeChanged, 'No keys may be sent when the pane shows a different menu');
+
+    // 2e-risky. A standing grant ("don't ask again") is chosen only on a second tap.
+    const riskyPermMenu = [
+      '────────────────────────────',
+      'Bash command',
+      '  npm test',
+      'Do you want to proceed?',
+      '  1. Yes',
+      "❯ 2. Yes, and don't ask again for npm commands in this project",
+      '  3. No',
+      'Esc to cancel',
+    ].join('\n');
+    mainClient.paneContent['p-menu'] = { ansi: riskyPermMenu, clean: riskyPermMenu };
+    await waitFor(async () => (await permOptions.count()) === 3, { label: 'Risky approval menu renders 3 options' });
+    await settleOptionTapGuard(page);
+    const keysBeforeRisky = sentKeyCalls().length;
+    const riskyOption = permOptions.nth(1);
+    // A quick double tap is not a decision: it only arms the option.
+    await riskyOption.dblclick();
+    await riskyOption.getByText('Tap again to confirm').waitFor({ state: 'visible' });
+    assert.equal(await riskyOption.getAttribute('data-armed'), 'true');
+    await page.waitForTimeout(450);
+    assert.equal(sentKeyCalls().length, keysBeforeRisky, 'A double tap on a risky option must not send keys');
+    await riskyOption.click();
+    await waitFor(() => sentKeyCalls().length > keysBeforeRisky, { label: 'Second tap on the armed option answers' });
+    assert.deepEqual(sentKeyCalls().at(-1)?.args?.[1], ['Enter']);
 
     // 2f. 320x568 iPhone SE with "This session" ('s') present -> Esc button fits completely inside panel & viewport
     const sessionOnlyMenu = [

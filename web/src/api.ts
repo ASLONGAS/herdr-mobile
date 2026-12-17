@@ -1,5 +1,6 @@
 import type {
   AgentsResponse,
+  ChatTranscript,
   CheckImagesResponse,
   CommandsResponse,
   CreateSessionRequest,
@@ -120,6 +121,19 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({}),
       }
+    ),
+  /** The pane's visible screen as plain text: the same read the live view is built from. */
+  readPaneVisibleText: (paneId: string, machine?: string) =>
+    request<{ text: string }>(
+      withMachine(
+        `/api/pane/${encodeURIComponent(paneId)}/read?source=visible&format=text&strip_ansi=true`,
+        machine
+      )
+    ),
+  getPaneMessages: (paneId: string, machine?: string, init?: RequestInit) =>
+    request<{ chat: ChatTranscript | null }>(
+      withMachine(`/api/pane/${encodeURIComponent(paneId)}/messages`, machine),
+      init
     ),
   splitPane: (
     paneId: string,

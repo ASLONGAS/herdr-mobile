@@ -39,6 +39,20 @@ import {
   getPaneTitle,
   getStatusMeta,
 } from './utils/format';
+import {
+  cachedTranscriptFits,
+  clearCachedTranscripts,
+  loadCachedTranscript,
+  peekCachedTranscript,
+  saveCachedTranscript,
+  transcriptCacheKey,
+} from './utils/transcriptCache';
+
+/** The session a pane reports running (herdr's agent_session value), if any. */
+function paneSessionRef(pane: PaneInfo): string {
+  const value = pane.agent_session?.value;
+  return typeof value === 'string' ? value : '';
+}
 import { SessionList } from './components/SessionList';
 import { CleanReaderView, type ActiveSlashCommand } from './components/CleanReaderView';
 import type { RawTuiHandle } from './components/RawTuiView';
@@ -250,6 +264,8 @@ export function App() {
     setUnauthorizedHandler(() => {
       setAuthRequired(true);
       setHealthChecked(true);
+      // Signed out: saved conversations must not outlive access to them.
+      void clearCachedTranscripts();
     });
     void checkHealth();
     return () => setUnauthorizedHandler(null);
@@ -447,6 +463,79 @@ export function App() {
   const activeCleanText = activePane
     ? (activeOutput?.clean ?? previews[activePane.pane_id] ?? '')
     : '';
+
+  // Until the pane's first live output arrives, show the saved copy of its conversation, but only
+  // if it came from the session the pane runs now (a pane id can be reused after a restart).
+  const activeCacheKey = activePane ? transcriptCacheKey(activeMachineId, activePane.pane_id) : null;
+  const activeRefAgent = activePane?.agent ?? '';
+  const activeRefCwd = activePane?.cwd ?? '';
+  const activeRefSession = activePane ? paneSessionRef(activePane) : '';
+  const hasLiveOutput = Boolean(activeOutput);
+  const [cachedTranscriptVersion, setCachedTranscriptVersion] = useState(0);
+  const cachedChat = useMemo(() => {
+    // Bumped once a copy has loaded from the device store, so read the memory copy again.
+    void cachedTranscriptVersion;
+    if (hasLiveOutput || !activeCacheKey) return null;
+    const saved = peekCachedTranscript(activeCacheKey);
+    const current = { agent: activeRefAgent, cwd: activeRefCwd, session: activeRefSession };
+    return saved && cachedTranscriptFits(saved.ref, current) ? saved.chat : null;
+  }, [hasLiveOutput, activeCacheKey, activeRefAgent, activeRefCwd, activeRefSession, cachedTranscriptVersion]);
+  const displayedChat = activeChat ?? cachedChat;
+
+  useEffect(() => {
+    if (!activeCacheKey || hasLiveOutput || peekCachedTranscript(activeCacheKey)) return;
+    let cancelled = false;
+    void loadCachedTranscript(activeCacheKey).then((record) => {
+      if (!cancelled && record) setCachedTranscriptVersion((v) => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCacheKey, hasLiveOutput]);
+
+  useEffect(() => {
+    if (activeCacheKey && activeChat) {
+      saveCachedTranscript(activeCacheKey, activeChat, {
+        agent: activeRefAgent,
+        cwd: activeRefCwd,
+        session: activeRefSession,
+      });
+    }
+  }, [activeCacheKey, activeChat, activeRefAgent, activeRefCwd, activeRefSession]);
+
+  // A finger resting on a session card fetches its transcript before the tap opens it.
+  const prefetchRef = useRef({ inFlight: 0, lastAt: new Map<string, number>() });
+  const paneOutputsRef = useRef(paneOutputs);
+  paneOutputsRef.current = paneOutputs;
+  const handlePrefetchPane = useCallback((paneId: string) => {
+    const machineId = activeMachineIdRef.current;
+    const key = transcriptCacheKey(machineId, paneId);
+    const state = prefetchRef.current;
+    const now = Date.now();
+    if (paneOutputsRef.current[paneId]?.chat) return;
+    if (state.inFlight >= 2 || now - (state.lastAt.get(key) ?? 0) < 5000) return;
+    state.lastAt.set(key, now);
+    state.inFlight += 1;
+    void api
+      .getPaneMessages(paneId, machineId)
+      .then(({ chat }) => {
+        // The live transcript may have arrived meanwhile: it is newer, keep it.
+        if (activeMachineIdRef.current !== machineId || paneOutputsRef.current[paneId]?.chat) return;
+        if (chat && chat.messages.length > 0) {
+          const pane = snapshotRef.current?.panes.find((p) => p.pane_id === paneId);
+          saveCachedTranscript(key, chat, {
+            agent: pane?.agent ?? '',
+            cwd: pane?.cwd ?? '',
+            session: pane ? paneSessionRef(pane) : '',
+          });
+          setCachedTranscriptVersion((v) => v + 1);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        state.inFlight -= 1;
+      });
+  }, []);
 
   const imageScanText = useMemo(() => {
     if (viewMode === 'tui') return '';
@@ -1040,6 +1129,14 @@ export function App() {
     [activePane, activeMachineId, recordPaneInteraction, sendText]
   );
 
+  const activePaneId = activePane?.pane_id ?? null;
+  // Throws when the computer cannot be reached, so a menu answer can say so instead of guessing.
+  const handleReadActivePaneText = useCallback(async (): Promise<string | null> => {
+    if (!activePaneId) return null;
+    const { text } = await api.readPaneVisibleText(activePaneId, activeMachineId);
+    return typeof text === 'string' ? text : null;
+  }, [activePaneId, activeMachineId]);
+
   const handleSendRawInput = useCallback((data: string): boolean => {
     return rawTuiRef.current?.sendInput(data) ?? false;
   }, []);
@@ -1119,6 +1216,7 @@ export function App() {
           onOpenNewModal={handleOpenNewModal}
           onOpenNotifications={() => setNotificationsModalOpen(true)}
           onOpenRawTui={handleOpenRawTui}
+          onPrefetchPane={handlePrefetchPane}
         />
       </aside>
 
@@ -1420,7 +1518,9 @@ export function App() {
             viewMode === 'clean' ? (
               <CleanReaderView
                 clean={activeCleanText}
-                chat={activeChat}
+                chat={displayedChat}
+                chatIsCached={!activeChat && Boolean(cachedChat)}
+                onReadPaneText={handleReadActivePaneText}
                 pane={activePane}
                 expectedBrand={launchedAgents[`${activeMachineId}:${activePane.pane_id}`]}
                 tabLabel={activeTab?.label}

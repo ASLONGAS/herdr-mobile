@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, CornerDownLeft, Loader2, Terminal, X } from 'lucide-react';
+import { isRiskyOptionLabel, menuDigestLine } from '../utils/menuSafety';
 
 export interface ActiveSlashCommand {
   command: string;
@@ -880,18 +881,105 @@ export function extractInteractiveCommandPanel(
   };
 }
 
+type OptionItem = Extract<InteractivePanelItem, { kind: 'option' }>;
+
+/** Taps on options that just appeared or changed are ignored this long (they may have slid under the finger). */
+export const OPTION_TAP_GUARD_MS = 450;
+/** How long a risky option stays armed after the first tap. */
+const RISKY_CONFIRM_MS = 3500;
+/** A confirming tap this soon after arming is the second half of a double tap, not a decision. */
+const RISKY_CONFIRM_MIN_MS = 400;
+
+function optionItems(panel: InteractivePanelData): OptionItem[] {
+  return panel.items.filter((it): it is OptionItem => it.kind === 'option');
+}
+
+/**
+ * What a menu shows the person: its title, the question, what it is about (the command or edit
+ * being approved) and every option's words. Not the cursor position, which is read again whenever
+ * keys are worked out, nor hints. In body text only status lines have their ticking parts masked
+ * (menuDigestLine), so a changed command is always a different menu.
+ */
+export function interactivePanelDigest(panel: InteractivePanelData): string {
+  const parts: string[] = [panel.title];
+  for (const it of panel.items) {
+    if (it.kind === 'header' || it.kind === 'subtitle') parts.push(`${it.kind}:${it.text}`);
+    else if (it.kind === 'option') parts.push(`option:${it.label}`);
+    else if (it.kind === 'text') {
+      const body = menuDigestLine(it.text);
+      if (body) parts.push(`text:${body}`);
+    }
+  }
+  return parts.join('\u0001');
+}
+
+type KeysPlan = { keys: string[]; submits: boolean } | { notice: string } | null;
+
+/**
+ * Keys that act on `label` in `panel` as it is now: move the cursor there, or (when it is already
+ * there) choose it. Null when the menu no longer has that option; a notice when no cursor is
+ * visible, since a bare Enter would choose whatever the agent's cursor is on.
+ */
+function keysForOption(panel: InteractivePanelData, label: string, hintIndex: number): KeysPlan {
+  const matches = optionItems(panel).filter((o) => o.label === label);
+  if (matches.length === 0) return null;
+  const target = matches.reduce((best, o) =>
+    Math.abs(o.optionIndex - hintIndex) < Math.abs(best.optionIndex - hintIndex) ? o : best
+  );
+  const choose = [target.isCheckbox && panel.supportsSpaceToggle ? 'Space' : 'Enter'];
+  if (target.isSelected) return { keys: choose, submits: true };
+  if (panel.selectedOptionIndex < 0) return { notice: NO_CURSOR_NOTICE };
+  const delta = target.optionIndex - panel.selectedOptionIndex;
+  const key = delta > 0 ? 'Down' : 'Up';
+  return { keys: Array.from({ length: Math.min(50, Math.abs(delta)) }, () => key), submits: false };
+}
+
+const MENU_CHANGED_NOTICE = 'The menu changed on the computer, so nothing was sent. Check it and tap again.';
+const UNREACHABLE_NOTICE = "Couldn't check the menu on the computer, so nothing was sent. Try again.";
+const NO_CURSOR_NOTICE = "Can't tell which option is highlighted on the computer, so nothing was sent. Choose it in Term.";
+
 export function InteractiveCommandCard({
   panel,
   onSendKeys,
   onDismiss,
   onSwitchToTerm,
+  revalidate,
 }: {
   panel: InteractivePanelData;
   onSendKeys?: (keys: string[]) => Promise<void> | void;
   onDismiss: () => void;
   onSwitchToTerm?: () => void;
+  /** Reads the pane again and returns the menu it shows now (null when it shows none). */
+  revalidate?: () => Promise<InteractivePanelData | null>;
 }) {
   const [sending, setSending] = useState(false);
+  const [armed, setArmed] = useState<{ label: string; at: number } | null>(null);
+  const armedLabel = armed?.label ?? null;
+  const [notice, setNotice] = useState<string | null>(null);
+  const digest = useMemo(() => interactivePanelDigest(panel), [panel]);
+  const shownAtRef = useRef(Date.now());
+  const digestRef = useRef(digest);
+  if (digestRef.current !== digest) {
+    digestRef.current = digest;
+    shownAtRef.current = Date.now();
+  }
+
+  useEffect(() => {
+    setArmed(null);
+    setNotice(null);
+  }, [digest]);
+
+  useEffect(() => {
+    if (!armed) return;
+    const timer = window.setTimeout(() => setArmed(null), RISKY_CONFIRM_MS);
+    return () => window.clearTimeout(timer);
+  }, [armed]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const sendKeySequence = async (keys: string[], dismissAfter = false) => {
     if (!onSendKeys || keys.length === 0 || sending) return;
@@ -906,22 +994,91 @@ export function InteractiveCommandCard({
     }
   };
 
-  const handleOptionTap = (optionIndex: number, isSelected: boolean, isCheckbox: boolean) => {
+  /**
+   * Sends keys worked out from the menu the pane shows now, never from what this card painted:
+   * the pane is read again first, and nothing is sent if its menu reads differently.
+   */
+  const sendForCurrentMenu = async (
+    plan: (current: InteractivePanelData) => string[] | { notice: string } | null
+  ): Promise<void> => {
     if (!onSendKeys || sending) return;
-    if (isSelected) {
-      void sendKeySequence([isCheckbox && panel.supportsSpaceToggle ? 'Space' : 'Enter']);
-      return;
-    }
-    if (panel.selectedOptionIndex >= 0) {
-      const delta = optionIndex - panel.selectedOptionIndex;
-      if (delta !== 0) {
-        const key = delta > 0 ? 'Down' : 'Up';
-        const steps = Math.min(50, Math.abs(delta));
-        void sendKeySequence(Array.from({ length: steps }, () => key));
+    setSending(true);
+    try {
+      let current: InteractivePanelData | null = panel;
+      if (revalidate) {
+        try {
+          current = await revalidate();
+        } catch {
+          setNotice(UNREACHABLE_NOTICE);
+          return;
+        }
+        if (!current || interactivePanelDigest(current) !== digest) {
+          setNotice(MENU_CHANGED_NOTICE);
+          return;
+        }
+      }
+      const keys = plan(current);
+      if (!keys) {
+        setNotice(MENU_CHANGED_NOTICE);
         return;
       }
+      if (!Array.isArray(keys)) {
+        setNotice(keys.notice);
+        return;
+      }
+      setNotice(null);
+      if (keys.length > 0) await onSendKeys(keys);
+    } finally {
+      window.setTimeout(() => setSending(false), 140);
     }
-    void sendKeySequence([isCheckbox && panel.supportsSpaceToggle ? 'Space' : 'Enter']);
+  };
+
+  const tapIsTooSoon = () => Date.now() - shownAtRef.current < OPTION_TAP_GUARD_MS;
+
+  /**
+   * A risky choice: the first tap only arms it; a second tap within a few seconds (but not the
+   * second half of a quick double tap) goes through.
+   */
+  const needsSecondTap = (label: string) => {
+    if (!isRiskyOptionLabel(label)) return false;
+    if (armed?.label === label) return Date.now() - armed.at < RISKY_CONFIRM_MIN_MS;
+    setArmed({ label, at: Date.now() });
+    return true;
+  };
+
+  const handleOptionTap = (item: OptionItem) => {
+    if (!onSendKeys || sending || tapIsTooSoon()) return;
+    const choosing = item.isSelected;
+    if (choosing && needsSecondTap(item.label)) return;
+    setArmed(null);
+    void sendForCurrentMenu((current) => {
+      const planned = keysForOption(current, item.label, item.optionIndex);
+      if (!planned || 'notice' in planned) return planned;
+      // A tap that only moves the cursor never chooses: if the cursor is already there
+      // (moved on the computer meanwhile), there is nothing to send.
+      if (planned.submits && !choosing) return [];
+      return planned.keys;
+    });
+  };
+
+  const selectedOption = optionItems(panel).find((o) => o.isSelected) ?? null;
+
+  const handleSelectButton = () => {
+    if (!onSendKeys || sending) return;
+    if (!selectedOption) {
+      // A menu without options (a prompt to press Enter) can take Enter; one with options but no
+      // visible cursor cannot, since Enter would choose whatever the agent's cursor is on.
+      void sendForCurrentMenu((current) =>
+        optionItems(current).length === 0 ? ['Enter'] : { notice: NO_CURSOR_NOTICE }
+      );
+      return;
+    }
+    if (tapIsTooSoon() || needsSecondTap(selectedOption.label)) return;
+    setArmed(null);
+    void sendForCurrentMenu((current) => {
+      const sel = optionItems(current).find((o) => o.isSelected);
+      return sel && sel.label === selectedOption.label ? ['Enter'] : null;
+    });
   };
 
   const handleScrollPage = (direction: 'up' | 'down', extraCount?: number) => {
@@ -1111,18 +1268,22 @@ export function InteractiveCommandCard({
               );
             }
             if (item.kind === 'option') {
+              const isArmed = armedLabel === item.label;
               return (
                 <button
                   key={i}
                   type="button"
                   data-testid="interactive-menu-option"
                   data-selected={item.isSelected ? 'true' : 'false'}
+                  data-armed={isArmed ? 'true' : undefined}
                   disabled={sending || !onSendKeys}
-                  onClick={() => handleOptionTap(item.optionIndex, item.isSelected, item.isCheckbox)}
+                  onClick={() => handleOptionTap(item)}
                   className={`flex w-full min-w-0 items-start gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-[0.99] disabled:opacity-60 ${
-                    item.isSelected
-                      ? 'border-emerald-400/45 bg-emerald-500/[0.14] text-emerald-50 shadow-sm'
-                      : 'border-white/[0.06] bg-white/[0.02] text-zinc-200 hover:border-white/15 hover:bg-white/[0.06]'
+                    isArmed
+                      ? 'border-amber-400/60 bg-amber-500/[0.14] text-amber-50 shadow-sm'
+                      : item.isSelected
+                        ? 'border-emerald-400/45 bg-emerald-500/[0.14] text-emerald-50 shadow-sm'
+                        : 'border-white/[0.06] bg-white/[0.02] text-zinc-200 hover:border-white/15 hover:bg-white/[0.06]'
                   }`}
                 >
                   <span
@@ -1163,6 +1324,11 @@ export function InteractiveCommandCard({
                         {item.description}
                       </p>
                     )}
+                    {isArmed && (
+                      <p className="mt-1 text-[11px] font-semibold text-amber-300">
+                        Tap again to confirm
+                      </p>
+                    )}
                   </div>
                 </button>
               );
@@ -1186,6 +1352,15 @@ export function InteractiveCommandCard({
               </div>
             );
           })}
+          {notice && (
+            <p
+              data-testid="interactive-menu-notice"
+              role="status"
+              className="px-1 pt-1 text-[11.5px] leading-snug font-medium text-amber-300"
+            >
+              {notice}
+            </p>
+          )}
         </div>
       )}
 
@@ -1212,11 +1387,15 @@ export function InteractiveCommandCard({
           <button
             type="button"
             disabled={sending}
-            onClick={() => void sendKeySequence(['Enter'])}
-            className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl bg-emerald-500 px-2.5 text-xs font-semibold text-zinc-950 transition-all hover:bg-emerald-400 active:scale-95 disabled:opacity-50"
+            onClick={handleSelectButton}
+            className={`inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-2.5 text-xs font-semibold text-zinc-950 transition-all active:scale-95 disabled:opacity-50 ${
+              selectedOption && armedLabel === selectedOption.label
+                ? 'bg-amber-400 hover:bg-amber-300'
+                : 'bg-emerald-500 hover:bg-emerald-400'
+            }`}
           >
             <CornerDownLeft className="h-3.5 w-3.5 stroke-[2.5]" />
-            <span>Select</span>
+            <span>{selectedOption && armedLabel === selectedOption.label ? 'Confirm' : 'Select'}</span>
           </button>
           {panel.supportsSpaceToggle && (
             <button

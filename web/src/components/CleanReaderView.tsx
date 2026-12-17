@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -49,6 +49,10 @@ interface CleanReaderViewProps {
   onOpenImage: (img: DetectedImage) => void;
   onQuickPrompt?: (text: string) => void;
   onSwitchToTerm?: () => void;
+  /** Reads the pane's visible screen again (for checking a menu before answering it); throws when unreachable. */
+  onReadPaneText?: () => Promise<string | null>;
+  /** `chat` is a saved copy from an earlier visit, shown until the live transcript arrives. */
+  chatIsCached?: boolean;
 }
 
 type Block =
@@ -873,6 +877,92 @@ function StructuredQuestionCard({
   );
 }
 
+function diffLineClass(line: string): string {
+  if (line.startsWith('@@') || line.startsWith('diff --git')) return 'bg-sky-500/10 text-sky-300';
+  if (/^(?:\+\+\+|---)(?:\s|$)/.test(line) || /^\*\*\* (?:Begin|End|Update|Add|Delete|Move)\b/.test(line)) {
+    return 'font-semibold text-zinc-400';
+  }
+  if (line.startsWith('+')) return 'bg-emerald-500/12 text-emerald-300';
+  if (line.startsWith('-')) return 'bg-rose-500/12 text-rose-300';
+  return 'text-zinc-300';
+}
+
+/** Unified diffs (Codex file changes) and apply_patch bodies. */
+const TOOL_DIFF_RE = /^(?:@@|--- \S|\+\+\+ \S|\*\*\* (?:Begin Patch|Update File:|Add File:|Delete File:))/m;
+
+function ToolDetailText({ text }: { text: string }) {
+  if (!TOOL_DIFF_RE.test(text)) {
+    return (
+      <pre className="overflow-x-auto rounded-lg bg-black/35 p-2.5 font-mono text-[11.5px] leading-relaxed text-zinc-300 whitespace-pre">
+        {text}
+      </pre>
+    );
+  }
+  return (
+    <div
+      data-testid="tool-diff"
+      className="overflow-x-auto rounded-lg bg-black/35 py-1.5 font-mono text-[11.5px] leading-relaxed"
+    >
+      {text.split('\n').map((line, idx) => (
+        <div key={idx} className={`px-2.5 whitespace-pre ${diffLineClass(line)}`}>
+          {line || ' '}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const COMMAND_TOOL_RE = /^(?:shell|bash|exec|exec_command|shell_command|powershell|run_in_terminal|write_stdin)$/i;
+const EDIT_TOOL_RE = /^(?:edit|write|multiedit|notebookedit|apply_patch|create|str_replace|str_replace_editor|insert)$/i;
+const READ_TOOL_RE = /^(?:read|view|view image|glob|grep|ls|list|read_file|list_dir|find)$/i;
+
+/** One line for a run of tool steps: "Ran 12 commands · 2 edits · 3 reads · 4 other steps". */
+function summarizeToolSteps(tools: ChatToolCall[]): string {
+  let commands = 0;
+  let edits = 0;
+  let reads = 0;
+  let other = 0;
+  for (const tool of tools) {
+    if (COMMAND_TOOL_RE.test(tool.name)) commands++;
+    else if (EDIT_TOOL_RE.test(tool.name)) edits++;
+    else if (READ_TOOL_RE.test(tool.name)) reads++;
+    else other++;
+  }
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const parts: string[] = [];
+  if (commands) parts.push(`Ran ${plural(commands, 'command')}`);
+  if (edits) parts.push(plural(edits, 'edit'));
+  if (reads) parts.push(plural(reads, 'read'));
+  if (other) parts.push(parts.length ? `${plural(other, 'other step')}` : plural(other, 'step'));
+  return parts.join(' · ');
+}
+
+/** Folds a finished turn's tool steps into one line; tapping it shows them again. */
+function ToolFold({ tools, renderTool }: { tools: ChatToolCall[]; renderTool: (tool: ChatToolCall) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="min-w-0 max-w-full">
+      <button
+        type="button"
+        data-testid="tool-fold"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#131318] px-2.5 py-1.5 text-left text-[12px] text-zinc-400 transition-colors hover:border-white/20 hover:bg-[#18181f] hover:text-zinc-200 active:scale-[0.99]"
+      >
+        <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400/80 stroke-[2.5]" />
+        <span className="min-w-0 truncate text-[11.5px]">{summarizeToolSteps(tools)}</span>
+        <ChevronRight
+          className={`h-3 w-3 shrink-0 text-zinc-500 transition-transform duration-150 ${open ? 'rotate-90' : ''}`}
+        />
+      </button>
+      {open && <div className="mt-1.5 flex flex-col gap-1.5 border-l border-white/[0.08] pl-2.5">{tools.map(renderTool)}</div>}
+    </div>
+  );
+}
+
+/** Steps a finished turn folds away once it has this many. */
+const TOOL_FOLD_MIN = 3;
+
 function ToolCallPill({ tool }: { tool: ChatToolCall }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -963,9 +1053,7 @@ function ToolCallPill({ tool }: { tool: ChatToolCall }) {
                 <div className="mb-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
                   Input
                 </div>
-                <pre className="overflow-x-auto rounded-lg bg-black/35 p-2.5 font-mono text-[11.5px] leading-relaxed text-zinc-300 whitespace-pre">
-                  {tool.input}
-                </pre>
+                <ToolDetailText text={tool.input} />
               </div>
             )}
             {tool.output?.trim() && (
@@ -999,6 +1087,8 @@ export function CleanReaderView({
   onOpenImage,
   onQuickPrompt,
   onSwitchToTerm,
+  onReadPaneText,
+  chatIsCached = false,
 }: CleanReaderViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
@@ -1236,6 +1326,20 @@ export function CleanReaderView({
     return rawInteractivePanel;
   }, [rawInteractivePanel, dismissedAutoSig]);
 
+  // Answers are worked out from the pane's screen as it is when the tap lands, not as painted.
+  const revalidateInteractivePanel = useMemo(
+    () =>
+      onReadPaneText
+        ? async () => {
+            const text = await onReadPaneText();
+            return text == null
+              ? null
+              : extractInteractiveCommandPanel(text, effectiveBrand, activeSlashCommand);
+          }
+        : undefined,
+    [onReadPaneText, effectiveBrand, activeSlashCommand]
+  );
+
   const wasInteractiveRef = useRef(false);
 
   // Reset dismissed signature & interactive tracking whenever the user sends a fresh /command
@@ -1314,6 +1418,20 @@ export function CleanReaderView({
         </div>
       )}
 
+      {/* A saved copy is on screen until the live transcript arrives */}
+      {chatIsCached && hasChat && (
+        <div className="pointer-events-none absolute top-[calc(var(--safe-top-effective,0px)+3.35rem)] left-1/2 z-20 -translate-x-1/2 sm:top-[3.6rem]">
+          <span
+            data-testid="chat-cached-badge"
+            role="status"
+            className="surface-glass inline-flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-1 text-[11px] font-medium text-zinc-300 shadow-lg shadow-black/50"
+          >
+            <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+            Updating…
+          </span>
+        </div>
+      )}
+
       {/* Main Scroll Region */}
       <div
         ref={scrollRef}
@@ -1366,41 +1484,57 @@ export function CleanReaderView({
                   {msg.thinking?.trim() && <ThinkingDisclosure thinking={msg.thinking} />}
 
                   {/* Collapsible Tool Call Pills & Structured Question Cards */}
-                  {msg.tools && msg.tools.length > 0 && (
-                    <div className="flex flex-col gap-1.5 py-0.5">
-                      {msg.tools.map((tool) => {
-                        const questionData = parseStructuredQuestionTool(tool);
-                        const canControlRunningAskUser = Boolean(
-                          questionData?.kind === 'ask_user' &&
-                            tool.status === 'running' &&
-                            !interactivePanel &&
-                            onSendKeys
-                        );
-                        const canReplyDirectly = Boolean(
-                          questionData &&
-                            questionData.kind === 'questions' &&
-                            !hasLaterUserMsg &&
-                            !interactivePanel &&
-                            onQuickPrompt
-                        );
-                        return (
-                          <div key={tool.id} className="space-y-1.5">
-                            <ToolCallPill tool={tool} />
-                            {questionData && (
-                              <StructuredQuestionCard
-                                data={questionData}
-                                toolStatus={tool.status}
-                                canReplyDirectly={canReplyDirectly}
-                                canControlRunningAskUser={canControlRunningAskUser}
-                                onQuickPrompt={onQuickPrompt}
-                                onSendKeys={onSendKeys}
-                              />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  {msg.tools && msg.tools.length > 0 && (() => {
+                    const renderTool = (tool: ChatToolCall) => {
+                      const questionData = parseStructuredQuestionTool(tool);
+                      // A saved copy may be out of date: it never answers anything.
+                      const canControlRunningAskUser = Boolean(
+                        questionData?.kind === 'ask_user' &&
+                          tool.status === 'running' &&
+                          !interactivePanel &&
+                          !chatIsCached &&
+                          onSendKeys
+                      );
+                      const canReplyDirectly = Boolean(
+                        questionData &&
+                          questionData.kind === 'questions' &&
+                          !hasLaterUserMsg &&
+                          !interactivePanel &&
+                          !chatIsCached &&
+                          onQuickPrompt
+                      );
+                      return (
+                        <div key={tool.id} className="space-y-1.5">
+                          <ToolCallPill tool={tool} />
+                          {questionData && (
+                            <StructuredQuestionCard
+                              data={questionData}
+                              toolStatus={tool.status}
+                              canReplyDirectly={canReplyDirectly}
+                              canControlRunningAskUser={canControlRunningAskUser}
+                              onQuickPrompt={onQuickPrompt}
+                              onSendKeys={onSendKeys}
+                            />
+                          )}
+                        </div>
+                      );
+                    };
+                    // A finished turn's steps fold into one line. Questions, failures and anything
+                    // still running stay in view.
+                    const turnSettled = hasLaterUserMsg || !(isWorking || isBlocked);
+                    const isPinned = (tool: ChatToolCall) =>
+                      tool.status !== 'done' || parseStructuredQuestionTool(tool) !== null;
+                    const foldable = turnSettled ? msg.tools.filter((t) => !isPinned(t)) : [];
+                    const folding = foldable.length >= TOOL_FOLD_MIN;
+                    // One flat keyed list either way, so rows that stay visible (a question card
+                    // that says "Sent", an expanded row) keep their state when the turn folds.
+                    const rows: ReactNode[] = [];
+                    if (folding) rows.push(<ToolFold key="__tool-fold" tools={foldable} renderTool={renderTool} />);
+                    for (const tool of msg.tools) {
+                      if (!folding || isPinned(tool)) rows.push(renderTool(tool));
+                    }
+                    return <div className="flex flex-col gap-1.5 py-0.5">{rows}</div>;
+                  })()}
 
                   {/* Assistant Error Card or Markdown Prose */}
                   {msg.text.trim() &&
@@ -1453,6 +1587,7 @@ export function CleanReaderView({
                 onSendKeys={onSendKeys}
                 onDismiss={handleDismissInteractivePanel}
                 onSwitchToTerm={onSwitchToTerm}
+                revalidate={revalidateInteractivePanel}
               />
             )}
 
@@ -1612,6 +1747,7 @@ export function CleanReaderView({
                 onSendKeys={onSendKeys}
                 onDismiss={handleDismissInteractivePanel}
                 onSwitchToTerm={onSwitchToTerm}
+                revalidate={revalidateInteractivePanel}
               />
             ) : (
               blocks.map((block, idx) => {
@@ -1694,14 +1830,7 @@ export function CleanReaderView({
                       </div>
                       <div className="overflow-x-auto py-1.5 font-mono text-[12.5px] leading-relaxed">
                         {block.lines.map((line, lIdx) => {
-                          let lineClass = 'text-zinc-300';
-                          if (line.startsWith('@@') || line.startsWith('diff --git')) {
-                            lineClass = 'bg-sky-500/10 text-sky-300';
-                          } else if (line.startsWith('+') && !line.startsWith('+++')) {
-                            lineClass = 'bg-emerald-500/12 text-emerald-300';
-                          } else if (line.startsWith('-') && !line.startsWith('---')) {
-                            lineClass = 'bg-rose-500/12 text-rose-300';
-                          }
+                          const lineClass = diffLineClass(line);
                           return (
                             <div key={lIdx} className={`px-3 whitespace-pre ${lineClass}`}>
                               {line || ' '}

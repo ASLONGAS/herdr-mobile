@@ -131,12 +131,37 @@ interface ClaudeParseState {
   seq: number;
 }
 
+/** A Codex `exec` script call, kept so the `item_completed` rows it produced can replace it. */
+interface CodexExecRow {
+  tool: ChatToolCall;
+  /** The script, normalized by normalizeCodexMatchText, for matching items to their script. */
+  source: string;
+  /** No final output yet: still running, or only a "Script running" output so far. */
+  open: boolean;
+  /** Already replaced by the first item it produced; later items get rows of their own. */
+  upgraded: boolean;
+  /** Its output was "Script failed": a late item must never turn this row into a success. */
+  failed?: boolean;
+  /** Its output was "Script running": its command keeps running and may finish turns later. */
+  background?: boolean;
+  /** The turn (count of real user messages before it) the script was called in. */
+  turn: number;
+  /** The last row added for a later item of this script, so the next one goes after it. */
+  lastSibling?: ChatToolCall;
+}
+
 interface CodexParseState {
   messages: ChatMessage[];
   toolCallsById: Map<string, ChatToolCall>;
   currentAssistant: ChatMessage | null;
   currentModel: string | undefined;
   seq: number;
+  execRows: CodexExecRow[];
+  seenItemIds: Set<string>;
+  /** `exec` scripts called since the last user message. */
+  turnExecScripts: number;
+  /** Real user messages so far: the current turn's number. */
+  turnIndex: number;
 }
 
 interface CopilotParseState {
@@ -374,6 +399,7 @@ async function findClaudeSessionFileByTitle(
 export function clearTranscriptCaches(): void {
   claudePathCache.clear();
   codexPathCache.clear();
+  codexWalkMissCache.clear();
   transcriptCache.clear();
   incrementalTranscriptCache.clear();
   fileTitleCache.clear();
@@ -1068,6 +1094,13 @@ function pruneLinearParseState(state: CodexParseState | CopilotParseState): void
     state.currentAssistant = null;
   }
   pruneToolMap(state.messages, state.toolCallsById);
+  if ('execRows' in state && state.execRows.length > 0) {
+    const retained = new Set<ChatToolCall>();
+    for (const msg of state.messages) {
+      for (const tool of msg.tools ?? []) retained.add(tool);
+    }
+    state.execRows = state.execRows.filter((row) => retained.has(row.tool));
+  }
 }
 
 async function readByteRange(
@@ -1512,35 +1545,473 @@ function createCodexParseState(): CodexParseState {
     currentAssistant: null,
     currentModel: undefined,
     seq: 0,
+    execRows: [],
+    seenItemIds: new Set<string>(),
+    turnExecScripts: 0,
+    turnIndex: 0,
   };
 }
 
-function shouldFastSkipCodexJsonlLine(line: string): boolean {
-  // Never fast-skip user/assistant messages or errors even if message text contains JSON snippets
-  if (line.includes('"type":"message"') || line.includes('"type": "message"')) {
+/** Top-level rollout lines that never become chat rows. `compacted` lines embed whole earlier conversations (up to megabytes). */
+const CODEX_SKIPPED_TOP_LEVEL_TYPES = new Set(['compacted', 'token_usage_record', 'world_state', 'session_meta']);
+/** The `event_msg` payload types applyCodexJsonlLine handles; every other event is skipped unparsed. */
+const CODEX_HANDLED_EVENT_TYPES = new Set(['error', 'stream_error', 'turn_aborted', 'item_completed']);
+const CODEX_SKIPPED_RESPONSE_TYPES = new Set(['additional_tools', 'agent_message']);
+/**
+ * `item_completed` kinds that never become rows: messages and reasoning already come from
+ * `response_item` lines, sub-agent activity and collab calls repeat spawn/wait tool calls, and
+ * extension items are bookkeeping.
+ */
+const CODEX_IGNORED_ITEM_TYPES = new Set([
+  'Reasoning',
+  'AgentMessage',
+  'UserMessage',
+  'SubAgentActivity',
+  'CollabAgentToolCall',
+  'Extension',
+]);
+const CODEX_LINE_HEAD_CHARS = 600;
+const MAX_CODEX_EXEC_ROWS = 24;
+const MAX_CODEX_SEEN_ITEM_IDS = 4000;
+const MAX_CODEX_EXEC_SOURCE_CHARS = 200_000;
+const MAX_DIFF_INPUT_CHARS = 4000;
+const MAX_ADDED_FILE_PREVIEW_LINES = 60;
+
+/**
+ * Whether a Codex rollout line can be dropped without JSON.parse. Codex writes compact JSON whose
+ * first "type" key is the line's own type, so the decision reads only the line's head and never
+ * text deep inside a payload (a `compacted` line quotes earlier `"type":"message"` entries).
+ */
+export function shouldFastSkipCodexJsonlLine(line: string): boolean {
+  const head = line.length > CODEX_LINE_HEAD_CHARS ? line.slice(0, CODEX_LINE_HEAD_CHARS) : line;
+  const top = /"type"\s*:\s*"([A-Za-z_]+)"/.exec(head)?.[1];
+  if (!top) return false;
+  if (CODEX_SKIPPED_TOP_LEVEL_TYPES.has(top)) return true;
+  if (top !== 'event_msg' && top !== 'response_item') return false;
+  const payloadType = /"payload"\s*:\s*\{\s*"type"\s*:\s*"([A-Za-z_]+)"/.exec(head)?.[1];
+  if (!payloadType) return false;
+  if (top === 'event_msg') {
+    if (!CODEX_HANDLED_EVENT_TYPES.has(payloadType.toLowerCase())) return true;
+    if (payloadType === 'item_completed') {
+      const itemType = /"item"\s*:\s*\{\s*"type"\s*:\s*"([A-Za-z_]+)"/.exec(head)?.[1];
+      return Boolean(itemType && CODEX_IGNORED_ITEM_TYPES.has(itemType));
+    }
     return false;
   }
-  if (
-    line.includes('"type":"token_usage_record"') ||
-    line.includes('"type":"world_state"') ||
-    line.includes('"type":"session_meta"') ||
-    line.includes('"payload":{"type":"token_count"') ||
-    line.includes('"payload":{"type":"item_completed"') ||
-    line.includes('"payload":{"type":"thread_settings_applied"') ||
-    line.includes('"payload":{"type":"additional_tools"') ||
-    line.includes('"payload":{"type":"agent_message"')
-  ) {
-    return true;
+  if (CODEX_SKIPPED_RESPONSE_TYPES.has(payloadType)) return true;
+  // Reasoning items carry large encrypted blobs and usually an empty summary.
+  return payloadType === 'reasoning' && (line.includes('"summary":[]') || !line.includes('"summary":'));
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function basenameOfPath(p: string): string {
+  const cleaned = p.trim().replace(/[\\/]+$/, '');
+  return cleaned.split(/[\\/]/).pop() || cleaned;
+}
+
+/** `file:///C:/x/y.png` → `C:/x/y.png`; `file:///home/u/y.png` → `/home/u/y.png`. */
+function codexFileUrlToPath(value: string): string {
+  if (!value.startsWith('file://')) return value;
+  let rest = value.slice('file://'.length);
+  try {
+    rest = decodeURIComponent(rest);
+  } catch {
+    // Keep the raw text when it is not valid percent-encoding
   }
-  // Codex reasoning items carry huge base64 encrypted_content blobs (~63% of rollout files)
-  // while usually having empty summary:[]. Skip JSON.parse when there is no readable summary.
-  if (
-    line.includes('"payload":{"type":"reasoning"') &&
-    (line.includes('"summary":[]') || !line.includes('"summary":'))
-  ) {
-    return true;
+  return /^\/[A-Za-z]:[\\/]/.test(rest) ? rest.slice(1) : rest;
+}
+
+/** Keeps the head and the tail (where errors usually are) of a long output. */
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.35);
+  const tailChars = Math.max(0, maxChars - headChars - 3);
+  return `${text.slice(0, headChars)}\n…\n${text.slice(text.length - tailChars)}`;
+}
+
+/** Text for loose matching: escapes, quotes and spacing differ between a script and what it ran. */
+function normalizeCodexMatchText(text: string): string {
+  return text
+    .replace(/\\[nrt]/g, ' ')
+    .replace(/[\\'"`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * The line of a shell script worth showing: the command a here-string is piped into
+ * (`'@ | ssh host python3 -`), otherwise the first line that is not blank, a here-string marker
+ * or PowerShell preamble.
+ */
+function summarizeShellScript(script: string): string {
+  const lines = script.split(/\r?\n/).map((l) => l.trim());
+  for (const l of lines) {
+    const piped = /^['"]@\s*\|\s*(.+)$/.exec(l);
+    if (piped) return piped[1];
   }
-  return false;
+  for (const l of lines) {
+    if (!l) continue;
+    if (/^@?['"]@?$/.test(l)) continue;
+    if (/^\$ErrorActionPreference\s*=|^Set-StrictMode\b|^\$ProgressPreference\s*=/i.test(l)) continue;
+    return l;
+  }
+  return '';
+}
+
+/** A one-line label for a Codex `exec` script before (or without) the items it produced. */
+function summarizeCodexExecScript(js: string): string {
+  const cmd = /["']?\bcmd["']?\s*:\s*(?:String\.raw\s*)?(`(?:[^`\\]|\\[\s\S])*`|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')/.exec(js);
+  if (cmd) {
+    const body = cmd[1]
+      .slice(1, -1)
+      .replace(/\\n/g, '\n')
+      .replace(/\\(["'`\\])/g, '$1');
+    const line = summarizeShellScript(body);
+    if (line) return collapseOneLine(line);
+  }
+  const patched = Array.from(js.matchAll(/\*\*\* (?:Update|Add|Delete) File: ([^\n\r`"\\]+)/g)).map((m) =>
+    basenameOfPath(m[1]),
+  );
+  if (patched.length > 0) return collapseOneLine(`apply_patch ${Array.from(new Set(patched)).join(', ')}`);
+  const tool = /\btools\.([A-Za-z0-9_]+)\s*\(/.exec(js);
+  if (tool) return tool[1];
+  return collapseOneLine(summarizeShellScript(js) || js);
+}
+
+/** The script of a CommandExecution's argv (`[shell, (-NoProfile), -Command, script]`). */
+function codexCommandScript(command: unknown): string {
+  const argv = Array.isArray(command)
+    ? command.filter((a): a is string => typeof a === 'string')
+    : typeof command === 'string'
+      ? [command]
+      : [];
+  // pwsh -Command / -c, sh/bash/zsh -c / -lc / -ic, cmd.exe /c
+  const flag = argv.findIndex((a) => /^(?:-(?:Command|[a-z]*c)|\/c)$/i.test(a));
+  if (flag >= 0 && flag + 1 < argv.length) return argv.slice(flag + 1).join(' ');
+  return argv.join(' ');
+}
+
+function codexItemStatus(status: unknown, failed = false): ChatToolCall['status'] {
+  const s = asString(status).toLowerCase();
+  if (failed || s === 'failed' || s === 'declined' || s === 'error') return 'error';
+  if (s === 'inprogress' || s === 'in_progress' || s === 'running' || s === 'pending') return 'running';
+  return 'done';
+}
+
+function buildCodexCommandRow(id: string, item: Record<string, unknown>): ChatToolCall {
+  const script = codexCommandScript(item.command).trim();
+  const parsed = Array.isArray(item.parsed_cmd)
+    ? item.parsed_cmd.map(asRecord).filter((p): p is Record<string, unknown> => p !== null)
+    : [];
+  const readNames = parsed.filter((p) => p.type === 'read' && asString(p.name)).map((p) => asString(p.name));
+  const summary =
+    readNames.length > 0 && readNames.length === parsed.length
+      ? `Read ${readNames.join(', ')}`
+      : summarizeShellScript(script) || 'command';
+  const exitCode = typeof item.exit_code === 'number' ? item.exit_code : null;
+  const nonZeroExit = exitCode !== null && exitCode !== 0;
+  const out = asString(item.aggregated_output).replace(/\r\n/g, '\n').trim();
+  const output = [out, nonZeroExit ? `[exit code ${exitCode}]` : ''].filter(Boolean).join('\n');
+  return {
+    id,
+    name: 'Shell',
+    summary: collapseOneLine(summary),
+    input: script ? truncateText(script, MAX_TOOL_INPUT_CHARS) : undefined,
+    output: output ? truncateMiddle(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+    status: codexItemStatus(item.status, nonZeroExit),
+  };
+}
+
+/** One FileChange as a unified diff: update hunks, added files as `+` lines, deletions as a header. */
+function buildCodexFileChangeRow(id: string, item: Record<string, unknown>): ChatToolCall {
+  const changes = asRecord(item.changes) ?? {};
+  const names: string[] = [];
+  const parts: string[] = [];
+  for (const [filePath, rawChange] of Object.entries(changes)) {
+    const change = asRecord(rawChange) ?? {};
+    const kind = asString(change.type);
+    const movePath = asString(change.move_path);
+    names.push(movePath ? `${basenameOfPath(filePath)} → ${basenameOfPath(movePath)}` : basenameOfPath(filePath));
+    if (kind === 'add') {
+      const lines = asString(change.content).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+      const shown = lines.slice(0, MAX_ADDED_FILE_PREVIEW_LINES).map((l) => `+${l}`);
+      if (lines.length > MAX_ADDED_FILE_PREVIEW_LINES) {
+        shown.push(`… ${lines.length - MAX_ADDED_FILE_PREVIEW_LINES} more lines`);
+      }
+      parts.push(`--- /dev/null\n+++ ${filePath}\n${shown.join('\n')}`);
+    } else if (kind === 'delete') {
+      parts.push(`--- ${filePath}\n+++ /dev/null`);
+    } else {
+      const diff = asString(change.unified_diff).replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      parts.push(`--- ${filePath}\n+++ ${movePath || filePath}${diff ? `\n${diff}` : ''}`);
+    }
+  }
+  const status = codexItemStatus(item.status);
+  const stderr = asString(item.stderr).trim();
+  const output = status === 'error' ? stderr || asString(item.stdout).trim() : stderr;
+  const summary = names.length <= 2 ? names.join(', ') : `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
+  return {
+    id,
+    name: 'Edit',
+    summary: collapseOneLine(summary || 'files'),
+    input: parts.length > 0 ? truncateText(parts.join('\n'), MAX_DIFF_INPUT_CHARS) : undefined,
+    output: output ? truncateText(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+    status,
+  };
+}
+
+function buildCodexMcpRow(id: string, item: Record<string, unknown>): ChatToolCall {
+  const server = asString(item.server);
+  const tool = asString(item.tool) || 'tool';
+  const result = asRecord(item.result);
+  let resultText = extractTextFromContent(result?.content).trim();
+  if (!resultText && result?.structuredContent !== undefined) {
+    resultText = serializeTruncated(result.structuredContent, MAX_TOOL_OUTPUT_CHARS) ?? '';
+  }
+  const output = resultText || extractErrorText(item.error) || '';
+  const summary = summarizeToolCall(tool, item.arguments);
+  return {
+    id,
+    name: server ? `${server}.${tool}` : tool,
+    summary: summary === tool ? '' : summary,
+    input: serializeTruncated(item.arguments, MAX_TOOL_INPUT_CHARS),
+    output: output ? truncateText(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+    status: codexItemStatus(item.status, result?.isError === true),
+  };
+}
+
+/** The chat row of a completed Codex item, or null when the kind is ignored. */
+function buildCodexItemRow(id: string, itemType: string, item: Record<string, unknown>): ChatToolCall | null {
+  switch (itemType) {
+    case 'CommandExecution':
+      return buildCodexCommandRow(id, item);
+    case 'FileChange':
+      return buildCodexFileChangeRow(id, item);
+    case 'McpToolCall':
+      return buildCodexMcpRow(id, item);
+    case 'ImageView': {
+      const imagePath = codexFileUrlToPath(asString(item.path));
+      return {
+        id,
+        name: 'View Image',
+        summary: imagePath ? basenameOfPath(imagePath) : 'image',
+        input: imagePath || undefined,
+        status: 'done',
+      };
+    }
+    case 'WebSearch': {
+      const query = asString(item.query) || asString(asRecord(item.action)?.query);
+      return { id, name: 'WebSearch', summary: query ? collapseOneLine(query) : 'web search', status: 'done' };
+    }
+    case 'ContextCompaction':
+      return { id, name: 'Context', summary: 'Context compacted', status: 'done' };
+    case 'EnteredReviewMode': {
+      const hint = asString(item.user_facing_hint) || asString(asRecord(item.target)?.instructions);
+      return {
+        id,
+        name: 'Review',
+        summary: hint ? `Review started · ${collapseOneLine(hint, 80)}` : 'Review started',
+        input: hint ? truncateText(hint.trim(), MAX_TOOL_INPUT_CHARS) : undefined,
+        status: 'done',
+      };
+    }
+    case 'ExitedReviewMode': {
+      const review = asRecord(item.review_output) ?? {};
+      const findings = Array.isArray(review.findings) ? review.findings.map(asRecord) : [];
+      const titles = findings.map((f) => asString(f?.title).trim()).filter(Boolean);
+      const verdict = asString(review.overall_correctness).trim();
+      const explanation = asString(review.overall_explanation).trim();
+      const output = [...titles.map((t) => `• ${t}`), explanation].filter(Boolean).join('\n');
+      return {
+        id,
+        name: 'Review',
+        summary:
+          findings.length > 0
+            ? `Review done · ${findings.length} finding${findings.length === 1 ? '' : 's'}`
+            : `Review done${verdict ? ` · ${collapseOneLine(verdict, 60)}` : ''}`,
+        output: output ? truncateText(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+        status: 'done',
+      };
+    }
+    case 'Plan': {
+      const text = asString(item.text).trim();
+      return {
+        id,
+        name: 'Plan',
+        summary: collapseOneLine(summarizeShellScript(text) || 'Plan updated'),
+        input: text ? truncateText(text, MAX_QUESTION_TOOL_INPUT_CHARS) : undefined,
+        status: 'done',
+      };
+    }
+    default: {
+      // A kind this reader does not know yet still shows as a row instead of disappearing.
+      const rest: Record<string, unknown> = { ...item };
+      delete rest.type;
+      delete rest.id;
+      const summary = summarizeToolCall(itemType, rest);
+      return {
+        id,
+        name: itemType,
+        summary: summary === itemType ? '' : summary,
+        input: serializeTruncated(rest, MAX_TOOL_INPUT_CHARS),
+        status: codexItemStatus(item.status),
+      };
+    }
+  }
+}
+
+/** Distinctive text of an item, as it would appear (normalized) in the script that produced it. */
+function codexItemNeedles(itemType: string, item: Record<string, unknown>): string[] {
+  const needles: string[] = [];
+  const add = (text: string, maxChars = 40) => {
+    const n = normalizeCodexMatchText(text).slice(0, maxChars).trim();
+    if (n.length >= 4) needles.push(n);
+  };
+  if (itemType === 'CommandExecution') {
+    add(summarizeShellScript(codexCommandScript(item.command)));
+  } else if (itemType === 'FileChange') {
+    for (const p of Object.keys(asRecord(item.changes) ?? {})) add(basenameOfPath(p));
+  } else if (itemType === 'McpToolCall') {
+    add(asString(item.tool));
+  } else if (itemType === 'ImageView') {
+    add(basenameOfPath(codexFileUrlToPath(asString(item.path))));
+  }
+  return needles;
+}
+
+/** Item kinds an `exec` script produces (and a direct tool call already shows as its own row). */
+const CODEX_SCRIPT_ITEM_TYPES = new Set(['CommandExecution', 'FileChange', 'McpToolCall', 'ImageView']);
+
+/**
+ * The `exec` script call an item came from. Items carry no call id and may be written before the
+ * script's output, after a "Script running" output, or a call later. While a script of this turn
+ * is still running, the item is one of its commands: it is matched by text among the running
+ * scripts only (newest first), else given to the one running script that has not shown a command
+ * yet (its command may be built by a helper stored in an earlier script, so the text is
+ * elsewhere). Only when every script has ended (an item written late) is it matched by text
+ * among ended scripts, and never onto one that failed. `fresh` is false when the script was
+ * already replaced by an earlier item of its own: the new row then goes after it.
+ */
+function findCodexExecRowForItem(
+  state: CodexParseState,
+  itemType: string,
+  item: Record<string, unknown>,
+): { row: CodexExecRow; fresh: boolean } | null {
+  if (!CODEX_SCRIPT_ITEM_TYPES.has(itemType)) return null;
+  const requires = itemType === 'FileChange' ? 'apply_patch' : itemType === 'ImageView' ? 'view_image' : '';
+  const eligible = requires ? state.execRows.filter((row) => row.source.includes(requires)) : state.execRows;
+  if (eligible.length === 0) return null;
+  const needles = codexItemNeedles(itemType, item);
+  const newestByText = (pool: CodexExecRow[]): CodexExecRow | null => {
+    if (needles.length === 0) return null;
+    for (let i = pool.length - 1; i >= 0; i--) {
+      if (needles.some((n) => pool[i].source.includes(n))) return pool[i];
+    }
+    return null;
+  };
+  // A failed script is never replaced (it would turn green): its items go after it.
+  const attach = (row: CodexExecRow) => ({ row, fresh: !row.upgraded && !row.failed });
+  // Background commands still waiting for their result (one that arrived settles the script).
+  const background = eligible.filter((row) => row.background && !row.upgraded);
+  const running = eligible.filter((row) => row.open);
+  if (running.length > 0) {
+    const hit = newestByText(running) ?? newestByText(background);
+    if (hit) return attach(hit);
+    const active = running.filter((row) => !row.background);
+    const waiting = active.filter((row) => !row.upgraded);
+    if (waiting.length === 1) return { row: waiting[0], fresh: true };
+    return active.length === 1 ? attach(active[0]) : null;
+  }
+  // Nothing running: a background command finishing, else an item written just after its script
+  // ended, which is the script that ended last in this turn (its command may come from a helper,
+  // so an older script's matching text is not evidence). Older turns only by text.
+  const backgroundHit = newestByText(background);
+  if (backgroundHit) return attach(backgroundHit);
+  const thisTurn = eligible.filter((row) => row.turn === state.turnIndex);
+  if (thisTurn.length > 0) return attach(thisTurn[thisTurn.length - 1]);
+  const hit = newestByText(eligible.filter((row) => !row.failed));
+  return hit ? attach(hit) : null;
+}
+
+function ensureCodexAssistant(state: CodexParseState, timestamp: string | undefined, preferredId?: string): ChatMessage {
+  if (!state.currentAssistant) {
+    state.currentAssistant = {
+      id: preferredId || `a-${++state.seq}`,
+      role: 'assistant',
+      text: '',
+      tools: [],
+      ...(state.currentModel ? { model: state.currentModel } : {}),
+      ...(timestamp ? { timestamp } : {}),
+    };
+    state.messages.push(state.currentAssistant);
+  }
+  if (!state.currentAssistant.tools) {
+    state.currentAssistant.tools = [];
+  }
+  return state.currentAssistant;
+}
+
+/**
+ * Turns a completed item into a chat row: it replaces the `exec` script call that produced it
+ * (the model's only tool in paginated history), or is added to the current turn.
+ */
+function applyCodexCompletedItem(
+  state: CodexParseState,
+  item: Record<string, unknown>,
+  timestamp: string | undefined,
+): void {
+  const itemType = asString(item.type);
+  if (!itemType || CODEX_IGNORED_ITEM_TYPES.has(itemType)) return;
+  // Without a script in this turn (and none still running in the background) the model called
+  // its tools directly, and those calls already have rows of their own.
+  if (
+    CODEX_SCRIPT_ITEM_TYPES.has(itemType) &&
+    state.turnExecScripts === 0 &&
+    !state.execRows.some((row) => row.background && !row.upgraded)
+  ) {
+    return;
+  }
+  const rawId = asString(item.id);
+  if (rawId) {
+    if (state.seenItemIds.has(rawId)) return;
+    state.seenItemIds.add(rawId);
+    if (state.seenItemIds.size > MAX_CODEX_SEEN_ITEM_IDS) {
+      const oldest = state.seenItemIds.values().next().value;
+      if (oldest !== undefined) state.seenItemIds.delete(oldest);
+    }
+  }
+  const row = buildCodexItemRow(`codex-item-${rawId || ++state.seq}`, itemType, item);
+  if (!row) return;
+  const match = findCodexExecRowForItem(state, itemType, item);
+  if (match?.fresh) {
+    match.row.upgraded = true;
+    const target = match.row.tool;
+    target.name = row.name;
+    target.summary = row.summary;
+    target.input = row.input;
+    target.output = row.output;
+    target.status = row.status;
+    return;
+  }
+  const tools = ensureCodexAssistant(state, timestamp).tools!;
+  if (match) {
+    // A later command of the same script: keep it next to the script's other rows.
+    const anchor = tools.lastIndexOf(match.row.lastSibling ?? match.row.tool);
+    if (anchor >= 0) {
+      tools.splice(anchor + 1, 0, row);
+      match.row.lastSibling = row;
+      return;
+    }
+  }
+  tools.push(row);
 }
 
 function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
@@ -1588,6 +2059,11 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
   if (entryType === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
     const evPayload = entry.payload as Record<string, unknown>;
     const evType = typeof evPayload.type === 'string' ? evPayload.type.trim().toLowerCase() : '';
+    if (evType === 'item_completed') {
+      const item = asRecord(evPayload.item);
+      if (item) applyCodexCompletedItem(state, item, timestamp);
+      return;
+    }
     if (evType === 'error' || evType === 'stream_error' || evType === 'turn_aborted') {
       const errText = extractErrorText(evPayload);
       // Skip empty / generic user-interrupts without an actionable error message
@@ -1651,6 +2127,11 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
           ...(timestamp ? { timestamp } : {}),
         });
         state.currentAssistant = null;
+        // A new turn: scripts of the previous one are over, whether or not their output came
+        // (a background command among them can still finish later: see `background`).
+        for (const row of state.execRows) row.open = false;
+        state.turnExecScripts = 0;
+        state.turnIndex += 1;
       }
     } else if (role === 'assistant') {
       const parts: string[] = [];
@@ -1743,31 +2224,39 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
     const toolName = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
     const rawInput = payload.input !== undefined ? payload.input : payload.arguments;
 
+    // `exec` (and `js`) run a JavaScript script that calls the real tools.
+    const isExecScript = (toolName === 'exec' || toolName === 'js') && typeof rawInput === 'string';
     const toolCall: ChatToolCall = {
       id: callId,
       name: toolName,
-      summary: summarizeToolCall(toolName, rawInput),
+      summary:
+        isExecScript && !parseMaybeJsonObject(rawInput)
+          ? summarizeCodexExecScript(rawInput)
+          : summarizeToolCall(toolName, rawInput),
       input: serializeTruncated(rawInput, getToolInputCharLimit(toolName)),
       status: 'running',
     };
 
-    if (!state.currentAssistant) {
-      const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++state.seq}`;
-      state.currentAssistant = {
-        id,
-        role: 'assistant',
-        text: '',
-        tools: [],
-        ...(state.currentModel ? { model: state.currentModel } : {}),
-        ...(timestamp ? { timestamp } : {}),
-      };
-      state.messages.push(state.currentAssistant);
-    }
-    if (!state.currentAssistant.tools) {
-      state.currentAssistant.tools = [];
-    }
-    state.currentAssistant.tools.push(toolCall);
+    const assistant = ensureCodexAssistant(
+      state,
+      timestamp,
+      typeof payload.id === 'string' && payload.id ? payload.id : undefined,
+    );
+    assistant.tools!.push(toolCall);
     state.toolCallsById.set(callId, toolCall);
+    if (isExecScript) {
+      state.turnExecScripts += 1;
+      state.execRows.push({
+        tool: toolCall,
+        source: normalizeCodexMatchText(rawInput.slice(0, MAX_CODEX_EXEC_SOURCE_CHARS)),
+        open: true,
+        upgraded: false,
+        turn: state.turnIndex,
+      });
+      if (state.execRows.length > MAX_CODEX_EXEC_ROWS) {
+        state.execRows.splice(0, state.execRows.length - MAX_CODEX_EXEC_ROWS);
+      }
+    }
     return;
   }
 
@@ -1781,13 +2270,30 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
     const target = callId ? state.toolCallsById.get(callId) : undefined;
     if (target) {
       const outStr = extractTextFromContent(payload.output).trim();
+      const execRow = state.execRows.find((row) => row.tool === target);
+      const scriptFailed = execRow !== undefined && /^Script failed\b/i.test(outStr);
+      if (execRow) {
+        if (/^Script running\b/i.test(outStr)) execRow.background = true;
+        else execRow.open = false;
+        if (scriptFailed) execRow.failed = true;
+        if (execRow.upgraded) {
+          // The row already shows the script's first command. A script that then failed must
+          // not stay green: mark it and keep the failure text after the command's output.
+          if (scriptFailed) {
+            target.status = 'error';
+            target.output = truncateMiddle([target.output ?? '', outStr].filter(Boolean).join('\n\n'), MAX_TOOL_OUTPUT_CHARS);
+          }
+          return;
+        }
+      }
       if (outStr) {
         target.output = truncateText(outStr, MAX_TOOL_OUTPUT_CHARS);
       }
       const isErr =
         payload.is_error === true ||
         payload.status === 'error' ||
-        payload.status === 'failed';
+        payload.status === 'failed' ||
+        scriptFailed;
       target.status = isErr ? 'error' : 'done';
     }
   }
@@ -2379,11 +2885,64 @@ async function findCodexSessionFile(
     return cached;
   }
 
+  const dayFolders = codexDayFoldersForThreadId(sessionValue);
+  if (dayFolders) {
+    const inDay = await findCodexFileInDayFolders(codexSessionsDir, sessionValue, dayFolders);
+    if (inDay) {
+      codexPathCache.set(cacheKey, inDay);
+      return inDay;
+    }
+    // Usually the session has no file yet (Codex writes it at the first prompt): do not walk every
+    // date folder on each poll, only now and then in case the file landed outside its days.
+    const lastWalk = codexWalkMissCache.get(cacheKey);
+    if (lastWalk !== undefined && Date.now() - lastWalk < CODEX_V7_WALK_RETRY_MS) {
+      return null;
+    }
+    codexWalkMissCache.set(cacheKey, Date.now());
+  }
+
   const found = await searchCodexFileRecursive(codexSessionsDir, sessionValue);
   if (found) {
     codexPathCache.set(cacheKey, found);
+    codexWalkMissCache.delete(cacheKey);
   }
   return found;
+}
+
+const CODEX_THREAD_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODEX_V7_WALK_RETRY_MS = 5 * 60 * 1000;
+const codexWalkMissCache = new Map<string, number>();
+
+/**
+ * The date folders (`YYYY/MM/DD`) that can hold the rollout of a Codex thread whose id is a
+ * UUIDv7: its first 48 bits are the creation time in UTC milliseconds, while the folder uses the
+ * host's local date, so the UTC day and the days on either side. Null for any other id.
+ */
+export function codexDayFoldersForThreadId(id: string): string[] | null {
+  if (!CODEX_THREAD_UUID_RE.test(id) || id[14] !== '7') return null;
+  const ms = Number.parseInt(id.replace(/-/g, '').slice(0, 12), 16);
+  if (!Number.isFinite(ms)) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return [0, 1, -1].map((shift) => {
+    const d = new Date(ms + shift * 86_400_000);
+    return `${d.getUTCFullYear()}/${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())}`;
+  });
+}
+
+async function findCodexFileInDayFolders(root: string, id: string, folders: string[]): Promise<string | null> {
+  const suffix = `-${id.toLowerCase()}.jsonl`;
+  for (const rel of folders) {
+    const dir = path.join(root, ...rel.split('/'));
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(dir);
+    } catch {
+      continue;
+    }
+    const hit = names.find((name) => name.toLowerCase().endsWith(suffix));
+    if (hit) return path.join(dir, hit);
+  }
+  return null;
 }
 
 async function readFileHead(filePath: string, size: number, maxBytes = 4096): Promise<string> {

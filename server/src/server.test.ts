@@ -42,6 +42,7 @@ import { PushManager, type PushPayload, type PushSubscriptionInput } from './pus
 import { createAppServer, type AppServerInstance, type AppServerOptions } from './server.js';
 import {
   clearTranscriptCaches,
+  codexDayFoldersForThreadId,
   encodeClaudeProjectDir,
   encodePiSessionDir,
   extractCodexStatusBarCwd,
@@ -61,6 +62,7 @@ import {
   readCodexTranscript,
   readPaneTranscript,
   registerTranscriptAdapter,
+  shouldFastSkipCodexJsonlLine,
   unregisterTranscriptAdapter,
 } from './transcript-reader.js';
 import {
@@ -2977,6 +2979,379 @@ describe('transcript-reader Claude & Codex JSONL parsing and server wiring', () 
       }
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe('Codex paginated history: item rows, line skipping, and UUIDv7 lookup', () => {
+  const ts = '2026-12-18T09:00:00Z';
+  const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({ timestamp: ts, type, payload });
+  const userMsg = (text: string) =>
+    line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+  const assistantMsg = (text: string) =>
+    line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+  const execCall = (callId: string, input: string) =>
+    line('response_item', { type: 'custom_tool_call', call_id: callId, name: 'exec', input });
+  const execOutput = (callId: string, text: string) =>
+    line('response_item', { type: 'custom_tool_call_output', call_id: callId, output: [{ type: 'input_text', text }] });
+  const item = (fields: Record<string, unknown>) =>
+    line('event_msg', { type: 'item_completed', thread_id: 't', turn_id: 'u', item: fields });
+  const command = (id: string, script: string, extra: Record<string, unknown> = {}) =>
+    item({
+      type: 'CommandExecution',
+      id,
+      command: ['pwsh.exe', '-NoProfile', '-Command', script],
+      parsed_cmd: [{ type: 'unknown', cmd: script }],
+      status: 'completed',
+      aggregated_output: '',
+      exit_code: 0,
+      ...extra,
+    });
+  const parse = (lines: string[]) => parseCodexJsonlContent(lines.join('\n'), 'codex-items', Date.now());
+  const toolsOf = (chat: ReturnType<typeof parse>) => chat.messages.flatMap((m) => m.tools ?? []);
+
+  it('replaces exec scripts with the commands, edits, and MCP calls they ran', () => {
+    const chat = parse([
+      userMsg('run the checks'),
+      execCall(
+        'call-1',
+        'const r = await Promise.allSettled([tools.exec_command({cmd: String.raw`npm test -- --grep pool`}), tools.exec_command({cmd: "git status --short"})]); text(r);',
+      ),
+      command('exec-a', 'npm test -- --grep pool', {
+        status: 'failed',
+        aggregated_output: '1 failing\nAssertionError: expected 2',
+        exit_code: 1,
+      }),
+      command('exec-b', 'git status --short', { aggregated_output: ' M src/pool.ts' }),
+      execOutput('call-1', 'Script completed\nWall time 1.0 seconds\nOutput:\n'),
+      execCall('call-2', 'await tools.apply_patch(String.raw`*** Begin Patch\n*** Update File: src/pool.ts\n*** End Patch`);'),
+      item({
+        type: 'FileChange',
+        id: 'exec-c',
+        changes: {
+          'C:\\repo\\src\\pool.ts': { type: 'update', unified_diff: '@@ -1 +1 @@\n-const size = 1;\n+const size = 2;\n', move_path: null },
+          'C:\\repo\\src\\new.ts': { type: 'add', content: 'export const added = true;\n' },
+        },
+        status: 'completed',
+        stdout: 'Success.',
+        stderr: '',
+      }),
+      execOutput('call-2', 'Script completed\nWall time 0.1 seconds\nOutput:\n'),
+      execCall('call-3', 'text(await tools.mcp__exa__web_search_exa({query: "pool sizing"}));'),
+      item({
+        type: 'McpToolCall',
+        id: 'exec-d',
+        server: 'exa',
+        tool: 'web_search_exa',
+        arguments: { query: 'pool sizing' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: 'Result: sizing guide' }] },
+      }),
+      execOutput('call-3', 'Script completed\nWall time 0.4 seconds\nOutput:\n'),
+      assistantMsg('One test fails.'),
+    ]);
+    const tools = toolsOf(chat);
+    assert.deepEqual(
+      tools.map((t) => [t.name, t.summary, t.status]),
+      [
+        ['Shell', 'npm test -- --grep pool', 'error'],
+        ['Shell', 'git status --short', 'done'],
+        ['Edit', 'pool.ts, new.ts', 'done'],
+        ['exa.web_search_exa', 'pool sizing', 'done'],
+      ],
+    );
+    assert.ok(!tools.some((t) => t.name === 'exec'), 'every script was replaced by what it ran');
+    assert.equal(tools[0].id, 'call-1', 'the first item takes over the script row (stable id)');
+    assert.match(tools[0].output ?? '', /AssertionError: expected 2\n\[exit code 1\]$/);
+    assert.equal(tools[0].input, 'npm test -- --grep pool');
+    assert.match(tools[2].input ?? '', /\+\+\+ C:\\repo\\src\\pool\.ts\n@@ -1 \+1 @@\n-const size = 1;\n\+const size = 2;/);
+    assert.match(tools[2].input ?? '', /--- \/dev\/null\n\+\+\+ C:\\repo\\src\\new\.ts\n\+export const added = true;/);
+    assert.equal(tools[3].output, 'Result: sizing guide');
+    assert.equal(chat.messages.at(-1)?.text, 'One test fails.');
+  });
+
+  it('keeps unmatched and unknown items as rows and drops noise items', () => {
+    const chat = parse([
+      userMsg('go'),
+      execCall('x-1', 'text(await tools.exec_command({cmd: "git log -1"}));'),
+      execOutput('x-1', 'Script completed\nWall time 0.1 seconds\nOutput:\n'),
+      // Written just after the script ended: it belongs to the script that ended last.
+      command('late-1', 'Get-Content README.md', {
+        parsed_cmd: [{ type: 'read', cmd: 'Get-Content README.md', name: 'README.md', path: 'README.md' }],
+        aggregated_output: '# demo',
+      }),
+      item({ type: 'ContextCompaction', id: 'cc-1' }),
+      item({ type: 'ImageView', id: 'img-1', path: 'file:///C:/shots/screen%201.png' }),
+      item({
+        type: 'ExitedReviewMode',
+        id: 'rv-1',
+        review_output: { findings: [{ title: 'Null check missing' }], overall_explanation: 'One issue.' },
+      }),
+      item({ type: 'FancyNewThing', id: 'new-1', detail: 'shiny' }),
+      item({ type: 'Reasoning', id: 'r-1', summary: [] }),
+      item({ type: 'SubAgentActivity', id: 's-1' }),
+      item({ type: 'CollabAgentToolCall', id: 'c-1' }),
+      item({ type: 'Extension', id: 'e-1' }),
+      item({ type: 'AgentMessage', id: 'm-1', text: 'dup' }),
+      command('late-1', 'Get-Content README.md'),
+    ]);
+    const tools = toolsOf(chat);
+    assert.deepEqual(
+      tools.map((t) => [t.id, t.name, t.summary]),
+      [
+        ['x-1', 'Shell', 'Read README.md'],
+        ['codex-item-cc-1', 'Context', 'Context compacted'],
+        // No script viewed an image: a row of its own.
+        ['codex-item-img-1', 'View Image', 'screen 1.png'],
+        ['codex-item-rv-1', 'Review', 'Review done · 1 finding'],
+        ['codex-item-new-1', 'FancyNewThing', 'shiny'],
+      ],
+    );
+    assert.equal(tools[2].input, 'C:/shots/screen 1.png');
+    assert.match(tools[3].output ?? '', /• Null check missing/);
+  });
+
+  it('never gives a retry script’s commands to an earlier failed attempt', () => {
+    const chat = parse([
+      userMsg('install and test'),
+      execCall('s1', 'tools.exec_command({cmd: "npm ci"}); tools.exec_command({cmd: "npm test"}); oops('),
+      execOutput('s1', 'Script failed\nWall time 0.0 seconds\nOutput:\nSyntaxError: Unexpected end of input'),
+      execCall(
+        's2',
+        'const r = await Promise.allSettled([tools.exec_command({cmd: "npm ci"}), tools.exec_command({cmd: "npm test"})]); text(r);',
+      ),
+      command('i-1', 'npm ci'),
+      command('i-2', 'npm test', { aggregated_output: 'all passing' }),
+      execOutput('s2', 'Script completed\nWall time 3.0 seconds\nOutput:\n'),
+    ]);
+    const tools = toolsOf(chat);
+    assert.deepEqual(
+      tools.map((t) => [t.id, t.name, t.summary, t.status]),
+      [
+        ['s1', 'exec', 'npm ci', 'error'],
+        ['s2', 'Shell', 'npm ci', 'done'],
+        ['codex-item-i-2', 'Shell', 'npm test', 'done'],
+      ],
+    );
+    assert.match(tools[0].output ?? '', /SyntaxError/);
+  });
+
+  it('gives a command built by a stored helper to the running script that called it', () => {
+    const chat = parse([
+      userMsg('probe the gpu'),
+      // Stores a helper whose text contains the command; it runs nothing itself.
+      execCall('h-1', "store('gpupy', String.raw`(py)=>tools.exec_command({cmd:\"@'\\n\"+py+\"\\n'@ | ssh gpu 'python3 -'\"})`); text('stored');"),
+      execOutput('h-1', 'Script completed\nWall time 0.0 seconds\nOutput:\nstored'),
+      execCall('h-2', "const run=eval(load('gpupy')); text(await run(String.raw`import torch`));"),
+      command('j-1', "@'\nimport torch\n'@ | ssh gpu 'python3 -'", { aggregated_output: 'cuda ok' }),
+      execOutput('h-2', 'Script completed\nWall time 2.0 seconds\nOutput:\n'),
+    ]);
+    const tools = toolsOf(chat);
+    assert.deepEqual(
+      tools.map((t) => [t.id, t.name, t.summary]),
+      [
+        ['h-1', 'exec', 'exec_command'],
+        ['h-2', 'Shell', "ssh gpu 'python3 -'"],
+      ],
+    );
+    assert.equal(tools[1].output, 'cuda ok');
+  });
+
+  it('marks a command row red when its script then fails', () => {
+    const chat = parse([
+      userMsg('build'),
+      execCall('f-1', 'text(await tools.exec_command({cmd: "npm run build"})); throw new Error("boom");'),
+      command('b-1', 'npm run build', { aggregated_output: 'built' }),
+      execOutput('f-1', 'Script failed\nWall time 1.0 seconds\nOutput:\nError: boom'),
+    ]);
+    const [row] = toolsOf(chat);
+    assert.equal(row.name, 'Shell');
+    assert.equal(row.status, 'error');
+    assert.match(row.output ?? '', /^built\n\nScript failed[\s\S]*Error: boom$/);
+  });
+
+  it('adds no item rows for tools the model called directly (no exec script)', () => {
+    const chat = parse([
+      userMsg('direct'),
+      line('response_item', {
+        type: 'function_call',
+        call_id: 'fc-1',
+        name: 'exec_command',
+        arguments: JSON.stringify({ cmd: 'npm test' }),
+      }),
+      command('d-1', 'npm test', { aggregated_output: 'ok' }),
+      line('response_item', { type: 'function_call_output', call_id: 'fc-1', output: 'ok' }),
+    ]);
+    assert.deepEqual(
+      toolsOf(chat).map((t) => [t.name, t.summary]),
+      [['exec_command', 'npm test']],
+    );
+  });
+
+  it('gives a background command’s late result to its script, even turns later', () => {
+    const chat = parse([
+      userMsg('run e2e in the background'),
+      execCall('bg-1', 'text(await tools.exec_command({cmd: "npm run e2e", yield_time_ms: 1000}));'),
+      execOutput('bg-1', 'Script running\nWall time 1.0 seconds\nOutput:\nstarting…'),
+      userMsg('meanwhile, lint'),
+      // A new script waiting for its first command must not take the background result.
+      execCall('c-2', 'text(await lintAll());'),
+      command('e2e-1', 'npm run e2e', { status: 'failed', aggregated_output: '2 failed', exit_code: 1 }),
+    ]);
+    const tools = toolsOf(chat);
+    const background = tools.find((t) => t.id === 'bg-1');
+    assert.equal(background?.name, 'Shell');
+    assert.equal(background?.status, 'error');
+    assert.match(background?.output ?? '', /2 failed/);
+    assert.equal(tools.find((t) => t.id === 'c-2')?.name, 'exec', 'the new script keeps its own row');
+  });
+
+  it('stops matching a background script once its result has arrived', () => {
+    const chat = parse([
+      userMsg('run e2e in the background'),
+      execCall('bg-1', 'text(await tools.exec_command({cmd: "npm run e2e", yield_time_ms: 1000}));'),
+      execOutput('bg-1', 'Script running\nWall time 1.0 seconds\nOutput:\nstarting…'),
+      command('e2e-1', 'npm run e2e', { aggregated_output: 'all passed' }),
+      userMsg('run it again'),
+      execCall('r-2', 'text(await rerun());'),
+      command('e2e-2', 'npm run e2e', { status: 'failed', aggregated_output: '1 failed', exit_code: 1 }),
+    ]);
+    const tools = toolsOf(chat);
+    assert.equal(tools.find((t) => t.id === 'bg-1')?.output, 'all passed', 'the first run keeps its own result');
+    const rerun = tools.find((t) => t.id === 'r-2');
+    assert.equal(rerun?.summary, 'npm run e2e');
+    assert.equal(rerun?.status, 'error');
+  });
+
+  it('gives a late item to the script that just ended, not an older one with matching text', () => {
+    const chat = parse([
+      userMsg('check'),
+      execCall('h-1', 'store("check", String.raw`()=>tools.exec_command({cmd:"npm test"})`); text("stored");'),
+      execOutput('h-1', 'Script completed\nWall time 0.0 seconds\nOutput:\nstored'),
+      execCall('h-2', 'text(await check());'),
+      execOutput('h-2', 'Script completed\nWall time 2.0 seconds\nOutput:\n'),
+      command('late-2', 'npm test', { aggregated_output: 'ok' }),
+    ]);
+    const tools = toolsOf(chat);
+    assert.equal(tools.find((t) => t.id === 'h-1')?.name, 'exec', 'the helper script ran nothing');
+    assert.equal(tools.find((t) => t.id === 'h-2')?.summary, 'npm test');
+  });
+
+  it('treats the js tool as a script for the MCP calls it makes', () => {
+    const chat = parse([
+      userMsg('search'),
+      line('response_item', {
+        type: 'custom_tool_call',
+        call_id: 'js-1',
+        name: 'js',
+        input: 'text(await tools.mcp__exa__web_search_exa({query: "pool sizing"}));',
+      }),
+      item({
+        type: 'McpToolCall',
+        id: 'mcp-1',
+        server: 'exa',
+        tool: 'web_search_exa',
+        arguments: { query: 'pool sizing' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: 'guide' }] },
+      }),
+    ]);
+    const [row] = toolsOf(chat);
+    assert.equal(row.id, 'js-1');
+    assert.equal(row.name, 'exa.web_search_exa');
+    assert.equal(row.output, 'guide');
+  });
+
+  it('reads the script of sh -lc / cmd /c argv forms', () => {
+    const chat = parse([
+      userMsg('posix'),
+      execCall('p-1', 'text(await tools.exec_command({cmd: "npm test"}));'),
+      item({
+        type: 'CommandExecution',
+        id: 'z-1',
+        command: ['/bin/zsh', '-lc', 'npm test'],
+        status: 'completed',
+        aggregated_output: '',
+        exit_code: 0,
+      }),
+    ]);
+    const [row] = toolsOf(chat);
+    assert.equal(row.id, 'p-1', 'matched to its script by text');
+    assert.equal(row.summary, 'npm test');
+    assert.equal(row.input, 'npm test');
+  });
+
+  it('skips compacted and bookkeeping lines by their head, never by text deep inside', () => {
+    const compacted = JSON.stringify({
+      timestamp: ts,
+      type: 'compacted',
+      payload: {
+        message: '',
+        replacement_history: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(5000) }] }],
+      },
+    });
+    assert.equal(shouldFastSkipCodexJsonlLine(compacted), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('session_meta', { id: 's' })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('event_msg', { type: 'token_count', info: {} })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('event_msg', { type: 'agent_message', message: 'm' })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('event_msg', { type: 'turn_aborted', reason: 'x' })), false);
+    assert.equal(shouldFastSkipCodexJsonlLine(command('k', 'ls')), false);
+    assert.equal(shouldFastSkipCodexJsonlLine(item({ type: 'Reasoning', id: 'r' })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(item({ type: 'SubAgentActivity', id: 's' })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('response_item', { type: 'additional_tools', tools: [] })), true);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('response_item', { type: 'reasoning', summary: [] })), true);
+    assert.equal(
+      shouldFastSkipCodexJsonlLine(line('response_item', { type: 'reasoning', summary: [{ type: 'summary_text', text: 'plan' }] })),
+      false,
+    );
+    // A user message quoting a bookkeeping line must still be parsed.
+    assert.equal(shouldFastSkipCodexJsonlLine(userMsg('see "payload":{"type":"token_count"}')), false);
+    assert.equal(shouldFastSkipCodexJsonlLine(line('turn_context', { model: 'gpt-5-codex' })), false);
+
+    const chat = parse([userMsg('before'), compacted, assistantMsg('after')]);
+    assert.deepEqual(
+      chat.messages.map((m) => m.text),
+      ['before', 'after'],
+    );
+  });
+
+  it('looks for a UUIDv7 thread in its creation day folders before walking the tree', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-v7-'));
+    try {
+      clearTranscriptCaches();
+      const created = Date.UTC(2026, 9, 30, 23, 30, 0);
+      const hex = created.toString(16).padStart(12, '0');
+      const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7abc-8def-0123456789ab`;
+      assert.deepEqual(codexDayFoldersForThreadId(id), ['2026/10/30', '2026/10/31', '2026/10/29']);
+      assert.equal(codexDayFoldersForThreadId('codex-abc-999'), null);
+      assert.equal(codexDayFoldersForThreadId('0199a33c-0d3e-4a62-9c63-5d3b8e2d1f00'), null, 'v4 ids are not dated');
+
+      // The host's local date can be the next day: the file is in 2026/10/31.
+      const dayDir = path.join(root, '2026', '10', '31');
+      await fs.promises.mkdir(dayDir, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(dayDir, `rollout-2026-10-31T07-30-00-${id}.jsonl`),
+        [userMsg('dated thread'), assistantMsg('found by day')].join('\n') + '\n',
+      );
+      // A copy in an unrelated day folder must not be what is found.
+      const decoyDir = path.join(root, '2026', '12', '01');
+      await fs.promises.mkdir(decoyDir, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(decoyDir, `rollout-2026-12-01T00-00-00-${id}.jsonl`),
+        [userMsg('decoy'), assistantMsg('wrong file')].join('\n') + '\n',
+      );
+      const chat = await readCodexTranscript(id, 'id', { codexSessionsDir: root });
+      assert.equal(chat?.messages.at(-1)?.text, 'found by day');
+
+      // A thread with no file yet (no first prompt) returns null.
+      const fresh = `${(created + 1000).toString(16).padStart(12, '0').slice(0, 8)}-${(created + 1000)
+        .toString(16)
+        .padStart(12, '0')
+        .slice(8, 12)}-7abc-8def-0123456789ac`;
+      assert.equal(await readCodexTranscript(fresh, 'id', { codexSessionsDir: root }), null);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

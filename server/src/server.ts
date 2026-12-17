@@ -2636,12 +2636,15 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const stripParam = url.searchParams.get('strip_ansi');
           const strip_ansi =
             stripParam === 'true' ? true : stripParam === 'false' ? false : format !== 'ansi';
+          // A visible read without an explicit `lines` is the exact read the live view polls
+          // (no lines, so Herdr never scrolls the pane): answers re-check a menu against it.
+          const omitLines = source === 'visible' && !url.searchParams.has('lines');
 
           const text = await client.readPane(paneId, {
             source,
             format,
             strip_ansi,
-            lines,
+            ...(omitLines ? {} : { lines }),
           });
           sendJson(res, 200, { text, paneId, source, format });
           return;

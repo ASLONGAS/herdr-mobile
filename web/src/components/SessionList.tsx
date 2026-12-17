@@ -66,10 +66,14 @@ interface SessionListProps {
   onOpenNewModal: (workspaceId?: string) => void;
   onOpenNotifications: () => void;
   onOpenRawTui?: () => void;
+  /** A finger has rested on a session's card: start fetching its transcript before the tap lands. */
+  onPrefetchPane?: (paneId: string) => void;
 }
 
 const LONG_PRESS_MS = 480;
 const LONG_PRESS_MOVE_PX = 10;
+/** A scroll leaves the touch slop (or is cancelled) sooner than this, so it fetches nothing. */
+const PREFETCH_PRESS_MS = 40;
 const GROUP_BY_WORKSPACE_STORAGE_KEY = 'herdr_group_by_workspace';
 
 export function SessionList({
@@ -96,6 +100,7 @@ export function SessionList({
   onOpenNewModal,
   onOpenNotifications,
   onOpenRawTui,
+  onPrefetchPane,
 }: SessionListProps) {
   const [filter, setFilter] = useState<SessionFilter>('all');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('all');
@@ -139,6 +144,43 @@ export function SessionList({
   }, []);
 
   useEffect(() => clearLongPress, [clearLongPress]);
+
+  const prefetchTimerRef = useRef<number | null>(null);
+  const prefetchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const cancelPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+    prefetchStartRef.current = null;
+  }, []);
+
+  useEffect(() => cancelPrefetch, [cancelPrefetch]);
+
+  const handleCardPointerDown = useCallback(
+    (paneId: string, e: React.PointerEvent) => {
+      if (!onPrefetchPane || e.button > 0) return;
+      cancelPrefetch();
+      prefetchStartRef.current = { x: e.clientX, y: e.clientY };
+      prefetchTimerRef.current = window.setTimeout(() => {
+        prefetchTimerRef.current = null;
+        prefetchStartRef.current = null;
+        onPrefetchPane(paneId);
+      }, PREFETCH_PRESS_MS);
+    },
+    [onPrefetchPane, cancelPrefetch]
+  );
+
+  const handleCardPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      const start = prefetchStartRef.current;
+      if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > LONG_PRESS_MOVE_PX) {
+        cancelPrefetch();
+      }
+    },
+    [cancelPrefetch]
+  );
 
   // Auto-focus inline search input when opened
   useEffect(() => {
@@ -530,6 +572,9 @@ export function SessionList({
         onTouchMove={handleCardTouchMove}
         onTouchEnd={clearLongPress}
         onTouchCancel={clearLongPress}
+        onPointerDown={(e) => handleCardPointerDown(pane.pane_id, e)}
+        onPointerMove={handleCardPointerMove}
+        onPointerCancel={cancelPrefetch}
         onClick={() => handleCardClick(pane.pane_id)}
         onContextMenu={(e) => handleCardContextMenu(pane.pane_id, e)}
         onKeyDown={(e) => {
