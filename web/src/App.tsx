@@ -56,7 +56,7 @@ function paneSessionRef(pane: PaneInfo): string {
 }
 import { SessionList } from './components/SessionList';
 import { CleanReaderView, type ActiveSlashCommand } from './components/CleanReaderView';
-import type { RawTuiHandle } from './components/RawTuiView';
+import type { RawTuiHandle, TuiMode } from './components/RawTuiView';
 import { MobileComposer, type MobileComposerHandle } from './components/MobileComposer';
 import { TunnelModal } from './components/TunnelModal';
 import { NewSessionModal } from './components/NewSessionModal';
@@ -167,6 +167,8 @@ export function App() {
     initialDeepLinkPane ? 'session' : 'list'
   );
   const [viewMode, setViewMode] = useState<ViewMode>('clean');
+  // TUI on a session opens that session; the Herdr TUI and a shell are one tap away.
+  const [tuiMode, setTuiMode] = useState<TuiMode>('pane');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [fontSize, setFontSize] = useState<number>(() => {
     const saved = window.localStorage.getItem('herdr-font-size');
@@ -887,6 +889,7 @@ export function App() {
   }, []);
 
   const handleOpenRawTui = useCallback(() => {
+    setTuiMode('herdr');
     setViewMode('tui');
     setMobileScreen('session');
   }, []);
@@ -1188,6 +1191,9 @@ export function App() {
   const activeTitle = activePane ? getPaneTitle(activePane, activeTab) : 'Herdr TUI';
   const activeStatus = activePane ? getStatusMeta(activePane.agent_status) : null;
   const activeFolder = activePane ? basenamePath(activePane.cwd) : '';
+  // herdr can show one pane on its own only on this computer.
+  const tuiPaneId = activeMachineId === 'local' ? (activePane?.pane_id ?? null) : null;
+  const showSessionDetails = viewMode !== 'tui' || (tuiMode === 'pane' && Boolean(tuiPaneId));
   const pendingLaunchedKind = selectedPaneId
     ? launchedAgents[`${activeMachineId}:${selectedPaneId}`]
     : undefined;
@@ -1272,7 +1278,7 @@ export function App() {
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
-                  {activeStatus && viewMode !== 'tui' && (
+                  {activeStatus && showSessionDetails && (
                     <span
                       title={activeStatus.label}
                       className={`h-2 w-2 shrink-0 rounded-full ${activeStatus.dotClass} ${
@@ -1281,7 +1287,7 @@ export function App() {
                     />
                   )}
                   <h2 className="truncate text-[14.5px] font-semibold tracking-tight text-zinc-100">
-                    {viewMode === 'tui' ? 'Herdr TUI' : activeTitle}
+                    {showSessionDetails ? activeTitle : 'Herdr TUI'}
                   </h2>
                   {activeMachineId !== 'local' && (
                     <span className="hidden shrink-0 items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-sky-300 sm:inline-flex">
@@ -1291,7 +1297,7 @@ export function App() {
                   )}
                 </div>
                 {(activeMachineId !== 'local' ||
-                  (viewMode !== 'tui' && (activeFolder || activeStatus))) && (
+                  (showSessionDetails && (activeFolder || activeStatus))) && (
                   <p className="flex min-w-0 items-center gap-1 text-[11px] text-zinc-500">
                     {/* Small remote screens: the machine name takes the whole second line so the
                         title keeps line one; folder/status return from sm up. */}
@@ -1301,7 +1307,7 @@ export function App() {
                         <span className="truncate">{activeMachineLabel}</span>
                       </span>
                     )}
-                    {viewMode !== 'tui' && (activeFolder || activeStatus) && (
+                    {showSessionDetails && (activeFolder || activeStatus) && (
                       <span
                         className={`truncate ${activeMachineId !== 'local' ? 'hidden sm:inline' : ''}`}
                       >
@@ -1326,7 +1332,11 @@ export function App() {
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => setViewMode(m.id)}
+                      onClick={() => {
+                        // Coming to TUI from a session opens that session.
+                        if (m.id === 'tui' && viewMode !== 'tui') setTuiMode('pane');
+                        setViewMode(m.id);
+                      }}
                       className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-all sm:px-3 ${
                         active
                           ? 'bg-zinc-100 text-zinc-950 shadow-sm'
@@ -1525,6 +1535,9 @@ export function App() {
                 ptyAvailable={ptyAvailable}
                 machineId={activeMachineId}
                 machineLabel={activeMachineLabel}
+                mode={tuiMode}
+                onModeChange={setTuiMode}
+                paneId={tuiPaneId}
                 onMobileTap={handleMobileTerminalTap}
               />
             </Suspense>

@@ -361,9 +361,11 @@ export type HerdrClientMessage =
 export type PtyServerMessage =
   | { type: 'output'; data: string }
   | { type: 'ready'; pid: number; command: string }
-  | { type: 'exit'; exitCode: number }
+  | { type: 'exit'; exitCode: number; reason?: string }
   | { type: 'error'; message: string };
 
 export type PtyClientMessage =
   | { type: 'input'; data: string }
-  | { type: 'resize'; cols: number; rows: number };
+  | { type: 'resize'; cols: number; rows: number }
+  | { type: 'scroll'; direction: 'up' | 'down'; lines: number }
+  | { type: 'keepalive' };

@@ -26,6 +26,12 @@ import {
   type MachineConfig,
   type MachineEntry,
 } from './machine-manager.js';
+import {
+  createHerdrPaneStreamFactory,
+  describePaneStreamEnd,
+  type PaneStreamFactory,
+  type PaneStreamHandle,
+} from './pane-stream.js';
 import { PtyManager } from './pty-manager.js';
 import { createRequestGuard, parseHostList, parsePortList } from './request-guard.js';
 import {
@@ -138,6 +144,10 @@ export interface AppServerOptions {
   discoverMachines?: boolean;
   machines?: MachineConfig[];
   ptyManager?: PtyManager;
+  /** Opens one session's own terminal for TUI on a session (tests pass a fake). */
+  paneStreamFactory?: PaneStreamFactory;
+  /** A session view with no sign of life from the phone for this long is closed. */
+  paneIdleTimeoutMs?: number;
   tunnelManager?: TunnelManager;
   pushManager?: PushManager;
   pushConfigPath?: string;
@@ -635,6 +645,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       machines: options.machines,
     });
   const ptyManager = options.ptyManager ?? new PtyManager({ session: options.session });
+  const paneStreamFactory =
+    options.paneStreamFactory ??
+    createHerdrPaneStreamFactory({
+      socketPath: herdrClient instanceof HerdrClient ? herdrClient.socketPath : undefined,
+    });
+  const paneIdleTimeoutMs = options.paneIdleTimeoutMs ?? 70_000;
+  const activePaneStreams = new Set<PaneStreamHandle>();
   const tunnelManager =
     options.tunnelManager ??
     new TunnelManager({
@@ -1945,10 +1962,114 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     });
   });
 
+  // TUI on a session: that session's own terminal, sized for the phone while it is open.
+  // Needs no node-pty; herdr streams the pane as JSON frames.
+  function handlePaneStreamConnection(ws: WebSocket, parsedUrl: URL): void {
+    const paneId = parsedUrl.searchParams.get('paneId')?.trim() ?? '';
+    const machineParam = parsedUrl.searchParams.get('machine')?.trim() || 'local';
+    const cols = Number.parseInt(parsedUrl.searchParams.get('cols') ?? '80', 10);
+    const rows = Number.parseInt(parsedUrl.searchParams.get('rows') ?? '24', 10);
+    const fail = (message: string) => {
+      sendWsJson(ws, { type: 'error', message });
+      ws.close(1011, 'Session view unavailable');
+    };
+    if (!paneId) {
+      fail('Pick a session first.');
+      return;
+    }
+    // Pane ids look like w1:p2 (or term_…, or an agent name); herdr would read "-…" as an option.
+    if (!/^[A-Za-z0-9][A-Za-z0-9:_.-]{0,127}$/.test(paneId)) {
+      fail('That session id is not valid.');
+      return;
+    }
+    if (machineParam.toLowerCase() !== 'local' && !machineManager.getMachine(machineParam)?.isLocal) {
+      fail('This session is on another machine. Use Herdr TUI to see it.');
+      return;
+    }
+
+    let stream: PaneStreamHandle;
+    try {
+      stream = paneStreamFactory({
+        paneId,
+        cols: Number.isFinite(cols) ? cols : 80,
+        rows: Number.isFinite(rows) ? rows : 24,
+      });
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    activePaneStreams.add(stream);
+
+    // A phone that went away (screen locked, network lost) must not keep the pane at its size.
+    // Only the page's own messages count: browsers answer pings even while the page is frozen.
+    let lastSeen = Date.now();
+    const markSeen = () => {
+      lastSeen = Date.now();
+    };
+    const idleTimer = setInterval(
+      () => {
+        if (Date.now() - lastSeen > paneIdleTimeoutMs) ws.terminate();
+      },
+      Math.max(50, Math.min(10_000, Math.floor(paneIdleTimeoutMs / 2))),
+    );
+    idleTimer.unref();
+
+    sendWsJson(ws, { type: 'ready', pid: stream.pid ?? 0, command: stream.command });
+    stream.onOutput((data) => {
+      sendWsJson(ws, { type: 'output', data });
+    });
+    stream.onEnd((end) => {
+      clearInterval(idleTimer);
+      activePaneStreams.delete(stream);
+      const { error, note } = describePaneStreamEnd(end);
+      if (error) {
+        sendWsJson(ws, { type: 'error', message: error });
+      } else {
+        sendWsJson(ws, { type: 'exit', exitCode: end.exitCode ?? 0, ...(note ? { reason: note } : {}) });
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(1000, 'Session view ended');
+      }
+    });
+
+    ws.on('message', (raw: RawData) => {
+      markSeen();
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (msg.type === 'input' && typeof msg.data === 'string') {
+        stream.write(msg.data);
+      } else if (msg.type === 'resize' && typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+        stream.resize(msg.cols, msg.rows);
+      } else if (
+        msg.type === 'scroll' &&
+        (msg.direction === 'up' || msg.direction === 'down') &&
+        typeof msg.lines === 'number'
+      ) {
+        stream.scroll(msg.direction, msg.lines);
+      }
+    });
+
+    const cleanup = () => {
+      clearInterval(idleTimer);
+      activePaneStreams.delete(stream);
+      stream.close();
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  }
+
   // /ws/pty connection handler
   wssPty.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const parsedUrl = new URL(req.url ?? '/ws/pty', 'http://localhost');
     const cmdParam = parsedUrl.searchParams.get('cmd');
+    if (cmdParam === 'pane') {
+      handlePaneStreamConnection(ws, parsedUrl);
+      return;
+    }
     const cmd: 'herdr' | 'shell' | 'attach' =
       cmdParam === 'shell' ? 'shell' : cmdParam === 'attach' ? 'attach' : 'herdr';
     const paneId = parsedUrl.searchParams.get('paneId') ?? undefined;
@@ -3223,6 +3344,11 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     tunnelManager.off('status', onTunnelStatus);
     await tunnelManager.stop();
 
+    // Give every pane shown on a phone its normal size back.
+    for (const stream of activePaneStreams) {
+      stream.close();
+    }
+    activePaneStreams.clear();
     ptyManager.killAll();
 
     for (const ws of wssHerdr.clients) {

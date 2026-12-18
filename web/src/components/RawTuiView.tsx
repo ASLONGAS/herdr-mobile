@@ -11,19 +11,33 @@ export interface RawTuiHandle {
   focus: () => void;
 }
 
+/** `pane`: the open session's own terminal. `herdr`: the whole Herdr TUI. `shell`: a new shell. */
+export type TuiMode = 'pane' | 'herdr' | 'shell';
+
 interface RawTuiViewProps {
   fontSize: number;
   ptyAvailable: boolean;
   machineId: string;
   machineLabel: string;
+  mode: TuiMode;
+  onModeChange: (mode: TuiMode) => void;
+  /** The open session's pane; `pane` mode needs it (local machine only). */
+  paneId?: string | null;
   onMobileTap?: () => void;
 }
 
-type PtyMode = 'herdr' | 'shell';
 type PtyStatus = 'connecting' | 'connected' | 'exited' | 'error';
 type TuiLayoutMode = 'fit' | 'wide';
 
 const WIDE_COLS = 110;
+const LINE_HEIGHT = 1.18;
+const PANE_KEEPALIVE_MS = 20_000;
+
+const MODE_BUTTONS: { mode: TuiMode; label: string; title: string }[] = [
+  { mode: 'pane', label: 'Session', title: 'This session only' },
+  { mode: 'herdr', label: 'Herdr TUI', title: 'The whole Herdr TUI, as on your computer' },
+  { mode: 'shell', label: 'Shell', title: 'A new shell on your computer' },
+];
 
 const TUI_THEME = {
   background: '#09090b',
@@ -54,10 +68,13 @@ function isMobileViewport(): boolean {
 }
 
 export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function RawTuiView(
-  { fontSize, ptyAvailable, machineId, machineLabel, onMobileTap },
+  { fontSize, ptyAvailable, machineId, machineLabel, mode, onModeChange, paneId, onMobileTap },
   ref
 ) {
-  const [cmdMode, setCmdMode] = useState<PtyMode>('herdr');
+  const sessionPaneId = paneId?.trim() || null;
+  const cmdMode: TuiMode = mode === 'pane' && !sessionPaneId ? 'herdr' : mode;
+  // A session's own terminal is streamed by herdr itself, so it works without node-pty.
+  const canConnect = ptyAvailable || cmdMode === 'pane';
   const [status, setStatus] = useState<PtyStatus>('connecting');
   const [statusDetail, setStatusDetail] = useState<string>('');
   const [reconnectSeq, setReconnectSeq] = useState(0);
@@ -69,11 +86,14 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
   );
   const [measured, setMeasured] = useState(false);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchLastYRef = useRef<number | null>(null);
+  const scrollPxRef = useRef(0);
   const dimsRef = useRef<{ cols: number; rows: number }>({ cols: 110, rows: 30 });
   const layoutModeRef = useRef<TuiLayoutMode>(layoutMode);
   layoutModeRef.current = layoutMode;
@@ -98,21 +118,53 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
     [sendWs]
   );
 
+  // A session's scrollback lives in herdr, not in xterm: swipes and the wheel scroll it there.
+  // Positive px shows newer lines.
+  const scrollPaneBy = useCallback(
+    (px: number) => {
+      const rowPx = Math.max(6, tuiFontSize * LINE_HEIGHT);
+      scrollPxRef.current += px;
+      const lines = Math.trunc(scrollPxRef.current / rowPx);
+      if (lines === 0) return;
+      scrollPxRef.current -= lines * rowPx;
+      sendWs({ type: 'scroll', direction: lines < 0 ? 'up' : 'down', lines: Math.abs(lines) });
+    },
+    [sendWs, tuiFontSize]
+  );
+
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    scrollPxRef.current = 0;
     if (e.touches.length === 1) {
       touchStartRef.current = {
         x: e.touches[0].clientX,
         y: e.touches[0].clientY,
       };
+      touchLastYRef.current = e.touches[0].clientY;
     } else {
       touchStartRef.current = null;
+      touchLastYRef.current = null;
     }
   }, []);
+
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const lastY = touchLastYRef.current;
+      if (cmdMode !== 'pane' || e.touches.length !== 1 || lastY === null) return;
+      const touch = e.touches[0];
+      touchLastYRef.current = touch.clientY;
+      const start = touchStartRef.current;
+      // Sideways swipes pan the Wide layout instead.
+      if (start && Math.abs(touch.clientX - start.x) > Math.abs(touch.clientY - start.y)) return;
+      scrollPaneBy(lastY - touch.clientY);
+    },
+    [cmdMode, scrollPaneBy]
+  );
 
   const handleTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       const start = touchStartRef.current;
       touchStartRef.current = null;
+      touchLastYRef.current = null;
       if (!start || e.changedTouches.length !== 1 || !onMobileTap) return;
       const dx = Math.abs(e.changedTouches[0].clientX - start.x);
       const dy = Math.abs(e.changedTouches[0].clientY - start.y);
@@ -132,6 +184,7 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
 
   const handleTouchCancel = useCallback(() => {
     touchStartRef.current = null;
+    touchLastYRef.current = null;
   }, []);
 
   // Sync desktop font size updates from header menu (preserve mobile custom default unless changed)
@@ -174,13 +227,13 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
   // Initialize xterm instance once and wait for real container dimensions before opening WS
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || !ptyAvailable) return;
+    if (!container || !canConnect) return;
 
     const term = new Terminal({
       theme: TUI_THEME,
       fontFamily: '"JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace',
       fontSize: tuiFontSize,
-      lineHeight: 1.18,
+      lineHeight: LINE_HEIGHT,
       cursorBlink: true,
       scrollback: 3000,
     });
@@ -230,7 +283,7 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
       setMeasured(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ptyAvailable, sendWs, syncTerminalSize]);
+  }, [canConnect, sendWs, syncTerminalSize]);
 
   // Update font size & Fit/Wide layout without reconnecting PTY
   useEffect(() => {
@@ -245,14 +298,38 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
     return () => cancelAnimationFrame(rafId);
   }, [tuiFontSize, layoutMode, syncTerminalSize]);
 
+  // While a session is open here, herdr sizes that pane for this screen. Let it go whenever
+  // the view is off screen (back to the session list, page hidden, screen locked) so the
+  // computer gets its size back; it opens again when the view is back.
+  const [onScreen, setOnScreen] = useState(true);
+  const [pageHidden, setPageHidden] = useState(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  );
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    // A hidden parent (e.g. the phone showing the session list) gives this view no size.
+    const update = () => setOnScreen(el.offsetWidth > 0 && el.offsetHeight > 0);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    const onVisibility = () => setPageHidden(document.visibilityState === 'hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+  const paneSuspended = cmdMode === 'pane' && (!onScreen || pageHidden);
+
   // Manage PTY WebSocket lifecycle — only opens AFTER container has valid measured cols/rows
   useEffect(() => {
-    if (!ptyAvailable) {
+    if (!canConnect) {
       setStatus('error');
       setStatusDetail('ConPTY unavailable on server');
       return;
     }
-    if (!measured) return;
+    if (!measured || paneSuspended) return;
 
     syncTerminalSize();
     const term = termRef.current;
@@ -263,10 +340,12 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
     setStatus('connecting');
     setStatusDetail('');
 
+    const target =
+      cmdMode === 'pane' && sessionPaneId
+        ? `cmd=pane&paneId=${encodeURIComponent(sessionPaneId)}`
+        : `cmd=${cmdMode}`;
     const ws = new WebSocket(
-      getWsUrl(
-        `/ws/pty?cols=${cols}&rows=${rows}&cmd=${cmdMode}&machine=${encodeURIComponent(machineId)}`
-      )
+      getWsUrl(`/ws/pty?cols=${cols}&rows=${rows}&${target}&machine=${encodeURIComponent(machineId)}`)
     );
     wsRef.current = ws;
 
@@ -291,11 +370,13 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
           setStatus('connected');
           setStatusDetail(msg.command ? `${msg.command} (pid ${msg.pid})` : `pid ${msg.pid}`);
           break;
-        case 'exit':
+        case 'exit': {
+          const note = msg.reason ?? `Process exited with code ${msg.exitCode}`;
           setStatus('exited');
-          setStatusDetail(`Exit code ${msg.exitCode}`);
-          termRef.current?.write(`\r\n\x1b[90m[Process exited with code ${msg.exitCode}]\x1b[0m\r\n`);
+          setStatusDetail(msg.reason ?? `Exit code ${msg.exitCode}`);
+          termRef.current?.write(`\r\n\x1b[90m[${note}]\x1b[0m\r\n`);
           break;
+        }
         case 'error':
           setStatus('error');
           setStatusDetail(msg.message);
@@ -322,7 +403,40 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
         wsRef.current = null;
       }
     };
-  }, [cmdMode, machineId, reconnectSeq, ptyAvailable, measured, syncTerminalSize]);
+  }, [
+    cmdMode,
+    sessionPaneId,
+    machineId,
+    reconnectSeq,
+    canConnect,
+    measured,
+    paneSuspended,
+    syncTerminalSize,
+  ]);
+
+  // Tells the server this screen still shows the session (a ping reply alone doesn't: the
+  // browser sends those even while the page is frozen).
+  useEffect(() => {
+    if (cmdMode !== 'pane') return;
+    const keepalive = setInterval(() => sendWs({ type: 'keepalive' }), PANE_KEEPALIVE_MS);
+    return () => clearInterval(keepalive);
+  }, [cmdMode, sendWs]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || cmdMode !== 'pane') return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rowPx = Math.max(6, tuiFontSize * LINE_HEIGHT);
+      // About 3 lines per mouse-wheel notch (~100px).
+      const px = e.deltaMode === 0 ? e.deltaY * 0.03 * rowPx : e.deltaY * rowPx;
+      scrollPaneBy(px);
+    };
+    el.addEventListener('wheel', onWheel, { capture: true, passive: false });
+    return () => el.removeEventListener('wheel', onWheel, { capture: true });
+  }, [cmdMode, canConnect, scrollPaneBy, tuiFontSize]);
 
   const statusDot =
     status === 'connected'
@@ -343,40 +457,34 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
   const wideWidthPx = Math.ceil(WIDE_COLS * tuiFontSize * 0.64) + 24;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[#09090b]">
+    <div ref={rootRef} className="flex h-full w-full flex-col overflow-hidden bg-[#09090b]">
       {/* Compact PTY Toolbar */}
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.07] bg-[#0d0d11] px-2.5 py-1.5 sm:px-3">
         <div className="flex min-w-0 items-center gap-2">
           <div className="inline-flex shrink-0 rounded-lg border border-white/[0.08] bg-[#141418] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setCmdMode('herdr')}
-              className={`rounded-md px-2 py-1 font-medium transition-colors sm:px-2.5 ${
-                cmdMode === 'herdr'
-                  ? 'bg-zinc-100 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Herdr TUI
-            </button>
-            <button
-              type="button"
-              onClick={() => setCmdMode('shell')}
-              className={`rounded-md px-2 py-1 font-medium transition-colors sm:px-2.5 ${
-                cmdMode === 'shell'
-                  ? 'bg-zinc-100 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              Shell
-            </button>
+            {MODE_BUTTONS.filter((b) => b.mode !== 'pane' || sessionPaneId).map((b) => (
+              <button
+                key={b.mode}
+                type="button"
+                title={b.title}
+                aria-pressed={cmdMode === b.mode}
+                onClick={() => onModeChange(b.mode)}
+                className={`rounded-md px-2 py-1 font-medium transition-colors sm:px-2.5 ${
+                  cmdMode === b.mode
+                    ? 'bg-zinc-100 text-zinc-950'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {b.label}
+              </button>
+            ))}
           </div>
 
           {machineId !== 'local' && (
             <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200">
               <Server className="h-3 w-3 text-sky-300" />
               <span className="max-w-[140px] truncate">
-                {machineLabel} · {cmdMode === 'herdr' ? 'Herdr TUI' : 'Shell'}
+                {machineLabel} · {cmdMode === 'shell' ? 'Shell' : 'Herdr TUI'}
               </span>
             </span>
           )}
@@ -456,7 +564,7 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
       </div>
 
       {/* Terminal Viewport */}
-      {!ptyAvailable ? (
+      {!canConnect ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-zinc-400">
           <TerminalIcon className="mb-3 h-8 w-8 text-zinc-600" />
           <p className="text-sm font-medium text-zinc-200">Raw PTY mode is not available</p>
@@ -470,6 +578,7 @@ export const RawTuiView = forwardRef<RawTuiHandle, RawTuiViewProps>(function Raw
             layoutMode === 'wide' ? 'overflow-x-auto' : 'overflow-x-hidden'
           }`}
           onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchCancel}
         >

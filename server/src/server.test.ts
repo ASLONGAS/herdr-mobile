@@ -37,6 +37,7 @@ import {
 } from './herdr-installer.js';
 import { extractInlineTerminalImages } from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
+import type { PaneStreamEnd, PaneStreamHandle, PaneStreamOptions } from './pane-stream.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
 import { PushManager, type PushPayload, type PushSubscriptionInput } from './push-manager.js';
 import { createAppServer, type AppServerInstance, type AppServerOptions } from './server.js';
@@ -2251,6 +2252,211 @@ describe('herdr-web /ws/pty real ConPTY echo test', () => {
       ws?.close();
       await app.close();
     }
+  });
+});
+
+class FakePaneStream implements PaneStreamHandle {
+  readonly pid = 4242;
+  readonly command: string;
+  inputs: string[] = [];
+  sizes: Array<[number, number]> = [];
+  scrolls: Array<[string, number]> = [];
+  closed = false;
+  private outputListeners: Array<(data: string) => void> = [];
+  private endListeners: Array<(end: PaneStreamEnd) => void> = [];
+
+  constructor(readonly opts: PaneStreamOptions) {
+    this.command = `herdr terminal session control ${opts.paneId}`;
+  }
+
+  onOutput(listener: (data: string) => void): void {
+    this.outputListeners.push(listener);
+  }
+
+  onEnd(listener: (end: PaneStreamEnd) => void): void {
+    this.endListeners.push(listener);
+  }
+
+  emitOutput(data: string): void {
+    for (const listener of this.outputListeners) listener(data);
+  }
+
+  emitEnd(end: PaneStreamEnd): void {
+    for (const listener of this.endListeners) listener(end);
+  }
+
+  write(data: string): void {
+    this.inputs.push(data);
+    this.emitOutput(`echo:${data}`);
+  }
+
+  resize(cols: number, rows: number): void {
+    this.sizes.push([cols, rows]);
+  }
+
+  scroll(direction: 'up' | 'down', lines: number): void {
+    this.scrolls.push([direction, lines]);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+describe('herdr-web /ws/pty?cmd=pane: TUI on a session shows that session', () => {
+  async function untilTrue(check: () => boolean, label: string, timeoutMs = 4000): Promise<void> {
+    const start = Date.now();
+    while (!check()) {
+      if (Date.now() - start > timeoutMs) assert.fail(`Timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+
+  function startApp(extra: Partial<AppServerOptions> = {}) {
+    const streams: FakePaneStream[] = [];
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: new MockHerdrClient(),
+      autoConnectHerdr: false,
+      // The session view needs no node-pty.
+      ptyManager: Object.assign(new PtyManager(), { isAvailable: () => false }),
+      paneStreamFactory: (opts) => {
+        const stream = new FakePaneStream(opts);
+        streams.push(stream);
+        return stream;
+      },
+      ...extra,
+    });
+    return { app, streams };
+  }
+
+  it('streams the pane and passes keys, size and scrolling; leaving lets the pane go', async () => {
+    const { app, streams } = startApp();
+    const { port } = await app.start();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=w1%3Ap2&cols=60&rows=20&machine=local`);
+    try {
+      let output = '';
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.type === 'output') output += String(msg.data);
+      });
+      const ready = await waitForWsMessage(ws, (m) => m.type === 'ready');
+      assert.match(String(ready.command), /terminal session control w1:p2/);
+      assert.deepEqual(streams[0].opts, { paneId: 'w1:p2', cols: 60, rows: 20 });
+
+      streams[0].emitOutput('frame-1');
+      await untilTrue(() => output.includes('frame-1'), 'pane frames on the phone');
+      ws.send(JSON.stringify({ type: 'input', data: 'ls\r' }));
+      ws.send(JSON.stringify({ type: 'resize', cols: 70, rows: 22 }));
+      ws.send(JSON.stringify({ type: 'scroll', direction: 'up', lines: 3 }));
+      ws.send(JSON.stringify({ type: 'keepalive' }));
+      await untilTrue(() => output.includes('echo:ls\r'), 'typed keys reaching the pane');
+      await untilTrue(() => streams[0].scrolls.length === 1, 'scrolling');
+      assert.deepEqual(streams[0].inputs, ['ls\r']);
+      assert.deepEqual(streams[0].sizes, [[70, 22]]);
+      assert.deepEqual(streams[0].scrolls, [['up', 3]]);
+
+      ws.close();
+      await untilTrue(() => streams[0].closed, 'the pane to be let go');
+    } finally {
+      ws.close();
+      await app.close();
+    }
+  });
+
+  it('tells the phone why a session view ended', async () => {
+    const { app, streams } = startApp();
+    const { port } = await app.start();
+    const url = (pane: string) => `ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=${pane}&cols=60&rows=20`;
+    const byPane = (pane: string) => streams.find((s) => s.opts.paneId === pane)!;
+    const takenOver = new WebSocket(url('w1-p2'));
+    const gone = new WebSocket(url('w1-p3'));
+    const ready = Promise.all([
+      waitForWsMessage(takenOver, (m) => m.type === 'ready'),
+      waitForWsMessage(gone, (m) => m.type === 'ready'),
+    ]);
+    try {
+      await ready;
+      const exitMsg = waitForWsMessage(takenOver, (m) => m.type === 'exit');
+      byPane('w1-p2').emitEnd({ reason: 'terminal attach taken over', started: true, exitCode: 0, stderr: '' });
+      assert.equal((await exitMsg).reason, 'Opened on another screen');
+
+      const errorMsg = waitForWsMessage(gone, (m) => m.type === 'error');
+      byPane('w1-p3').emitEnd({
+        reason: 'terminal session control failed: terminal target w1-p3 not found',
+        started: false,
+        exitCode: 0,
+        stderr: '',
+      });
+      assert.match(String((await errorMsg).message), /session is gone/);
+    } finally {
+      takenOver.close();
+      gone.close();
+      await app.close();
+    }
+  });
+
+  it('needs a pane on this computer', async () => {
+    const { app, streams } = startApp();
+    const { port } = await app.start();
+    const noPane = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=pane&cols=60&rows=20`);
+    const remote = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=p1&cols=60&rows=20&machine=build-box`);
+    const optionLike = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=--takeover&cols=60&rows=20`);
+    // Listen on all three now: the server answers and closes right away.
+    const noPaneError = waitForWsMessage(noPane, (m) => m.type === 'error');
+    const remoteError = waitForWsMessage(remote, (m) => m.type === 'error');
+    const optionLikeError = waitForWsMessage(optionLike, (m) => m.type === 'error');
+    try {
+      assert.equal((await noPaneError).message, 'Pick a session first.');
+      assert.match(String((await remoteError).message), /another machine/);
+      assert.equal((await optionLikeError).message, 'That session id is not valid.');
+      assert.equal(streams.length, 0);
+    } finally {
+      noPane.close();
+      remote.close();
+      optionLike.close();
+      await app.close();
+    }
+  });
+
+  it('lets the pane go when the phone goes silent, but not while it checks in', async () => {
+    const { app, streams } = startApp({ paneIdleTimeoutMs: 300 });
+    const { port } = await app.start();
+    const url = (pane: string) => `ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=${pane}&cols=60&rows=20`;
+    const byPane = (pane: string) => streams.find((s) => s.opts.paneId === pane)!;
+    const silent = new WebSocket(url('silent'));
+    const alive = new WebSocket(url('alive'));
+    const keepalive = setInterval(() => {
+      if (alive.readyState === WebSocket.OPEN) alive.send(JSON.stringify({ type: 'keepalive' }));
+    }, 60);
+    const ready = Promise.all([
+      waitForWsMessage(silent, (m) => m.type === 'ready'),
+      waitForWsMessage(alive, (m) => m.type === 'ready'),
+    ]);
+    try {
+      await ready;
+      await untilTrue(() => byPane('silent').closed, 'the silent phone to lose the pane');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(byPane('alive').closed, false, 'a phone that checks in keeps it');
+    } finally {
+      clearInterval(keepalive);
+      silent.close();
+      alive.close();
+      await app.close();
+    }
+  });
+
+  it('gives every pane back when herdr-mobile stops', async () => {
+    const { app, streams } = startApp();
+    const { port } = await app.start();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/pty?cmd=pane&paneId=w1%3Ap2&cols=60&rows=20`);
+    try {
+      await waitForWsMessage(ws, (m) => m.type === 'ready');
+    } finally {
+      await app.close();
+      ws.close();
+    }
+    assert.equal(streams[0].closed, true);
   });
 });
 

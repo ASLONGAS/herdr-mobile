@@ -103,7 +103,7 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 ### ⌨️ 3 Seamless View Modes + Real Mobile IME Support
 - **Chat** — clean mobile reading & approval experience (default on phones).
 - **Term** — live single-pane ANSI output with mobile `A-/A+` and `Fit` / `Wide` horizontal scroll.
-- **TUI** — real ConPTY / PTY `herdr` TUI & `Shell` (`ttyd`-style) over `/ws/pty`.
+- **TUI** — opens the session you're on by itself (`herdr terminal session control`, works on Windows too; swipe to scroll). While it's open, herdr sizes that pane for your phone and gives it back when you leave, lock the screen, or go quiet. The whole `herdr` TUI and a new `Shell` are one tap away, over `/ws/pty`.
 - **Mobile IME First**: tapping the terminal on touch devices focuses a native 16px composer (no iOS Safari zoom, full CJK Pinyin / predictive IME support) with **`Cmd` (line)** and **`Live` (real-time keystrokes + Backspace)** modes for interactive CLIs like `vim` or `sudo`.
 
 ### 🖼️ Bidirectional Images

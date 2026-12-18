@@ -398,7 +398,7 @@ function writeClaudeSession(claudeProjectsDir, cwd, sessionId, lines) {
 
 async function startIsolatedServer(
   tmpDir,
-  { herdrClient, machines, transcriptReaderOptions, agentStartDelayMs = 5, token },
+  { herdrClient, machines, transcriptReaderOptions, agentStartDelayMs = 5, token, paneStreamFactory },
 ) {
   clearTranscriptCaches();
   const pushConfigPath = path.join(tmpDir, 'push.json');
@@ -424,6 +424,7 @@ async function startIsolatedServer(
     previewRefreshMs: 500,
     agentStartDelayMs,
     transcriptReaderOptions,
+    paneStreamFactory,
   });
 
   const { host, port } = await app.start();
@@ -487,6 +488,45 @@ async function waitFor(fn, { timeout = 8000, interval = 50, label = 'condition' 
   throw new Error(
     `Timed out waiting for ${label} after ${timeout}ms${lastErr ? `: ${lastErr.message}` : ''}`,
   );
+}
+
+// Stands in for `herdr terminal session control`: paints a frame, echoes keys, records the rest.
+function createFakePaneStreams() {
+  const streams = [];
+  const factory = (opts) => {
+    const outputListeners = [];
+    const paint = (text) => {
+      for (const listener of outputListeners) listener(text);
+    };
+    const stream = {
+      opts,
+      pid: 4100 + streams.length,
+      command: `herdr terminal session control ${opts.paneId}`,
+      inputs: [],
+      sizes: [],
+      scrolls: [],
+      closed: false,
+      onOutput: (listener) => outputListeners.push(listener),
+      onEnd: () => {},
+      write(data) {
+        stream.inputs.push(data);
+        paint(`\x1b[3;1HIN ${JSON.stringify(data)}`);
+      },
+      resize(cols, rows) {
+        stream.sizes.push([cols, rows]);
+      },
+      scroll(direction, lines) {
+        stream.scrolls.push([direction, lines]);
+      },
+      close() {
+        stream.closed = true;
+      },
+    };
+    streams.push(stream);
+    setTimeout(() => paint(`\x1b[2J\x1b[1;1HSESSION ${opts.paneId} OPEN`), 30);
+    return stream;
+  };
+  return { streams, factory };
 }
 
 async function assertNoHorizontalOverflow(page, maxWidth) {
@@ -2532,7 +2572,11 @@ async function runSuite7(browser) {
       { enableSendInput: true },
     );
 
-    const srv = await startIsolatedServer(tmpDir, { herdrClient: client });
+    const panes = createFakePaneStreams();
+    const srv = await startIsolatedServer(tmpDir, {
+      herdrClient: client,
+      paneStreamFactory: panes.factory,
+    });
     app = srv.app;
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
@@ -2594,8 +2638,70 @@ async function runSuite7(browser) {
       { label: 'Live mode sent sendText(hi) and sendKeys([Backspace])' },
     );
 
-    // 3. Switch to TUI -> click Shell -> verify real PTY connects & Cmd input sends + clears
+    // 3. TUI on a session opens THAT session (not whatever the computer's Herdr TUI shows).
+    const sessionTitle = (await page.locator('main header h2').innerText()).trim();
     await page.locator('main header button', { hasText: /^TUI$/ }).click();
+    await waitFor(() => panes.streams.length === 1, { label: 'TUI opened the session pane stream' });
+    assert.equal(panes.streams[0].opts.paneId, 'p-shell');
+    await waitFor(
+      async () => (await page.locator('main .xterm-rows').innerText()).includes('SESSION p-shell OPEN'),
+      { label: "the session's own terminal on screen" },
+    );
+    assert.equal(
+      await page.locator('main button', { hasText: /^Session$/ }).getAttribute('aria-pressed'),
+      'true',
+    );
+    assert.equal((await page.locator('main header h2').innerText()).trim(), sessionTitle);
+    const toolbarFits = await page.evaluate((width) => {
+      const buttons = [...document.querySelectorAll('main button')].filter((b) =>
+        /^(Session|Herdr TUI|Shell)$/.test(b.textContent.trim()) || b.getAttribute('aria-label') === 'Reconnect PTY',
+      );
+      return buttons.length === 4 && buttons.every((b) => {
+        const r = b.getBoundingClientRect();
+        return r.left >= 0 && r.right <= width;
+      });
+    }, MOBILE_VIEWPORT.width);
+    assert.ok(toolbarFits, 'Session / Herdr TUI / Shell and Reconnect all fit on a 390px phone');
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+
+    const toCmdMode = page.locator('button[aria-label="Switch to command line mode"]');
+    if (await toCmdMode.isVisible()) await toCmdMode.click();
+    const sessionCmd = page.locator('input[placeholder="Run command…"]');
+    await sessionCmd.waitFor({ state: 'visible' });
+    await sessionCmd.fill('echo E2E_SESSION_OK');
+    await sessionCmd.press('Enter');
+    await waitFor(() => panes.streams[0].inputs.join('').includes('echo E2E_SESSION_OK'), {
+      label: 'keys typed on the phone reach the session',
+    });
+
+    // Hiding the page lets the pane go (the computer gets its size back); coming back reopens it.
+    const setVisibility = (state) =>
+      page.evaluate((s) => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => s });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, state);
+    await setVisibility('hidden');
+    await waitFor(() => panes.streams[0].closed, { label: 'hidden page let the pane go' });
+    await setVisibility('visible');
+    await waitFor(() => panes.streams.length === 2 && !panes.streams[1].closed, {
+      label: 'visible page opened the session again',
+    });
+
+    // Back to the session list lets it go too; TUI on the session again re-attaches.
+    await page.locator('button[aria-label="Back to sessions"]').click();
+    await waitFor(() => panes.streams[1].closed, { label: 'back to the list let the pane go' });
+    await page.locator('aside [role="button"]').first().click();
+    await page.locator('main header button', { hasText: /^TUI$/ }).click();
+    await waitFor(() => panes.streams.length === 3 && !panes.streams[2].closed, {
+      label: 'TUI on the session opened it again',
+    });
+
+    // The whole Herdr TUI and a shell are one tap away.
+    await page.locator('main button', { hasText: /^Herdr TUI$/ }).click();
+    await waitFor(() => panes.streams[2].closed, { label: 'leaving the session view let the pane go' });
+    assert.equal((await page.locator('main header h2').innerText()).trim(), 'Herdr TUI');
+
+    // 4. Shell -> verify real PTY connects & Cmd input sends + clears
     await page.locator('main button', { hasText: /^Shell$/ }).click();
 
     // Switch back from Live mode to Cmd mode so 'Run command…' input is active
