@@ -148,6 +148,7 @@ interface ClaudeParseState {
   assistantByMessageId: Map<string, ChatMessage>;
   continuedInSessionId: string | null;
   seq: number;
+  settings: ChatSettings;
 }
 
 /** A Codex `exec` script call, kept so the `item_completed` rows it produced can replace it. */
@@ -174,6 +175,8 @@ interface CodexParseState {
   toolCallsById: Map<string, ChatToolCall>;
   currentAssistant: ChatMessage | null;
   currentModel: string | undefined;
+  /** Reasoning effort in effect (turn_context / thread_settings_applied). */
+  currentEffort: string | undefined;
   seq: number;
   execRows: CodexExecRow[];
   seenItemIds: Set<string>;
@@ -188,6 +191,7 @@ interface CopilotParseState {
   toolCallsById: Map<string, ChatToolCall>;
   currentAssistant: ChatMessage | null;
   seq: number;
+  settings: ChatSettings;
 }
 
 interface IncrementalTranscriptBase {
@@ -919,6 +923,19 @@ function extractClaudeLocalCommandStdout(raw: string): string | null {
   return cleaned;
 }
 
+/**
+ * `/model` and `/effort` print what they set before the next reply names the model, e.g.
+ * "Set model to `Opus 5.5 (default)` … · `max` effort for this session only" or
+ * "Set effort level to max (this session only): …". The display name stands in until then.
+ */
+function applyClaudeSettingsCommandOutput(settings: ChatSettings, stdout: string): void {
+  const model = /^Set model to `([^`\n]+)`/m.exec(stdout)?.[1]?.replace(/\s*\(default\)\s*$/i, '').trim();
+  if (model) settings.model = model;
+  const effort =
+    /·\s*`([a-z]+)`\s+effort\b/i.exec(stdout)?.[1] ?? /^Set effort level to ([a-z]+)\b/im.exec(stdout)?.[1];
+  if (effort) settings.effort = effort.toLowerCase();
+}
+
 function isClaudeSkippedCommandText(raw: string): boolean {
   const trimmed = raw.trim();
   return (
@@ -1367,7 +1384,20 @@ function createClaudeParseState(): ClaudeParseState {
     assistantByMessageId: new Map<string, ChatMessage>(),
     continuedInSessionId: null,
     seq: 0,
+    settings: {},
   };
+}
+
+/** The settings a transcript reports: only fields that are known, or none at all. */
+function reportedSettings(settings: ChatSettings): ChatSettings | undefined {
+  const out: ChatSettings = {};
+  if (settings.model) out.model = settings.model;
+  if (settings.effort) out.effort = settings.effort;
+  return out.model || out.effort ? out : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
 function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
@@ -1432,6 +1462,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
     if (typeof content === 'string') {
       const localStdout = extractClaudeLocalCommandStdout(content);
       if (localStdout) {
+        applyClaudeSettingsCommandOutput(state.settings, localStdout);
         const id = typeof entry.uuid === 'string' ? entry.uuid : `cmd-${++state.seq}`;
         state.messages.push({
           id,
@@ -1469,6 +1500,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
         } else if (rec.type === 'text' && typeof rec.text === 'string') {
           const localStdout = extractClaudeLocalCommandStdout(rec.text);
           if (localStdout) {
+            applyClaudeSettingsCommandOutput(state.settings, localStdout);
             const id =
               typeof entry.uuid === 'string'
                 ? `${entry.uuid}-cmd-${++state.seq}`
@@ -1504,7 +1536,16 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
   if (type === 'assistant') {
     const msgId = typeof messageObj.id === 'string' && messageObj.id ? messageObj.id : '';
     const model = typeof messageObj.model === 'string' ? messageObj.model : undefined;
+    // Claude Code records the effort level each reply used on the line itself.
+    const effort = nonEmptyString(entry.effort);
     const content = messageObj.content;
+    // `<synthetic>` marks replies Claude Code wrote itself (errors, notices), not a model.
+    // A real reply states its effort; none means the model's default, so an old one must not stay.
+    if (model && model !== '<synthetic>') {
+      state.settings.model = model;
+      if (effort) state.settings.effort = effort;
+      else delete state.settings.effort;
+    }
 
     let targetMsg: ChatMessage | undefined = msgId
       ? state.assistantByMessageId.get(msgId)
@@ -1516,6 +1557,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
         role: 'assistant',
         text: '',
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(timestamp ? { timestamp } : {}),
       };
       state.messages.push(targetMsg);
@@ -1524,6 +1566,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
       }
     } else {
       if (model && !targetMsg.model) targetMsg.model = model;
+      if (effort && !targetMsg.effort) targetMsg.effort = effort;
       if (timestamp) targetMsg.timestamp = timestamp;
     }
 
@@ -1588,6 +1631,7 @@ function finalizeClaudeTranscript(
   const outputMessages = cloneMessages ? cloneChatMessages(capped) : capped;
   const lastPreview = computeLastPreview(outputMessages);
   const lastActivityAt = resolveLastMessageTimestamp(outputMessages, updatedAt);
+  const settings = reportedSettings(state.settings);
 
   return {
     transcript: {
@@ -1596,6 +1640,7 @@ function finalizeClaudeTranscript(
       messages: outputMessages,
       lastPreview,
       updatedAt: lastActivityAt,
+      ...(settings ? { settings } : {}),
     },
     continuedInSessionId: state.continuedInSessionId,
   };
@@ -1619,6 +1664,7 @@ function createCodexParseState(): CodexParseState {
     toolCallsById: new Map<string, ChatToolCall>(),
     currentAssistant: null,
     currentModel: undefined,
+    currentEffort: undefined,
     seq: 0,
     execRows: [],
     seenItemIds: new Set<string>(),
@@ -1630,7 +1676,13 @@ function createCodexParseState(): CodexParseState {
 /** Top-level rollout lines that never become chat rows. `compacted` lines embed whole earlier conversations (up to megabytes). */
 const CODEX_SKIPPED_TOP_LEVEL_TYPES = new Set(['compacted', 'token_usage_record', 'world_state', 'session_meta']);
 /** The `event_msg` payload types applyCodexJsonlLine handles; every other event is skipped unparsed. */
-const CODEX_HANDLED_EVENT_TYPES = new Set(['error', 'stream_error', 'turn_aborted', 'item_completed']);
+const CODEX_HANDLED_EVENT_TYPES = new Set([
+  'error',
+  'stream_error',
+  'turn_aborted',
+  'item_completed',
+  'thread_settings_applied',
+]);
 const CODEX_SKIPPED_RESPONSE_TYPES = new Set(['additional_tools', 'agent_message']);
 /**
  * `item_completed` kinds that never become rows: messages and reasoning already come from
@@ -2016,6 +2068,14 @@ function findCodexExecRowForItem(
   return hit ? attach(hit) : null;
 }
 
+/** The model and effort a Codex reply written now is using. */
+function codexReplyMeta(state: CodexParseState): { model?: string; effort?: string } {
+  return {
+    ...(state.currentModel ? { model: state.currentModel } : {}),
+    ...(state.currentEffort ? { effort: state.currentEffort } : {}),
+  };
+}
+
 function ensureCodexAssistant(state: CodexParseState, timestamp: string | undefined, preferredId?: string): ChatMessage {
   if (!state.currentAssistant) {
     state.currentAssistant = {
@@ -2023,7 +2083,7 @@ function ensureCodexAssistant(state: CodexParseState, timestamp: string | undefi
       role: 'assistant',
       text: '',
       tools: [],
-      ...(state.currentModel ? { model: state.currentModel } : {}),
+      ...codexReplyMeta(state),
       ...(timestamp ? { timestamp } : {}),
     };
     state.messages.push(state.currentAssistant);
@@ -2107,9 +2167,13 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
   const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
 
   if (entryType === 'turn_context' && entry.payload && typeof entry.payload === 'object') {
-    const model = (entry.payload as Record<string, unknown>).model;
-    if (typeof model === 'string' && model) {
+    const ctx = entry.payload as Record<string, unknown>;
+    const collab = asRecord(asRecord(ctx.collaboration_mode)?.settings);
+    const model = nonEmptyString(ctx.model) ?? nonEmptyString(collab?.model);
+    // The whole setting for this turn: no effort means the model's default, not the previous one.
+    if (model) {
       state.currentModel = model;
+      state.currentEffort = nonEmptyString(ctx.effort) ?? nonEmptyString(collab?.reasoning_effort);
     }
     return;
   }
@@ -2123,7 +2187,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
         role: 'assistant',
         text: formatErrorDisplayText(errText),
         isError: true,
-        ...(state.currentModel ? { model: state.currentModel } : {}),
+        ...codexReplyMeta(state),
         ...(timestamp ? { timestamp } : {}),
       });
       state.currentAssistant = null;
@@ -2137,6 +2201,19 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
     if (evType === 'item_completed') {
       const item = asRecord(evPayload.item);
       if (item) applyCodexCompletedItem(state, item, timestamp);
+      return;
+    }
+    if (evType === 'thread_settings_applied') {
+      // A /model switch, written at once (the next turn_context comes with the next turn).
+      const settings = asRecord(evPayload.thread_settings);
+      const collab = asRecord(asRecord(settings?.collaboration_mode)?.settings);
+      // Codex leaves reasoning_effort out when the model's default is used.
+      const model = nonEmptyString(settings?.model) ?? nonEmptyString(collab?.model);
+      if (model) {
+        state.currentModel = model;
+        state.currentEffort =
+          nonEmptyString(settings?.reasoning_effort) ?? nonEmptyString(collab?.reasoning_effort);
+      }
       return;
     }
     if (evType === 'error' || evType === 'stream_error' || evType === 'turn_aborted') {
@@ -2154,7 +2231,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
           role: 'assistant',
           text: formatErrorDisplayText(errText),
           isError: true,
-          ...(state.currentModel ? { model: state.currentModel } : {}),
+          ...codexReplyMeta(state),
           ...(timestamp ? { timestamp } : {}),
         });
         state.currentAssistant = null;
@@ -2234,13 +2311,16 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
           if (state.currentModel && !state.currentAssistant.model) {
             state.currentAssistant.model = state.currentModel;
           }
+          if (state.currentEffort && !state.currentAssistant.effort) {
+            state.currentAssistant.effort = state.currentEffort;
+          }
         } else {
           const id = typeof payload.id === 'string' && payload.id ? payload.id : `a-${++state.seq}`;
           const msg: ChatMessage = {
             id,
             role: 'assistant',
             text,
-            ...(state.currentModel ? { model: state.currentModel } : {}),
+            ...codexReplyMeta(state),
             ...(timestamp ? { timestamp } : {}),
           };
           state.messages.push(msg);
@@ -2276,7 +2356,7 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
           id,
           role: 'assistant',
           text: '',
-          ...(state.currentModel ? { model: state.currentModel } : {}),
+          ...codexReplyMeta(state),
           ...(timestamp ? { timestamp } : {}),
         };
         state.messages.push(state.currentAssistant);
@@ -2386,6 +2466,9 @@ function finalizeLinearTranscript(
   const outputMessages = cloneMessages ? cloneChatMessages(capped) : capped;
   const lastPreview = computeLastPreview(outputMessages);
   const lastActivityAt = resolveLastMessageTimestamp(outputMessages, updatedAt);
+  const settings = reportedSettings(
+    'execRows' in state ? { model: state.currentModel, effort: state.currentEffort } : state.settings,
+  );
 
   return {
     source,
@@ -2393,6 +2476,7 @@ function finalizeLinearTranscript(
     messages: outputMessages,
     lastPreview,
     updatedAt: lastActivityAt,
+    ...(settings ? { settings } : {}),
   };
 }
 
@@ -2414,7 +2498,45 @@ function createCopilotParseState(): CopilotParseState {
     toolCallsById: new Map<string, ChatToolCall>(),
     currentAssistant: null,
     seq: 0,
+    settings: {},
   };
+}
+
+/** Copilot events that set or report the model and reasoning effort in effect. */
+function applyCopilotSettingsEvent(state: CopilotParseState, type: string, data: Record<string, unknown>): void {
+  const set = (model: string | undefined, effort: string | undefined) => {
+    if (model) state.settings.model = model;
+    if (effort) state.settings.effort = effort;
+  };
+  // Events that state the whole setting: a null or missing effort there means the model's default.
+  const setAll = (model: string | undefined, effort: string | undefined) => {
+    if (!model) return;
+    state.settings.model = model;
+    if (effort) state.settings.effort = effort;
+    else delete state.settings.effort;
+  };
+  switch (type) {
+    case 'session.start':
+    case 'session.resume':
+    case 'session.model_change':
+      setAll(nonEmptyString(data.newModel) ?? nonEmptyString(data.selectedModel), nonEmptyString(data.reasoningEffort));
+      return;
+    case 'user.message': {
+      const reasoning = asRecord(data.responsesReasoning);
+      setAll(nonEmptyString(reasoning?.model), nonEmptyString(reasoning?.effort));
+      return;
+    }
+    case 'session.usage_record': {
+      const usage = asRecord(data.usage);
+      set(nonEmptyString(usage?.model), nonEmptyString(usage?.reasoningEffort));
+      return;
+    }
+    case 'assistant.message':
+      set(nonEmptyString(data.model), undefined);
+      return;
+    default:
+      return;
+  }
 }
 
 function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void {
@@ -2436,6 +2558,7 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
     entry.data && typeof entry.data === 'object'
       ? (entry.data as Record<string, unknown>)
       : null;
+  if (data) applyCopilotSettingsEvent(state, type, data);
 
   if (type === 'user.message') {
     if (!data) return;
@@ -2468,6 +2591,7 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
       return;
     }
 
+    const effort = state.settings.effort;
     if (!state.currentAssistant) {
       const id =
         (typeof entry.id === 'string' && entry.id) ||
@@ -2478,11 +2602,13 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
         role: 'assistant',
         text: '',
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(timestamp ? { timestamp } : {}),
       };
       state.messages.push(state.currentAssistant);
     } else {
       if (model && !state.currentAssistant.model) state.currentAssistant.model = model;
+      if (effort && !state.currentAssistant.effort) state.currentAssistant.effort = effort;
       if (timestamp) state.currentAssistant.timestamp = timestamp;
     }
 
@@ -2906,12 +3032,15 @@ export async function readClaudeTranscript(
   const mergedMessages = chainEntries.flatMap((e) => e.transcript.messages).slice(-MAX_MESSAGES);
   const lastPreview = computeLastPreview(mergedMessages);
   const maxUpdatedAt = Math.max(...chainEntries.map((e) => e.transcript.updatedAt));
+  // The newest model and effort known along the chain.
+  const settings = [...chainEntries].reverse().find((e) => e.transcript.settings)?.transcript.settings;
   return {
     source: 'claude',
     sessionId: latest.sessionId,
     messages: mergedMessages,
     lastPreview,
     updatedAt: maxUpdatedAt,
+    ...(settings ? { settings } : {}),
   };
 }
 

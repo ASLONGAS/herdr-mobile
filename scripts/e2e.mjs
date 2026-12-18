@@ -1775,7 +1775,7 @@ async function runSuite6(browser) {
     const codexFile = path.join(codexDayDir, 'rollout-2026-12-14-codex-s6.jsonl');
     const codexLines = [
       { type: 'session_meta', timestamp: nowIso, payload: { id: 'codex-s6', cwd: cwdCodex } },
-      { type: 'turn_context', timestamp: nowIso, payload: { model: 'gpt-5-codex' } },
+      { type: 'turn_context', timestamp: nowIso, payload: { model: 'gpt-5-codex', effort: 'medium' } },
       {
         type: 'response_item',
         timestamp: nowIso,
@@ -1929,6 +1929,8 @@ async function runSuite6(browser) {
           content: [{ type: 'output_text', text: 'Checks finished with one failure.' }],
         },
       },
+      // The next turn runs at a higher reasoning effort.
+      { type: 'turn_context', timestamp: nowIso, payload: { model: 'gpt-5-codex', effort: 'high' } },
       {
         type: 'response_item',
         timestamp: nowIso,
@@ -2210,6 +2212,49 @@ async function runSuite6(browser) {
     ), { label: 'Dismissing /resume sent Escape to Codex' });
     await showCodex(codexVisible);
     await picker.waitFor({ state: 'hidden' });
+
+    // Only the reply where the effort changed is marked, not every reply.
+    const modelMarks = main.getByTestId('reply-model-change');
+    assert.equal(await modelMarks.count(), 1, 'Expected one model/effort change marker');
+    assert.equal((await modelMarks.innerText()).trim(), '· gpt-5-codex · high');
+
+    // The composer shows the model and effort in use, fits a 320px screen, and opens Codex's /model.
+    const modelChip = main.getByTestId('composer-model-chip');
+    await modelChip.waitFor({ state: 'visible' });
+    assert.equal((await modelChip.innerText()).trim(), 'gpt-5-codex · high');
+    await page.setViewportSize({ width: 320, height: 568 });
+    const chipBox = await modelChip.boundingBox();
+    assert.ok(chipBox && chipBox.width > 0 && chipBox.x + chipBox.width <= 320, 'Model chip must fit a 320px screen');
+    await assertNoHorizontalOverflow(page, 320);
+    await page.setViewportSize(MOBILE_VIEWPORT);
+    await modelChip.click();
+    await waitFor(
+      () => client.calls.some((c) => c.method === 'promptAgent' && c.args[0] === 'p-codex' && c.args[1] === '/model'),
+      { label: 'Tapping the model chip sends /model to Codex' },
+    );
+
+    // No tap while Codex waits for an answer (/model + Enter would pick the highlighted option)
+    // or works; the model stays readable.
+    const codexPaneState = client.snapshot.panes.find((p) => p.pane_id === 'p-codex');
+    const codexAgentState = client.snapshot.agents.find((a) => a.pane_id === 'p-codex');
+    const setCodexStatus = (status) => {
+      codexPaneState.agent_status = status;
+      codexAgentState.status = status;
+      client.emit('event', { type: 'agent_status_changed', pane_id: 'p-codex' });
+    };
+    for (const status of ['blocked', 'working']) {
+      setCodexStatus(status);
+      await waitFor(async () => (await modelChip.count()) === 0 || (await modelChip.isDisabled()), {
+        label: `Model chip can't be tapped while ${status}`,
+      });
+    }
+    const workingModel = main.getByTestId('working-model');
+    await workingModel.waitFor({ state: 'visible' });
+    assert.equal((await workingModel.innerText()).trim(), 'gpt-5-codex · high');
+    setCodexStatus('idle');
+    await waitFor(async () => (await modelChip.count()) === 1 && !(await modelChip.isDisabled()), {
+      label: 'Model chip can be tapped again once Codex is idle',
+    });
 
     // Check Copilot (events.jsonl with memory skip + tool pill)
     await back.click();

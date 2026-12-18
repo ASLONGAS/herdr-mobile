@@ -11,7 +11,9 @@ import {
 import {
   ArrowUp,
   Check,
+  ChevronDown,
   CornerDownLeft,
+  Cpu,
   Keyboard,
   Loader2,
   Plus,
@@ -21,8 +23,9 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import type { CommandHintItem, PaneInfo, TabInfo, ViewMode } from '../types';
+import type { ChatSettings, CommandHintItem, PaneInfo, TabInfo, ViewMode } from '../types';
 import { getAgentMeta, KEY_TO_ANSI, type AgentBrand } from '../utils/format';
+import { formatModelEffort, modelPickerCommand } from '../utils/agentSettings';
 
 export interface MobileComposerHandle {
   focusInput: () => void;
@@ -98,10 +101,14 @@ interface MobileComposerProps {
   machineId?: string;
   expectedBrand?: AgentBrand;
   viewMode: ViewMode;
-  onSendPrompt: (text: string) => Promise<void>;
+  onSendPrompt: (text: string, opts?: { onlyWhenReady?: boolean }) => Promise<void>;
   onSendKeys: (keys: string[]) => Promise<void>;
   onSendText?: (text: string) => Promise<void>;
   onSendRawInput: (data: string) => boolean;
+  /** The model and reasoning effort the agent is set to use now, from its transcript. */
+  agentSettings?: ChatSettings | null;
+  /** The settings come from the saved copy shown until the live transcript arrives. */
+  agentSettingsCached?: boolean;
 }
 
 interface ActiveCommandMatch {
@@ -296,6 +303,8 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
       onSendKeys,
       onSendText,
       onSendRawInput,
+      agentSettings,
+      agentSettingsCached,
       draft,
       updateDraft,
     },
@@ -345,6 +354,12 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
           : 'shell';
     const isShellPane = Boolean(pane && effectiveBrand === 'shell');
     const isAgentChatContext = Boolean(pane && !isShellPane && viewMode === 'clean');
+    // Which model and reasoning effort this session uses now; a tap opens the agent's own picker.
+    // Never while it waits for an answer (the command would be typed into the menu and Enter would
+    // pick the highlighted option) or while it works (Codex refuses it, others queue it as a message).
+    const modelEffortLabel = isAgentChatContext ? formatModelEffort(agentSettings) : '';
+    const modelCommand =
+      pane && !isBlocked && pane.agent_status !== 'working' ? modelPickerCommand(effectiveBrand) : null;
     const isTerminalContext = isShellPane || viewMode === 'terminal';
     const canUseLiveMode = viewMode === 'tui' || Boolean(pane && isTerminalContext && onSendText);
     const isLiveActive = canUseLiveMode && liveMode;
@@ -648,6 +663,16 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
       },
       [text, uploadError, updateDraft, onSendPrompt, flashFeedback]
     );
+
+    const openModelPicker = useCallback(async () => {
+      if (!modelCommand) return;
+      try {
+        // The server checks the agent again and refuses rather than type into a menu.
+        await onSendPrompt(modelCommand, { onlyWhenReady: true });
+      } catch {
+        flashFeedback('Send failed');
+      }
+    }, [modelCommand, onSendPrompt, flashFeedback]);
 
     const handleSubmit = useCallback(async () => {
       const trimmed = text.trim();
@@ -1253,6 +1278,25 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
                   onChange={handleFileChange}
                   className="hidden"
                 />
+
+                {/* Model and reasoning effort in use: one quiet line above the input */}
+                {modelEffortLabel && (
+                  <button
+                    type="button"
+                    data-testid="composer-model-chip"
+                    onClick={modelCommand ? () => void openModelPicker() : undefined}
+                    disabled={!modelCommand}
+                    aria-label={`Model ${modelEffortLabel}${modelCommand ? '. Change model' : ''}`}
+                    title={modelCommand ? `Change model (${modelCommand})` : undefined}
+                    className={`mb-0.5 inline-flex max-w-full min-w-0 items-center gap-1 self-start rounded-full px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-200 active:scale-[0.98] disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-zinc-400 ${
+                      agentSettingsCached ? 'opacity-60' : ''
+                    }`}
+                  >
+                    <Cpu className="h-3 w-3 shrink-0 text-zinc-500" />
+                    <span className="min-w-0 truncate font-medium">{modelEffortLabel}</span>
+                    {modelCommand && <ChevronDown className="h-3 w-3 shrink-0 text-zinc-500" />}
+                  </button>
+                )}
 
                 {/* Row 1: Full-width auto-grow input (16px on mobile so iOS Safari NEVER auto-zooms) */}
                 <textarea

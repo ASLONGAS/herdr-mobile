@@ -1078,20 +1078,15 @@ export function App() {
   }, [activePane, handleCloseSpecificPane, showToast]);
 
   const handleSendPrompt = useCallback(
-    async (text: string) => {
+    async (text: string, opts?: { onlyWhenReady?: boolean }) => {
       if (!activePane) return;
       const paneKey = `${activeMachineId}:${activePane.pane_id}`;
       const trimmed = text.trim();
-      if (trimmed.startsWith('/')) {
-        const cmd = trimmed.split(/\s+/)[0] || trimmed;
-        setActiveSlashCommands((prev) => ({
-          ...prev,
-          [paneKey]: {
-            command: cmd,
-            sentAt: Date.now(),
-            baselineClean: activeCleanText,
-          },
-        }));
+      const slashCommand = trimmed.startsWith('/')
+        ? { command: trimmed.split(/\s+/)[0] || trimmed, sentAt: Date.now(), baselineClean: activeCleanText }
+        : null;
+      if (slashCommand) {
+        setActiveSlashCommands((prev) => ({ ...prev, [paneKey]: slashCommand }));
       } else {
         setActiveSlashCommands((prev) => {
           if (!prev[paneKey]) return prev;
@@ -1101,7 +1096,20 @@ export function App() {
         });
       }
       recordPaneInteraction(activeMachineId, activePane.pane_id);
-      await sendPrompt(activePane.pane_id, text);
+      try {
+        await sendPrompt(activePane.pane_id, text, undefined, opts?.onlyWhenReady);
+      } catch (err) {
+        // Nothing reached the agent: stop waiting for this command's output (unless a newer one came).
+        if (slashCommand) {
+          setActiveSlashCommands((prev) => {
+            if (prev[paneKey] !== slashCommand) return prev;
+            const next = { ...prev };
+            delete next[paneKey];
+            return next;
+          });
+        }
+        throw err;
+      }
     },
     [activePane, activeMachineId, activeCleanText, recordPaneInteraction, sendPrompt]
   );
@@ -1627,6 +1635,8 @@ export function App() {
           onSendKeys={handleSendKeys}
           onSendText={handleSendText}
           onSendRawInput={handleSendRawInput}
+          agentSettings={displayedChat?.settings ?? null}
+          agentSettingsCached={!activeChat && Boolean(cachedChat)}
         />
       </main>
 

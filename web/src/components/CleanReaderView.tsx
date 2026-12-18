@@ -25,6 +25,7 @@ import {
   type AgentBrand,
 } from '../utils/format';
 import { formatBytes } from '../utils/images';
+import { formatModelEffort } from '../utils/agentSettings';
 import {
   InteractiveCommandCard,
   extractInteractiveCommandPanel,
@@ -1288,6 +1289,21 @@ export function CleanReaderView({
   const hasDedicatedAdapter = JSONL_ADAPTER_BRANDS.has(effectiveBrand);
   const hasConversationBlocks = blocks.length > 0;
   const assistantLabel = activeTheme.label;
+  // The model and reasoning effort the agent uses now, and the replies where they changed
+  // (only changes are marked, so a long chat isn't stamped on every reply).
+  const currentModelEffort = formatModelEffort(chat?.settings);
+  const modelChanges = useMemo(() => {
+    const changes = new Map<string, string>();
+    let previous = '';
+    for (const m of chat?.messages ?? []) {
+      if (m.role !== 'assistant') continue;
+      const label = formatModelEffort({ model: m.model, effort: m.effort });
+      if (!label) continue;
+      if (previous && label !== previous) changes.set(m.id, label);
+      previous = label;
+    }
+    return changes;
+  }, [chat?.messages]);
   const isWorking = pane.agent_status === 'working';
   const isBlocked = pane.agent_status === 'blocked';
   const cleanIsBooting = useMemo(
@@ -1478,6 +1494,14 @@ export function CleanReaderView({
                       {assistantLabel}
                     </span>
                     {relTime && <span className="text-[11px] text-zinc-500">{relTime}</span>}
+                    {modelChanges.get(msg.id) && (
+                      <span
+                        data-testid="reply-model-change"
+                        className="min-w-0 truncate font-mono text-[11px] text-zinc-500"
+                      >
+                        · {modelChanges.get(msg.id)}
+                      </span>
+                    )}
                   </div>
 
                   {/* Collapsible Thinking */}
@@ -1623,7 +1647,7 @@ export function CleanReaderView({
                     </span>
                   )}
                   <span
-                    className={`text-[13px] font-medium ${
+                    className={`shrink-0 text-[13px] font-medium ${
                       isBlocked ? 'text-amber-200' : 'text-zinc-200'
                     }`}
                   >
@@ -1631,6 +1655,14 @@ export function CleanReaderView({
                       ? 'Waiting for your approval…'
                       : `${assistantLabel} is working…`}
                   </span>
+                  {currentModelEffort && (
+                    <span
+                      data-testid="working-model"
+                      className="ml-auto min-w-0 truncate font-mono text-[11px] text-zinc-500"
+                    >
+                      {currentModelEffort}
+                    </span>
+                  )}
                 </div>
 
                 {liveTailLines.length > 0 && (

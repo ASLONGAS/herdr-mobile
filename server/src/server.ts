@@ -169,6 +169,14 @@ class UnknownMachineError extends Error {
   }
 }
 
+/** A prompt that may only go to a ready agent was not sent: the agent is busy or waits for an answer. */
+class AgentNotReadyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentNotReadyError';
+  }
+}
+
 interface MachineRuntimeState {
   cachedSnapshot: HerdrSnapshot | null;
   cachedPreviews: Record<string, string>;
@@ -1105,7 +1113,35 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     paneId: string,
     text: string,
     useAgentPrompt?: boolean,
+    onlyWhenReady = false,
   ): Promise<{ method: 'agent.prompt' | 'pane.send_text' }> {
+    if (onlyWhenReady) {
+      // Sent on a status the phone saw a moment ago (the model chip): check the agent now, and
+      // never fall back to typing, which on an approval menu would pick the highlighted option.
+      let snap: HerdrSnapshot | null;
+      try {
+        snap = await client.getSnapshot();
+      } catch {
+        snap = getMachineState(machineId).cachedSnapshot;
+      }
+      const agent = snap?.agents?.find((a) => a.pane_id === paneId);
+      const pane = snap?.panes?.find((p) => (p.pane_id ?? p.id) === paneId);
+      const status = (agent?.agent_status ?? agent?.status ?? pane?.agent_status)?.toLowerCase();
+      if (!(agent || pane?.agent) || status === 'blocked' || status === 'working') {
+        throw new AgentNotReadyError('The agent is busy or waiting for an answer, so nothing was sent.');
+      }
+      try {
+        await client.promptAgent(paneId, text);
+      } catch (err) {
+        if (isAgentPromptFallbackError(err)) {
+          throw new AgentNotReadyError('The agent did not take it, so nothing was sent.');
+        }
+        throw err;
+      }
+      touchPaneActivity(machineId, paneId, Date.now());
+      return { method: 'agent.prompt' };
+    }
+
     const fallbackSend = async (): Promise<{ method: 'pane.send_text' }> => {
       if (typeof client.sendInput === 'function') {
         try {
@@ -2680,7 +2716,23 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const { machine, client } = await resolveMachineClient(extractRequestedMachineId(url, body));
           const useAgentPrompt =
             typeof body.useAgentPrompt === 'boolean' ? body.useAgentPrompt : undefined;
-          const result = await sendPanePrompt(machine.id, client, paneId, body.text, useAgentPrompt);
+          let result: Awaited<ReturnType<typeof sendPanePrompt>>;
+          try {
+            result = await sendPanePrompt(
+              machine.id,
+              client,
+              paneId,
+              body.text,
+              useAgentPrompt,
+              body.onlyWhenReady === true,
+            );
+          } catch (err) {
+            if (err instanceof AgentNotReadyError) {
+              sendJson(res, 409, { error: err.message });
+              return;
+            }
+            throw err;
+          }
           nudgePanePoller(machine.id, paneId);
           sendJson(res, 200, { ok: true, method: result.method });
           return;

@@ -604,6 +604,44 @@ describe('herdr-web REST API with mocked HerdrClient', () => {
         { method: 'sendKeys', args: ['pane-agent', ['enter']] },
       ]);
 
+      // onlyWhenReady (the model chip): re-checks the agent now and is never typed into the pane,
+      // where Enter would pick the highlighted option of an approval menu.
+      const promptWhenReady = (paneId: string) =>
+        fetch(`${baseUrl}/api/pane/${paneId}/prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: '/model', onlyWhenReady: true }),
+        });
+      const sentCalls = () => mock.calls.filter((c) => c.method !== 'getSnapshot');
+      const agentEntry = mock.snapshot.agents.find((a) => a.pane_id === 'pane-agent');
+      assert.ok(agentEntry);
+      for (const [paneId, status] of [
+        ['pane-blocked', 'blocked'],
+        ['pane-shell', 'no agent'],
+        ['pane-agent', 'working'],
+      ] as const) {
+        if (status === 'working') agentEntry.status = 'working';
+        mock.calls = [];
+        const refused = await promptWhenReady(paneId);
+        agentEntry.status = 'idle';
+        assert.equal(refused.status, 409, `${status}: refused`);
+        assert.match(String(((await refused.json()) as { error?: string }).error), /nothing was sent/);
+        assert.deepEqual(sentCalls(), [], `${status}: nothing typed or sent`);
+        assert.ok(mock.calls.some((c) => c.method === 'getSnapshot'), `${status}: status read fresh`);
+      }
+      mock.calls = [];
+      const readyRes = await promptWhenReady('pane-agent');
+      assert.equal(readyRes.status, 200);
+      assert.deepEqual(await readyRes.json(), { ok: true, method: 'agent.prompt' });
+      assert.deepEqual(sentCalls(), [{ method: 'promptAgent', args: ['pane-agent', '/model'] }]);
+      // An agent that doesn't take it doesn't get it typed in instead.
+      mock.calls = [];
+      mock.failAgentPromptWith = new HerdrRpcError('agent_not_found', 'No agent in pane');
+      const notTakenRes = await promptWhenReady('pane-agent');
+      mock.failAgentPromptWith = null;
+      assert.equal(notTakenRes.status, 409);
+      assert.deepEqual(sentCalls(), [{ method: 'promptAgent', args: ['pane-agent', '/model'] }]);
+
       // POST /api/pane/:id/keys
       mock.calls = [];
       const keysRes = await fetch(`${baseUrl}/api/pane/pane-shell/keys`, {
@@ -3582,6 +3620,204 @@ describe('Codex new sessions never show another session’s chat', () => {
       clearTranscriptCaches();
       await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
     }
+  });
+});
+
+describe('model and reasoning effort in chats', () => {
+  const ts = '2026-12-18T10:00:00Z';
+  const replyMeta = (chat: ChatTranscript) =>
+    chat.messages.filter((m) => m.role === 'assistant').map((m) => ({ text: m.text, model: m.model, effort: m.effort }));
+  const user = (uuid: string, text: string) =>
+    JSON.stringify({ type: 'user', uuid, timestamp: ts, message: { role: 'user', content: text } });
+  const reply = (uuid: string, model: string, text: string, effort?: string) =>
+    JSON.stringify({
+      type: 'assistant',
+      uuid,
+      timestamp: ts,
+      ...(effort ? { effort } : {}),
+      message: { id: `msg-${uuid}`, role: 'assistant', model, content: [{ type: 'text', text }] },
+    });
+  const commandOutput = (uuid: string, text: string) => user(uuid, `<local-command-stdout>${text}</local-command-stdout>`);
+  const parse = (lines: string[]) => parseClaudeJsonlContent(lines.join('\n'), 'cl-settings', Date.now()).transcript;
+
+  it('Claude: each reply keeps its own model and effort; the chat reports the latest real one', () => {
+    const chat = parse([
+      user('u1', 'plan it'),
+      reply('a1', 'claude-opus-5-5', 'Plan ready.', 'max'),
+      user('u2', 'now write it'),
+      reply('a2', 'claude-sonnet-5-5', 'Written.', 'high'),
+      // Claude Code's own notice is not a model, so it changes nothing.
+      reply('a3', '<synthetic>', 'API Error: overloaded'),
+    ]);
+    assert.deepEqual(chat.settings, { model: 'claude-sonnet-5-5', effort: 'high' });
+    assert.deepEqual(replyMeta(chat), [
+      { text: 'Plan ready.', model: 'claude-opus-5-5', effort: 'max' },
+      { text: 'Written.', model: 'claude-sonnet-5-5', effort: 'high' },
+      { text: 'API Error: overloaded', model: '<synthetic>', effort: undefined },
+    ]);
+
+    // A model without an effort setting: the old effort must not stay on screen.
+    const noEffort = parse([reply('a1', 'claude-opus-5-5', 'One.', 'max'), reply('a2', 'claude-haiku-5-5', 'Two.')]);
+    assert.deepEqual(noEffort.settings, { model: 'claude-haiku-5-5' });
+
+    // Only Claude Code's own notices: nothing to report.
+    assert.equal(parse([user('u1', 'hi'), reply('a1', '<synthetic>', 'Not logged in')]).settings, undefined);
+  });
+
+  it('Claude: a /model or effort switch shows at once, before the next reply names the model', () => {
+    const lines = [
+      reply('a1', 'claude-opus-5-5', 'One.', 'max'),
+      commandOutput(
+        'c1',
+        'Set model to `Sonnet 5.5`\x1b[2m and saved as your default for new sessions · `high` effort for this session only\x1b[22m',
+      ),
+    ];
+    assert.deepEqual(parse(lines).settings, { model: 'Sonnet 5.5', effort: 'high' });
+
+    lines.push(commandOutput('c2', 'Kept model as `Sonnet 5.5`'));
+    assert.deepEqual(parse(lines).settings, { model: 'Sonnet 5.5', effort: 'high' });
+
+    lines.push(commandOutput('c3', 'Set effort level to low (this session only): Quick, straightforward answers.'));
+    assert.deepEqual(parse(lines).settings, { model: 'Sonnet 5.5', effort: 'low' });
+
+    lines.push(
+      commandOutput('c4', 'Set model to `Opus 5.5 (default)` for this session only\nSOME_MODEL is set to `Other`'),
+    );
+    assert.deepEqual(parse(lines).settings, { model: 'Opus 5.5', effort: 'low' });
+
+    // The next reply names the model id.
+    lines.push(reply('a2', 'claude-opus-5-5', 'Two.', 'low'));
+    const chat = parse(lines);
+    assert.deepEqual(chat.settings, { model: 'claude-opus-5-5', effort: 'low' });
+    // The command outputs are not replies of a model, so they carry none.
+    assert.equal(chat.messages.filter((m) => m.role === 'assistant' && m.model).length, 2);
+  });
+
+  it('Claude: a continued session with no replies yet keeps the model and effort from before', async () => {
+    clearTranscriptCaches();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-settings-chain-'));
+    try {
+      const claudeProjectsDir = path.join(root, 'claude-projects');
+      const cwd = path.join(root, 'repo');
+      const projectDir = path.join(claudeProjectsDir, encodeClaudeProjectDir(cwd));
+      await fs.promises.mkdir(projectDir, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(projectDir, 'chain-a.jsonl'),
+        [
+          user('u1', 'start the migration'),
+          reply('a1', 'claude-opus-5-5', 'Started.', 'max'),
+          JSON.stringify({ type: 'continued-in', sessionId: 'chain-a', continuedInSessionId: 'chain-b' }),
+        ].join('\n') + '\n',
+      );
+      await fs.promises.writeFile(
+        path.join(projectDir, 'chain-b.jsonl'),
+        JSON.stringify({ type: 'file-history-snapshot', snapshot: {} }) + '\n',
+      );
+
+      const chat = await readClaudeTranscript('chain-a', cwd, { claudeProjectsDir });
+      assert.ok(chat);
+      assert.equal(chat.sessionId, 'chain-b');
+      assert.equal(chat.messages.length, 2);
+      assert.deepEqual(chat.settings, { model: 'claude-opus-5-5', effort: 'max' });
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('Codex: turn_context sets each reply; a /model switch shows at once; no effort means the default', () => {
+    const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({ timestamp: ts, type, payload });
+    const userMsg = (text: string) =>
+      line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+    const assistantMsg = (text: string) =>
+      line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+    const applied = (threadSettings: Record<string, unknown>) =>
+      line('event_msg', { type: 'thread_settings_applied', thread_settings: threadSettings });
+    const parse = (lines: string[]) => parseCodexJsonlContent(lines.join('\n'), 'cx-settings', Date.now());
+
+    const lines = [
+      line('turn_context', {
+        cwd: '/w',
+        model: 'gpt-5-codex',
+        effort: 'high',
+        collaboration_mode: { mode: 'default', settings: { model: 'gpt-5-codex', reasoning_effort: 'high' } },
+      }),
+      userMsg('first'),
+      assistantMsg('Reply one.'),
+      // `/model` mid-session: written at once, before the next turn starts.
+      applied({ model: 'gpt-5.1', reasoning_effort: 'low', collaboration_mode: { settings: { model: 'gpt-5.1' } } }),
+    ];
+    assert.deepEqual(parse(lines).settings, { model: 'gpt-5.1', effort: 'low' });
+
+    lines.push(
+      // The effort can also come only from the collaboration mode.
+      line('turn_context', { cwd: '/w', model: 'gpt-5.1', collaboration_mode: { settings: { reasoning_effort: 'medium' } } }),
+      userMsg('second'),
+      assistantMsg('Reply two.'),
+    );
+    const chat = parse(lines);
+    assert.deepEqual(chat.settings, { model: 'gpt-5.1', effort: 'medium' });
+    assert.deepEqual(replyMeta(chat), [
+      { text: 'Reply one.', model: 'gpt-5-codex', effort: 'high' },
+      { text: 'Reply two.', model: 'gpt-5.1', effort: 'medium' },
+    ]);
+
+    // Codex leaves reasoning_effort out for the model's default: don't keep showing "medium".
+    lines.push(applied({ model: 'gpt-5.1-mini', collaboration_mode: { settings: { model: 'gpt-5.1-mini', reasoning_effort: null } } }));
+    assert.deepEqual(parse(lines).settings, { model: 'gpt-5.1-mini' });
+
+    // These lines must survive the fast line skip used for big files.
+    assert.equal(shouldFastSkipCodexJsonlLine(lines[0]), false);
+    assert.equal(shouldFastSkipCodexJsonlLine(lines[3]), false);
+
+    // No turn_context at all: nothing to report.
+    assert.equal(parse([userMsg('hi'), assistantMsg('Hello.')]).settings, undefined);
+  });
+
+  it('Copilot: session, turn, and usage events set the model and effort; a null effort means the default', () => {
+    let seq = 0;
+    const ev = (type: string, data: Record<string, unknown>) =>
+      JSON.stringify({ type, id: `e${++seq}`, timestamp: ts, data });
+    const parse = (lines: string[]) => parseCopilotEventsJsonl(lines.join('\n'), 'cp-settings', Date.now());
+
+    const lines = [
+      ev('session.start', { selectedModel: 'gpt-5', reasoningEffort: 'medium' }),
+      ev('user.message', {
+        content: 'fix the build',
+        responsesReasoning: { model: 'gpt-5', initialEffort: 'medium', effort: 'medium' },
+      }),
+      ev('assistant.message', { messageId: 'm1', content: 'Fixed.', model: 'gpt-5' }),
+      ev('session.usage_record', { usage: { model: 'gpt-5', reasoningEffort: 'medium' } }),
+    ];
+    assert.deepEqual(parse(lines).settings, { model: 'gpt-5', effort: 'medium' });
+
+    lines.push(ev('session.model_change', { previousModel: 'gpt-5', newModel: 'claude-sonnet-4.5', reasoningEffort: 'high' }));
+    assert.deepEqual(parse(lines).settings, { model: 'claude-sonnet-4.5', effort: 'high' });
+
+    // Copilot writes `reasoningEffort: null` when the new model uses its default.
+    lines.push(
+      ev('session.model_change', { previousModel: 'claude-sonnet-4.5', newModel: 'gpt-5.2', reasoningEffort: null }),
+    );
+    assert.deepEqual(parse(lines).settings, { model: 'gpt-5.2' });
+
+    // The next turn says which effort the default really is.
+    lines.push(
+      ev('user.message', {
+        content: 'and the tests',
+        responsesReasoning: { model: 'gpt-5.2', initialEffort: 'low', effort: 'low' },
+      }),
+      ev('assistant.message', { messageId: 'm2', content: 'Tests pass.', model: 'gpt-5.2' }),
+    );
+    const chat = parse(lines);
+    assert.deepEqual(chat.settings, { model: 'gpt-5.2', effort: 'low' });
+    assert.deepEqual(replyMeta(chat), [
+      { text: 'Fixed.', model: 'gpt-5', effort: 'medium' },
+      { text: 'Tests pass.', model: 'gpt-5.2', effort: 'low' },
+    ]);
+
+    // An event with no model in it doesn't wipe what is known.
+    lines.push(ev('session.resume', { reasoningEffort: null }));
+    assert.deepEqual(parse(lines).settings, { model: 'gpt-5.2', effort: 'low' });
   });
 });
 

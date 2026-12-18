@@ -54,7 +54,8 @@ export interface UseHerdrSocketResult {
   refreshSnapshot: () => void;
   sendKeys: (paneId: string, keys: string[]) => Promise<void>;
   sendText: (paneId: string, text: string) => Promise<void>;
-  sendPrompt: (paneId: string, text: string, useAgentPrompt?: boolean) => Promise<void>;
+  /** `onlyWhenReady`: rejects instead of sending when the agent is busy or waits for an answer. */
+  sendPrompt: (paneId: string, text: string, useAgentPrompt?: boolean, onlyWhenReady?: boolean) => Promise<void>;
 }
 
 export function useHerdrSocket(
@@ -555,8 +556,13 @@ export function useHerdrSocket(
   );
 
   const sendPrompt = useCallback(
-    async (paneId: string, text: string, useAgentPrompt?: boolean) => {
+    async (paneId: string, text: string, useAgentPrompt?: boolean, onlyWhenReady?: boolean) => {
       const mid = activeMachineIdRef.current;
+      if (onlyWhenReady) {
+        // Awaited over HTTP, so a refusal (agent busy or waiting for an answer) reaches the caller.
+        await api.sendPrompt(paneId, text, useAgentPrompt, mid, true);
+        return;
+      }
       if (!sendRaw({ type: 'pane_prompt', machineId: mid, paneId, text, useAgentPrompt })) {
         await api.sendPrompt(paneId, text, useAgentPrompt, mid);
       }
