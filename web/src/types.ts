@@ -191,9 +191,18 @@ export interface ChatMessage {
   text: string;
   thinking?: string;
   tools?: ChatToolCall[];
+  /** Model that wrote this reply, as the agent records it. */
   model?: string;
+  /** Reasoning effort / thinking level this reply used, when recorded. */
+  effort?: string;
   timestamp?: string;
   isError?: boolean;
+}
+
+/** The model and reasoning effort the agent is set to use now (absent = unknown). */
+export interface ChatSettings {
+  model?: string;
+  effort?: string;
 }
 
 export interface ChatTranscript {
@@ -202,6 +211,7 @@ export interface ChatTranscript {
   messages: ChatMessage[];
   lastPreview: string;
   updatedAt: number;
+  settings?: ChatSettings;
 }
 
 export interface FolderEntry {

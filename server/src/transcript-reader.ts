@@ -20,9 +20,22 @@ export interface ChatMessage {
   text: string;
   thinking?: string;
   tools?: ChatToolCall[];
+  /** Model that wrote this reply, as the agent records it (e.g. "gpt-6.2-sol"). */
   model?: string;
+  /** Reasoning effort / thinking level this reply used, when recorded (e.g. "high"). */
+  effort?: string;
   timestamp?: string;
   isError?: boolean;
+}
+
+/**
+ * What the agent is set to use now, read from its transcript: the latest model and reasoning
+ * effort in effect (a model/effort switch counts even before the next reply). Absent fields are
+ * unknown, never guessed.
+ */
+export interface ChatSettings {
+  model?: string;
+  effort?: string;
 }
 
 export interface ChatTranscript {
@@ -31,6 +44,7 @@ export interface ChatTranscript {
   messages: ChatMessage[];
   lastPreview: string;
   updatedAt: number;
+  settings?: ChatSettings;
 }
 
 export interface TranscriptAdapter {
