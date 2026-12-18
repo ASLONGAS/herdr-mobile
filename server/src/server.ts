@@ -36,6 +36,7 @@ import {
 import {
   isCodexSessionPickerScreen,
   isFreshCodexScreen,
+  normalizeFsPath,
   readPaneTranscript,
   readRemotePaneTranscript,
   type ChatTranscript,
@@ -750,6 +751,25 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     return chat;
   }
 
+  /**
+   * Whether another pane of the same agent runs in this pane's folder. Then "the newest session in
+   * this folder" may well be the other pane's, so the readers may only pick a session the screen
+   * itself shows.
+   */
+  function sharesCwdWithSameAgentPane(machineId: string, pane: HerdrPane): boolean {
+    const agent = paneAgentName(pane);
+    const cwd = pane.cwd ? normalizeFsPath(pane.cwd) : '';
+    if (!agent || !cwd) return false;
+    const paneId = pane.pane_id ?? pane.id;
+    return (getMachineState(machineId).cachedSnapshot?.panes ?? []).some(
+      (other) =>
+        (other.pane_id ?? other.id) !== paneId &&
+        paneAgentName(other) === agent &&
+        Boolean(other.cwd) &&
+        normalizeFsPath(other.cwd ?? '') === cwd,
+    );
+  }
+
   async function readTranscriptForMachine(
     machine: MachineEntry,
     pane: HerdrPane | undefined,
@@ -760,6 +780,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const opts: TranscriptReaderOptions = {
         ...transcriptReaderOptions,
         ...(visibleText !== undefined ? { visibleText } : {}),
+        ...(sharesCwdWithSameAgentPane(machine.id, pane) ? { sharedCwd: true } : {}),
       };
       const chat = await readPaneTranscript(pane, opts);
       return visibleText === undefined ? chat : reconcileCodexPaneChat(machine.id, pane, visibleText, chat);

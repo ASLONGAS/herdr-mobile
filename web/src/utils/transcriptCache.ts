@@ -244,6 +244,22 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', flushCachedTranscripts);
 }
 
+/** Forgets one session's saved copy (the live view says it has no conversation now). */
+export function forgetCachedTranscript(key: string): void {
+  const timer = pendingWrites.get(key);
+  if (timer !== undefined) window.clearTimeout(timer);
+  pendingWrites.delete(key);
+  memory.delete(key);
+  void openDb().then((db) => {
+    if (!db) return;
+    try {
+      db.transaction(STORE, 'readwrite').objectStore(STORE).delete(key);
+    } catch {
+      // Nothing more to do
+    }
+  });
+}
+
 /** Forgets every saved transcript (used when the session is signed out). */
 export async function clearCachedTranscripts(): Promise<void> {
   generation += 1;

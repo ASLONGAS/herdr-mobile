@@ -47,6 +47,11 @@ export interface TranscriptReaderOptions {
   piSessionsDir?: string;
   opencodeDbPath?: string;
   visibleText?: string;
+  /**
+   * Another pane of the same agent runs in this folder: the newest session there is as likely to
+   * be the other pane's, so only a screen match may pick one.
+   */
+  sharedCwd?: boolean;
 }
 
 const MAX_MESSAGES = 80;
@@ -400,6 +405,7 @@ export function clearTranscriptCaches(): void {
   claudePathCache.clear();
   codexPathCache.clear();
   codexWalkMissCache.clear();
+  codexPaneScreenMatches.clear();
   transcriptCache.clear();
   incrementalTranscriptCache.clear();
   fileTitleCache.clear();
@@ -560,6 +566,64 @@ const CODEX_PLACEHOLDER_PROMPT_RE =
   /^(?:Ask Codex to do anything|Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Run \/review on my current changes|Use \/skills to list available skills)$/i;
 const CODEX_STARTUP_CHROME_RE =
   /^(?:model:\s|directory:\s|update available\b|see full release notes\b|run\s+(?:powershell|npm|brew|bun|pnpm|yarn)\b|to get started\b|you are using openai codex\b|⚠|\/[a-z][\w-]*\s+[-–—]\s)/i;
+/** Settings lines of the welcome banner (0.178 prints `permissions: YOLO mode` under it). */
+const CODEX_BANNER_DETAIL_RE = /^(?:model|directory|permissions|approvals?|sandbox|account):\s/i;
+
+/**
+ * A line that is nothing but a filesystem path (Codex 0.17x prints the working folder bare in its
+ * welcome banner, where it used to say "directory: …").
+ */
+function isPathOnlyLine(line: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$)|\/)[^<>"|?*\r\n]*$/.test(line.trim());
+}
+
+/** A line inside a box drawn by a TUI, without the box edges. */
+function stripBoxEdges(rawLine: string): string {
+  return rawLine
+    .replace(/^\s*[│┃║]\s?/, '')
+    .replace(/\s?[│┃║]\s*$/, '')
+    .trim();
+}
+
+/**
+ * For each line of a Codex screen, whether it is Codex's own chrome, the same on every screen
+ * whatever the conversation: box borders and dividers, the banner, the update notice
+ * (✨ Update available…, the update command), the status bar and the footer. A bare path, a
+ * settings line (permissions: …) or a lone link counts only where Codex prints them: right under
+ * the `>_ OpenAI Codex` banner line, or inside a drawn box. Elsewhere such a line is output
+ * (tsc errors, YAML, a printed path) and a conversation.
+ */
+function codexChromeMask(lines: string[]): boolean[] {
+  let inBox = false;
+  let inBanner = false;
+  return lines.map((raw) => {
+    const edge = raw.trim();
+    const boxed = inBox || /^[│┃║]/.test(edge);
+    if (edge.startsWith('╭')) inBox = true;
+    if (edge.startsWith('╰')) inBox = false;
+    const line = stripBoxEdges(raw);
+    if (!line) {
+      inBanner = false;
+      return false;
+    }
+    if (CODEX_DIVIDER_RE.test(line)) return true;
+    if (CODEX_BANNER_RE.test(line)) {
+      inBanner = true;
+      return true;
+    }
+    if (isPathOnlyLine(line) || CODEX_BANNER_DETAIL_RE.test(line) || /^https?:\/\/\S+$/i.test(line)) {
+      return inBanner || boxed;
+    }
+    inBanner = false;
+    const unbulleted = line.replace(/^[^\p{L}\p{N}/\\~$]+/u, '');
+    return (
+      CODEX_STARTUP_CHROME_RE.test(line) ||
+      CODEX_STARTUP_CHROME_RE.test(unbulleted) ||
+      CODEX_FOOTER_RE.test(line) ||
+      (line.includes('·') && Boolean(extractCodexStatusBarCwd(line)))
+    );
+  });
+}
 const CODEX_FOOTER_RE = /\d+%\s+(?:context\s+)?left\b|\?\s+for shortcuts\b|\bfor agents\b/i;
 const CODEX_DIVIDER_RE = /^[\s─━═╭╮╰╯┌┐└┘│┃║]+$/;
 
@@ -573,17 +637,17 @@ export function isFreshCodexScreen(visibleText?: string): boolean {
   let hasContent = false;
   let hasStartupEvidence = false;
   let inTip = false;
-  for (const rawLine of visibleText.split(/\r?\n/)) {
-    const line = rawLine
-      .replace(/^\s*[│┃║]\s?/, '')
-      .replace(/\s?[│┃║]\s*$/, '')
-      .trim();
+  const lines = visibleText.split(/\r?\n/);
+  const chrome = codexChromeMask(lines);
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const line = stripBoxEdges(rawLine);
     if (!line) {
       inTip = false;
       continue;
     }
     hasContent = true;
-    if (CODEX_DIVIDER_RE.test(line)) continue;
+    // Before the prompt check: the banner ">_ OpenAI Codex" starts like a prompt.
     if (CODEX_BANNER_RE.test(line)) {
       hasStartupEvidence = true;
       continue;
@@ -604,10 +668,7 @@ export function isFreshCodexScreen(visibleText?: string): boolean {
     }
     if (inTip && /^\s{2,}\S/.test(rawLine)) continue;
     inTip = false;
-    const chrome = line.replace(/^[•●]\s+/, '');
-    if (CODEX_STARTUP_CHROME_RE.test(chrome)) continue;
-    if (CODEX_FOOTER_RE.test(line)) continue;
-    if (line.includes('·') && extractCodexStatusBarCwd(line)) continue;
+    if (chrome[i]) continue;
     return false;
   }
   // A blank viewport (Codex still booting) has nothing to attach a chat to.
@@ -3091,14 +3152,38 @@ export function extractCodexStatusBarCwd(visibleText?: string): string | null {
   return null;
 }
 
+/**
+ * The visible screen without the agent chrome that repeats paths and settings on every screen
+ * (banner, bare working-folder line, status bar, footer). A path in some command's output must
+ * not "match" a screen just because the banner shows the same folder.
+ */
+function stripVisibleChrome(visibleText: string): string {
+  const lines = visibleText.split(/\r?\n/);
+  const chrome = codexChromeMask(lines);
+  return lines
+    .filter((raw, i) => {
+      if (chrome[i]) return false;
+      // The empty composer's rotating suggestion ("› Explain this codebase") is nobody's prompt.
+      const prompt = /^\s*[›❯>]\s*(.*)$/.exec(stripBoxEdges(raw));
+      return !(prompt && CODEX_PLACEHOLDER_PROMPT_RE.test(prompt[1].trim()));
+    })
+    .join('\n');
+}
+
+/** Enough letters or digits to be evidence; a run of `────` or `***` matches every box and rule. */
+function hasEnoughWords(text: string, min = 8): boolean {
+  return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= min;
+}
+
 function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: string): boolean {
   if (!visibleText || transcript.messages.length === 0) return false;
-  const normVisible = normalizeVisibleMatchText(visibleText);
+  const normVisible = normalizeVisibleMatchText(stripVisibleChrome(visibleText));
   const promptLines = visibleText
     .split(/\r?\n/)
     .map((l) => {
       const m = /^\s*[›❯>]\s+(.+)$/.exec(l);
-      return m ? normalizeVisibleMatchText(m[1]) : null;
+      // The empty composer's rotating placeholder is not something anyone typed.
+      return m && !CODEX_PLACEHOLDER_PROMPT_RE.test(m[1].trim()) ? normalizeVisibleMatchText(m[1]) : null;
     })
     .filter((x): x is string => Boolean(x));
 
@@ -3114,7 +3199,7 @@ function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: s
           .slice(0, 4);
         for (const line of textLines) {
           const snippet = line.slice(0, 60);
-          if (snippet.length >= 8 && normVisible.includes(snippet)) {
+          if (snippet.length >= 8 && hasEnoughWords(snippet, 6) && normVisible.includes(snippet)) {
             return true;
           }
           if (
@@ -3131,14 +3216,14 @@ function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: s
       } else {
         const cleaned = normalizeVisibleMatchText(stripMarkdownForPreview(msg.text));
         const headSnippet = cleaned.slice(0, 60);
-        if (headSnippet.length >= 8 && normVisible.includes(headSnippet)) {
+        if (headSnippet.length >= 8 && hasEnoughWords(headSnippet) && normVisible.includes(headSnippet)) {
           return true;
         }
         // Also check individual paragraphs/lines in case the top of a long reply scrolled off-screen
         const msgLines = msg.text
           .split(/\r?\n/)
           .map((l) => normalizeVisibleMatchText(stripMarkdownForPreview(l)))
-          .filter((l) => l.length >= 10)
+          .filter((l) => l.length >= 10 && hasEnoughWords(l))
           .slice(0, 5);
         for (const ml of msgLines) {
           if (normVisible.includes(ml.slice(0, 50))) {
@@ -3156,7 +3241,12 @@ function transcriptMatchesVisibleText(transcript: ChatTranscript, visibleText: s
         const outLines = output
           .split(/\r?\n/)
           .map((l) => normalizeVisibleMatchText(l))
-          .filter((l) => l.length >= 14 && !/^(?:exit code|process exited|command exited|\{|\}|\[|\])$/i.test(l))
+          .filter(
+            (l) =>
+              l.length >= 14 &&
+              hasEnoughWords(l) &&
+              !/^(?:exit code|process exited|command exited|\{|\}|\[|\])$/i.test(l),
+          )
           .slice(0, 3);
         for (const ol of outLines) {
           if (normVisible.includes(ol.slice(0, 55))) {
@@ -3375,6 +3465,20 @@ export async function findCodexSessionFileByCwd(
   visibleText?: string,
   opts?: { requireVisibleMatch?: boolean },
 ): Promise<string | null> {
+  return (await locateCodexSessionByCwd(cwd, codexSessionsDir, visibleText, opts))?.path ?? null;
+}
+
+/**
+ * The Codex session a pane without a session id most likely shows, and whether the screen itself
+ * shows it (`screen`) or it is only the folder's most recent session (a guess).
+ */
+async function locateCodexSessionByCwd(
+  cwd: string,
+  codexSessionsDir: string,
+  visibleText?: string,
+  opts?: { requireVisibleMatch?: boolean },
+): Promise<{ path: string; screen: boolean } | null> {
+  const screenMatch = (p: string | null) => (p ? { path: p, screen: true } : null);
   const targetCwd = normalizeFsPath(cwd);
   const statusBarCwdRaw = extractCodexStatusBarCwd(visibleText);
   const statusBarCwd = statusBarCwdRaw ? normalizeFsPath(statusBarCwdRaw) : '';
@@ -3444,21 +3548,21 @@ export async function findCodexSessionFileByCwd(
         statusBarMatching,
         MAX_CODEX_CWD_VISIBLE_MATCH_CANDIDATES,
       );
-      if (hit) return hit;
+      if (hit) return screenMatch(hit);
     }
     if (paneCwdMatching.length > 0 && targetCwd !== statusBarCwd) {
       const hit = await matchVisibleFromList(
         paneCwdMatching,
         MAX_CODEX_CWD_VISIBLE_MATCH_CANDIDATES,
       );
-      if (hit) return hit;
+      if (hit) return screenMatch(hit);
     }
     // Tier 2: Cross-CWD `/resume` match across the most recently updated Codex sessions globally
     const globalHit = await matchVisibleFromList(
       collected,
       MAX_CODEX_GLOBAL_VISIBLE_MATCH_CANDIDATES,
     );
-    if (globalHit) return globalHit;
+    if (globalHit) return screenMatch(globalHit);
   }
 
   if (opts?.requireVisibleMatch) {
@@ -3476,7 +3580,7 @@ export async function findCodexSessionFileByCwd(
         path.basename(newestStatusBar.fullPath, '.jsonl'),
       );
       if (transcript && transcript.messages.length >= 1) {
-        return newestStatusBar.fullPath;
+        return { path: newestStatusBar.fullPath, screen: false };
       }
     }
     return null;
@@ -3489,7 +3593,7 @@ export async function findCodexSessionFileByCwd(
       path.basename(newest.fullPath, '.jsonl'),
     );
     if (transcript && transcript.messages.length >= 1) {
-      return newest.fullPath;
+      return { path: newest.fullPath, screen: false };
     }
   }
 
@@ -3514,14 +3618,77 @@ export async function readCodexTranscript(
   return readOrParseCodexFile(filePath, sessionId);
 }
 
+/**
+ * The session file a pane's screen last matched, per pane and folder: a screen that shows nothing
+ * matchable for a moment (a long diff, live command output) keeps its chat instead of falling to
+ * a guess or to terminal text.
+ */
+const codexPaneScreenMatches = new Map<string, { cwd: string; path: string }>();
+const MAX_CODEX_PANE_SCREEN_MATCHES = 200;
+
+function codexSessionsDirOf(opts?: TranscriptReaderOptions): string {
+  return opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+}
+
+/** Per live pane: a new process or terminal in the same pane id starts over. */
+function codexPaneMatchKey(opts: TranscriptReaderOptions | undefined, pane?: HerdrPane): string | null {
+  const paneId = pane?.pane_id ?? pane?.id;
+  if (!pane || !paneId) return null;
+  const terminal =
+    typeof pane.terminal_id === 'string' || typeof pane.terminal_id === 'number' ? String(pane.terminal_id) : '';
+  return [codexSessionsDirOf(opts), paneId, String(pane.pid ?? ''), terminal].join('\0');
+}
+
+/** The pane shows a new session now: forget the session its screen matched before. */
+function forgetCodexPaneScreenMatch(opts: TranscriptReaderOptions | undefined, pane?: HerdrPane): void {
+  const key = codexPaneMatchKey(opts, pane);
+  if (key) codexPaneScreenMatches.delete(key);
+}
+
 export async function readCodexTranscriptByCwd(
   cwd: string,
   opts?: TranscriptReaderOptions,
+  pane?: HerdrPane,
 ): Promise<ChatTranscript | null> {
-  const codexSessionsDir =
-    opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+  const codexSessionsDir = codexSessionsDirOf(opts);
+  const visibleText = opts?.visibleText;
+  const stickyKey = codexPaneMatchKey(opts, pane);
+  const folder = normalizeFsPath(cwd);
 
-  const filePath = await findCodexSessionFileByCwd(cwd, codexSessionsDir, opts?.visibleText);
+  // A new session's welcome screen: whatever this pane showed before is over.
+  if (visibleText?.trim() && isFreshCodexScreen(visibleText)) {
+    forgetCodexPaneScreenMatch(opts, pane);
+    return null;
+  }
+  // A /resume or /fork picker lists other sessions: it says nothing about this pane's session
+  // (the server keeps showing the pane's previous chat meanwhile), so neither answer nor forget.
+  if (isCodexSessionPickerScreen(visibleText)) return null;
+
+  const found = await locateCodexSessionByCwd(cwd, codexSessionsDir, visibleText, {
+    requireVisibleMatch: opts?.sharedCwd === true,
+  });
+  let filePath: string | null = null;
+  if (found?.screen) {
+    filePath = found.path;
+    if (stickyKey) {
+      codexPaneScreenMatches.delete(stickyKey);
+      codexPaneScreenMatches.set(stickyKey, { cwd: folder, path: found.path });
+      while (codexPaneScreenMatches.size > MAX_CODEX_PANE_SCREEN_MATCHES) {
+        const oldest = codexPaneScreenMatches.keys().next().value;
+        if (oldest === undefined) break;
+        codexPaneScreenMatches.delete(oldest);
+      }
+    }
+  } else {
+    // Nothing on screen names a session right now: this pane's own last match (in this same
+    // folder) beats a guess.
+    const remembered = stickyKey ? codexPaneScreenMatches.get(stickyKey) : undefined;
+    if (remembered && remembered.cwd === folder && (await fileExists(remembered.path))) {
+      filePath = remembered.path;
+    } else {
+      filePath = found?.path ?? null;
+    }
+  }
   if (!filePath) return null;
 
   return readOrParseCodexFile(filePath, path.basename(filePath, '.jsonl'));
@@ -4924,7 +5091,10 @@ const transcriptAdapters: TranscriptAdapter[] = [
       const value = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
       // A positively identified welcome banner means a new conversation, even when Herdr still
       // reports the previous session's metadata.
-      if (opts?.visibleText?.trim() && isFreshCodexScreen(opts.visibleText)) return null;
+      if (opts?.visibleText?.trim() && isFreshCodexScreen(opts.visibleText)) {
+        forgetCodexPaneScreenMatch(opts, pane);
+        return null;
+      }
       if (value) {
         const bySession = await readCodexTranscript(value, agentSession?.kind, opts);
         // If the user ran `/resume` inside Codex, Herdr's cached `agent_session` may still point
@@ -4955,7 +5125,7 @@ const transcriptAdapters: TranscriptAdapter[] = [
         if (bySession) return bySession;
       }
       if (pane.cwd || (opts?.visibleText && opts.visibleText.trim())) {
-        return readCodexTranscriptByCwd(pane.cwd ?? '', opts);
+        return readCodexTranscriptByCwd(pane.cwd ?? '', opts, pane);
       }
       return null;
     },
@@ -5022,14 +5192,10 @@ export function hasTranscriptAdapterFor(agentName: string): boolean {
   return transcriptAdapters.some((a) => a.match(normalized));
 }
 
-export async function readPaneTranscript(
-  pane: HerdrPane | undefined,
-  opts?: TranscriptReaderOptions,
-): Promise<ChatTranscript | null> {
-  if (!pane) return null;
+/** The agent a pane runs, as the transcript readers see it (lowercase; '' when unknown). */
+export function paneAgentName(pane: HerdrPane): string {
   const agentSession = pane.agent_session;
-
-  let agentName = (
+  return (
     (typeof agentSession?.agent === 'string' && agentSession.agent) ||
     (typeof pane.agent === 'string' && pane.agent) ||
     (typeof pane.display_agent === 'string' && pane.display_agent) ||
@@ -5037,6 +5203,15 @@ export async function readPaneTranscript(
   )
     .trim()
     .toLowerCase();
+}
+
+export async function readPaneTranscript(
+  pane: HerdrPane | undefined,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  if (!pane) return null;
+
+  let agentName = paneAgentName(pane);
 
   if (!agentName) {
     const title = (

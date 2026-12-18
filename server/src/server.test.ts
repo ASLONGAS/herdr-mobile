@@ -44,6 +44,7 @@ import {
   clearTranscriptCaches,
   codexDayFoldersForThreadId,
   encodeClaudeProjectDir,
+  findCodexSessionFileByCwd,
   encodePiSessionDir,
   extractCodexStatusBarCwd,
   hasTranscriptAdapterFor,
@@ -64,6 +65,7 @@ import {
   registerTranscriptAdapter,
   shouldFastSkipCodexJsonlLine,
   unregisterTranscriptAdapter,
+  type ChatTranscript,
 } from './transcript-reader.js';
 import {
   TunnelManager,
@@ -3349,6 +3351,233 @@ describe('Codex paginated history: item rows, line skipping, and UUIDv7 lookup',
         .padStart(12, '0')
         .slice(8, 12)}-7abc-8def-0123456789ac`;
       assert.equal(await readCodexTranscript(fresh, 'id', { codexSessionsDir: root }), null);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe('Codex new sessions never show another session’s chat', () => {
+  const ts = '2026-12-18T09:00:00Z';
+  const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({ timestamp: ts, type, payload });
+  // Codex 0.178 welcome screen as it really prints (no box): the working folder bare, then a
+  // permissions line, the empty composer and the footer.
+  const freshScreen = (cwd: string) =>
+    [
+      '  >_ OpenAI Codex (v0.178.0)',
+      `     ${cwd}`,
+      '  permissions: YOLO mode',
+      '› Ask Codex to do anything',
+      `  GPT-6.3-Astra high · ${cwd}`,
+      '  ← for agents · ? for shortcuts                ⚠ 2 warnings · f2 to view',
+    ].join('\n');
+  // The older boxed banner.
+  const boxedFreshScreen = (cwd: string) =>
+    [
+      '╭──────────────────────────────────────────────╮',
+      '│ >_ OpenAI Codex (v0.170.0)                   │',
+      '│                                              │',
+      '│ model:     gpt-6.2-sol high                  │',
+      `│ directory: ${cwd}                    │`,
+      '╰──────────────────────────────────────────────╯',
+      '› Explain this codebase',
+      '  ? for shortcuts',
+    ].join('\n');
+
+  async function writeRollout(dir: string, name: string, cwd: string, lines: string[]): Promise<void> {
+    const day = path.join(dir, '2026', '12', '18');
+    await fs.promises.mkdir(day, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(day, name),
+      [line('session_meta', { id: name, cwd }), ...lines].join('\n') + '\n',
+    );
+  }
+
+  const updateBox = [
+    '╭──────────────────────────────────────────────────────────────╮',
+    '│ ✨ Update available! 0.178.0 -> 0.179.0                       │',
+    "│ Run powershell -ExecutionPolicy Bypass -c 'irm https://example.test/install.ps1 | iex' to update. │",
+    '│                                                              │',
+    '│ See full release notes:                                      │',
+    '│ https://github.com/openai/codex/releases/latest              │',
+    '╰──────────────────────────────────────────────────────────────╯',
+  ].join('\n');
+
+  it('recognizes the Codex 0.178 welcome banner as a new session', () => {
+    assert.equal(isFreshCodexScreen(freshScreen('Q:\\src\\demo-repo')), true);
+    assert.equal(isFreshCodexScreen(freshScreen('/home/dev/demo-repo')), true);
+    assert.equal(isFreshCodexScreen(`${updateBox}\n${freshScreen('Q:\\src\\demo-repo')}`), true, 'with the update notice');
+    assert.equal(isFreshCodexScreen(boxedFreshScreen('Q:\\src\\demo-repo')), true, 'the older boxed banner');
+    assert.equal(
+      isFreshCodexScreen(`${freshScreen('Q:\\src\\demo-repo')}\n• Ran npm test\n  └ 3 passing`),
+      false,
+      'a conversation line means it is not a new session',
+    );
+  });
+
+  it('does not take output made of paths or settings-like lines for a new session', () => {
+    const tail = '› Ask Codex to do anything\n  ? for shortcuts';
+    const tscOutput = [
+      '/work/repo/src/a.ts:12:5 - error TS2322: Type string is not assignable',
+      '/work/repo/src/b.ts:3:1',
+    ].join('\n');
+    assert.equal(isFreshCodexScreen(`${tscOutput}\n${tail}`), false);
+    assert.equal(isFreshCodexScreen(`/srv/app/config.toml\naccount: prod-east\nsandbox: off\n${tail}`), false);
+  });
+
+  it('ignores the composer’s rotating suggestion when matching a screen', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-placeholder-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      const prompt = (text: string) =>
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+      await writeRollout(root, 'rollout-2026-12-18T09-00-00-mine.jsonl', cwd, [prompt('fix the login bug')]);
+      // The other pane's session, written later, whose prompt is one of the suggestions.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await writeRollout(root, 'rollout-2026-12-18T09-05-00-other.jsonl', cwd, [prompt('Explain this codebase')]);
+      const screen = [
+        freshScreen(cwd).split('\n').slice(0, 3).join('\n'),
+        '› fix the login bug',
+        '• Working (3s • esc to interrupt)',
+        '› Explain this codebase',
+        '  ? for shortcuts',
+      ].join('\n');
+      const picked = await findCodexSessionFileByCwd(cwd, root, screen, { requireVisibleMatch: true });
+      assert.match(picked ?? '', /-mine\.jsonl$/);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('does not match a screen by a path that only the banner and some command output share', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-chrome-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      await writeRollout(root, 'rollout-2026-12-18T09-00-00-older.jsonl', cwd, [
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'where am i' }] }),
+        line('response_item', { type: 'custom_tool_call', call_id: 'c-1', name: 'exec', input: 'text(await tools.exec_command({cmd: "Get-Location"}));' }),
+        line('event_msg', {
+          type: 'item_completed',
+          item: { type: 'CommandExecution', id: 'x-1', command: ['pwsh.exe', '-Command', 'Get-Location'], status: 'completed', aggregated_output: cwd, exit_code: 0 },
+        }),
+      ]);
+      // Not a fresh screen (it has a conversation line), and nothing of the old chat is on it.
+      const screen = `${freshScreen(cwd)}\n• Ran cargo build`;
+      const picked = await findCodexSessionFileByCwd(cwd, root, screen, { requireVisibleMatch: true });
+      assert.equal(picked, null);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('keeps a pane’s screen-matched session while its screen shows nothing matchable', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-sticky-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = path.join(root, 'repo');
+      const codexSessionsDir = path.join(root, 'sessions');
+      await writeRollout(codexSessionsDir, 'rollout-2026-12-18T09-00-00-mine.jsonl', cwd, [
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STICKY_PROMPT_TEXT' }] }),
+      ]);
+      const pane = { pane_id: 'p-sticky', agent: 'codex', cwd } as unknown as Parameters<typeof readPaneTranscript>[0];
+      const read = (visibleText: string) =>
+        readPaneTranscript(pane, { codexSessionsDir, visibleText, sharedCwd: true });
+
+      assert.equal((await read('› STICKY_PROMPT_TEXT\n• Ran npm test'))?.messages[0]?.text, 'STICKY_PROMPT_TEXT');
+      const diff = Array.from({ length: 20 }, (_, i) => `+ const value${i} = compute(${i});`).join('\n');
+      assert.equal((await read(diff))?.messages[0]?.text, 'STICKY_PROMPT_TEXT', 'kept through a screen of diff');
+      assert.equal(await read(freshScreen(cwd)), null, 'a new session clears it');
+      assert.equal(await read(diff), null, 'and it is not brought back');
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('does not match a screen by box borders or the update notice', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-border-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      await writeRollout(root, 'rollout-2026-12-17T18-10-41-older.jsonl', cwd, [
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'how do I update codex' }] }),
+        line('response_item', {
+          type: 'message',
+          role: 'assistant',
+          content: [
+            {
+              type: 'output_text',
+              text: '──────────────────────────────\nSee full release notes:\nhttps://github.com/openai/codex/releases/latest',
+            },
+          ],
+        }),
+      ]);
+      // A conversation line keeps it from being a fresh screen; the rest is chrome shared by every screen.
+      const screen = `${updateBox}\n${freshScreen(cwd)}\n• Ran cargo build`;
+      assert.equal(await findCodexSessionFileByCwd(cwd, root, screen, { requireVisibleMatch: true }), null);
+      assert.equal(await findCodexSessionFileByCwd(cwd, root, updateBox.split('\n')[0], { requireVisibleMatch: true }), null);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('never gives one folder’s newest session to a pane that shares the folder with another unlinked pane', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-shared-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = path.join(root, 'repo');
+      const codexSessionsDir = path.join(root, 'sessions');
+      await writeRollout(codexSessionsDir, 'rollout-2026-12-18T09-00-00-older.jsonl', cwd, [
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'OLDER_SESSION_PROMPT' }] }),
+        line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'older answer' }] }),
+      ]);
+
+      const mock = new MockHerdrClient();
+      const codexPane = (id: string) => ({ id, workspace_id: 'ws-1', tab_id: 'tab-1', title: 'Codex', agent: 'codex', cwd });
+      mock.snapshot.panes = [codexPane('pane-new'), codexPane('pane-busy')];
+      mock.snapshot.agents = [];
+      // A new session, and a session whose screen shows nothing of the folder's older chat.
+      mock.paneContent['pane-new'] = { ansi: freshScreen(cwd), clean: freshScreen(cwd) };
+      const busy = '• Ran cargo build\n  └ Finished dev profile\n› ';
+      mock.paneContent['pane-busy'] = { ansi: busy, clean: busy };
+
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        transcriptReaderOptions: { codexSessionsDir },
+      });
+      const { port } = await app.start();
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const chatOf = async (paneId: string) =>
+        ((await (await fetch(`${baseUrl}/api/pane/${paneId}/messages`)).json()) as { chat: ChatTranscript | null }).chat;
+      try {
+        await fetch(`${baseUrl}/api/snapshot`);
+        assert.equal(await chatOf('pane-new'), null, 'a new session shows no chat');
+        assert.equal(await chatOf('pane-busy'), null, 'two unlinked panes in one folder: no guessing');
+
+        // A pane that knows its session still shares the folder: its session is no guess for others.
+        mock.snapshot.panes = [
+          { ...codexPane('pane-linked'), agent_session: { agent: 'codex', kind: 'id', source: 'herdr', value: 'not-on-disk' } },
+          codexPane('pane-busy'),
+        ];
+        await fetch(`${baseUrl}/api/snapshot`);
+        assert.equal(await chatOf('pane-busy'), null, 'a linked pane in the folder also rules out guessing');
+
+        // With only one Codex pane in the folder, its newest session is still the best guess.
+        mock.snapshot.panes = [codexPane('pane-busy')];
+        await fetch(`${baseUrl}/api/snapshot`);
+        const alone = await chatOf('pane-busy');
+        assert.equal(alone?.messages[0]?.text, 'OLDER_SESSION_PROMPT');
+      } finally {
+        await app.close();
+      }
     } finally {
       clearTranscriptCaches();
       await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});

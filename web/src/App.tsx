@@ -42,6 +42,7 @@ import {
 import {
   cachedTranscriptFits,
   clearCachedTranscripts,
+  forgetCachedTranscript,
   loadCachedTranscript,
   peekCachedTranscript,
   saveCachedTranscript,
@@ -494,14 +495,19 @@ export function App() {
   }, [activeCacheKey, hasLiveOutput]);
 
   useEffect(() => {
-    if (activeCacheKey && activeChat) {
+    if (!activeCacheKey) return;
+    if (activeChat) {
       saveCachedTranscript(activeCacheKey, activeChat, {
         agent: activeRefAgent,
         cwd: activeRefCwd,
         session: activeRefSession,
       });
+    } else if (hasLiveOutput) {
+      // The live view says this pane shows no conversation now (e.g. a brand-new session):
+      // a saved copy would be an older conversation, so it must not flash up next time.
+      forgetCachedTranscript(activeCacheKey);
     }
-  }, [activeCacheKey, activeChat, activeRefAgent, activeRefCwd, activeRefSession]);
+  }, [activeCacheKey, activeChat, hasLiveOutput, activeRefAgent, activeRefCwd, activeRefSession]);
 
   // A finger resting on a session card fetches its transcript before the tap opens it.
   const prefetchRef = useRef({ inFlight: 0, lastAt: new Map<string, number>() });
