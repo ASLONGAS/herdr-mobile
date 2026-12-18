@@ -1577,6 +1577,27 @@ async function runSuite5(browser) {
       '',
       'Keep $PATH and $100 untouched as literal text, and render inline multi-backtick `` ```bash `` cleanly.',
       '',
+      '```mermaid',
+      'flowchart LR',
+      '  Phone[Phone app] --> Relay[Relay server]',
+      '  Relay --> Agent{Coding agent}',
+      '  Agent --> Hostile["<span onclick=window.__mermaidXss=1>Hostile label</span>"]',
+      '```',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '  Broken -->',
+      '```',
+      '',
+      '```mermaid',
+      '---',
+      'config:',
+      '  layout: elk',
+      '---',
+      'flowchart LR',
+      '  ElkA --> ElkB',
+      '```',
+      '',
       `Saved architecture diagram to ${pngName}.`,
     ].join('\n');
 
@@ -1627,10 +1648,35 @@ async function runSuite5(browser) {
 
     ctx = await createTrackedContext(browser, { viewport: MOBILE_VIEWPORT });
     const page = await ctx.newPage();
+    // Like Safari (iOS), which has no scroll anchoring: content growing above the fold is not compensated.
+    await page.addInitScript(() => {
+      document.addEventListener('DOMContentLoaded', () => {
+        const style = document.createElement('style');
+        style.textContent = '* { overflow-anchor: none !important; }';
+        document.head.appendChild(style);
+      });
+    });
     await page.goto(`${srv.baseUrl}/?machine=local&pane=p-md`, { waitUntil: 'networkidle' });
 
     const md = page.locator('main .md-content');
     await md.waitFor({ state: 'visible' });
+
+    // 0. Diagrams draw after the text arrived (changing its height): a chat pinned to the bottom stays there.
+    await waitFor(async () => (await md.getByText('Drawing…').count()) === 0, {
+      timeout: 20000,
+      label: 'mermaid blocks settled',
+    });
+    await waitFor(
+      () =>
+        page.evaluate(() => {
+          let el = document.querySelector('main .md-content');
+          while (el && !(el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto')) {
+            el = el.parentElement;
+          }
+          return Boolean(el) && el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+        }),
+      { timeout: 5000, label: 'chat still at the bottom after its diagrams drew' },
+    );
 
     // 1. Nested bash code block inside <ol><li> with 110+ char command
     const nestedBash = md.locator('ol li pre code.language-bash');
@@ -1708,6 +1754,36 @@ async function runSuite5(browser) {
 
     await page.locator('button[aria-label="Close lightbox"]').click();
     await lightbox.waitFor({ state: 'hidden' });
+
+    // 12. Mermaid: diagrams are drawn (Mermaid loads on demand) with the code a tap away, and their labels are
+    //     inert; a block with a syntax error stays code, and one asking for the ELK layout (not shipped) is
+    //     drawn with the default layout.
+    const diagrams = md.getByTestId('mermaid-diagram');
+    const diagram = diagrams.filter({ hasText: 'Relay server' });
+    await diagram.waitFor({ state: 'visible', timeout: 20000 });
+    await waitFor(async () => (await md.getByText('Drawing…').count()) === 0, {
+      timeout: 20000,
+      label: 'every mermaid block drawn or settled as code',
+    });
+    assert.equal(await diagrams.count(), 2, 'The two valid mermaid blocks become diagrams');
+    await diagrams.filter({ hasText: 'ElkA' }).waitFor({ state: 'visible' });
+    assert.equal(await diagram.locator('[onclick]').count(), 0, 'No event handler survives in a label');
+    await diagram.getByText('Hostile label').first().click();
+    assert.equal(await page.evaluate(() => window.__mermaidXss), undefined, 'A label never runs script');
+    await md.locator('pre code.language-mermaid', { hasText: 'Broken -->' }).waitFor({ state: 'visible' });
+
+    await diagram.getByRole('button', { name: 'Code' }).click();
+    await md.locator('pre code.language-mermaid', { hasText: 'Relay[Relay server]' }).waitFor({ state: 'visible' });
+    assert.equal(await diagram.count(), 0, 'Code view replaces the diagram');
+    await md.getByRole('button', { name: 'Diagram' }).click();
+    await diagram.waitFor({ state: 'visible' });
+
+    await diagram.getByRole('button', { name: 'Full screen' }).click();
+    const fullDiagram = page.getByTestId('mermaid-fullscreen');
+    await fullDiagram.waitFor({ state: 'visible' });
+    assert.ok((await fullDiagram.getByTestId('mermaid-fullscreen-svg').textContent()).includes('Relay server'));
+    await fullDiagram.getByRole('button', { name: 'Close diagram' }).click();
+    await fullDiagram.waitFor({ state: 'hidden' });
 
     // Strictly scrollWidth === 390 (zero horizontal overflow)
     const { scrollWidth } = await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);

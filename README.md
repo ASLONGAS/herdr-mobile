@@ -79,7 +79,7 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 ### 💬 Native Mobile Chat for 6 Coding Agents
 - Reads local structured transcripts directly across **Claude Code** (`~/.claude/projects`), **Codex CLI** (`~/.codex/sessions` with `cwd` auto-matching), **Copilot CLI** (`~/.copilot/session-state/*/events.jsonl`), **Gemini CLI** (`~/.gemini/tmp/*/chats/`), **Pi** (`~/.pi/agent/sessions/`), and **OpenCode** (`~/.local/share/opencode/opencode.db`) with **zero synthetic scrolling** on your desktop terminal.
 - **Unified Error Alerts**: surfaces API, deprecated-model, session, turn, and live terminal errors as distinct, deduplicated red alert cards across all 6 agents.
-- Full **CommonMark + GFM Markdown**: **40+ language syntax highlighting**, GitHub-style **Diff** cards, `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts (preserving inline formatting), task checkboxes, aligned tables, and `$$` **KaTeX** math.
+- Full **CommonMark + GFM Markdown**: **40+ language syntax highlighting**, GitHub-style **Diff** cards, `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts (preserving inline formatting), task checkboxes, aligned tables, `$$` **KaTeX** math, and ```` ```mermaid ```` **diagrams** (loaded only when a chat shows one, with the code a tap away and a full-screen view).
 - Collapsible **Thought Process** & **Tool Call** pills (`Read`, `Bash`, `Edit`, MCP tools) with 1-tap copy.
 - **Branded Welcome Canvas** for newly created agents with 4 one-tap starter prompts — no raw shell/ASCII startup clutter.
 

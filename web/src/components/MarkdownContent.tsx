@@ -27,6 +27,7 @@ import {
   Info,
   Lightbulb,
 } from 'lucide-react';
+import { MermaidBlock } from './MermaidDiagram';
 
 interface MarkdownContentProps {
   content: string;
@@ -182,10 +183,13 @@ function detectCallout(children: ReactNode): { kind: CalloutKind; rest: ReactNod
 function CodeBlockCard({
   lang,
   rawCode,
+  action,
   children,
 }: {
   lang: string;
   rawCode: string;
+  /** Shown in the header before Copy (e.g. a mermaid block's Diagram toggle). */
+  action?: ReactNode;
   children: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
@@ -208,6 +212,8 @@ function CodeBlockCard({
         <span className="font-mono text-[11px] font-medium text-zinc-400">
           {lang || 'code'}
         </span>
+        <div className="flex items-center gap-1">
+        {action}
         <button
           type="button"
           onClick={() => void handleCopy()}
@@ -225,6 +231,7 @@ function CodeBlockCard({
             </>
           )}
         </button>
+        </div>
       </div>
 
       {isDiff ? (
@@ -270,6 +277,19 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     } else {
       rawCode = extractPlainText(children).replace(/\n$/, '');
+    }
+
+    if (lang.toLowerCase() === 'mermaid') {
+      return (
+        <MermaidBlock
+          source={rawCode}
+          renderCode={(action) => (
+            <CodeBlockCard lang={lang} rawCode={rawCode} action={action}>
+              {blockContent}
+            </CodeBlockCard>
+          )}
+        />
+      );
     }
 
     return (

@@ -24,6 +24,9 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
+          // Mermaid loads only when a chat shows a diagram: its own copies of shared packages (e.g. its KaTeX)
+          // stay with it rather than joining the chunks every page loads.
+          if (normalized.includes('/node_modules/mermaid/node_modules/')) return undefined;
           const nmIdx = normalized.lastIndexOf('/node_modules/');
           if (nmIdx === -1) return undefined;
 

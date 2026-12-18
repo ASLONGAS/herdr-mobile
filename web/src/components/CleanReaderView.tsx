@@ -1268,6 +1268,24 @@ export function CleanReaderView({
     scrollToBottom,
   ]);
 
+  // Content can grow after it arrived (a diagram drawn once Mermaid loads, an image loading): stay at the bottom
+  // while pinned.
+  useEffect(() => {
+    const content = scrollRef.current?.firstElementChild;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (!pinnedRef.current) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => scrollToBottom(false));
+    });
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [hasChat, pane.pane_id, scrollToBottom]);
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
