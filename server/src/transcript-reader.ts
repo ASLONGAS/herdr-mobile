@@ -123,6 +123,10 @@ interface CachedHeadCwd {
   mtimeMs: number;
   size: number;
   cwd: string | null;
+  /** Codex: a sub-agent's thread (spawned inside another session); the pane shows the session that spawned it. */
+  subagent?: boolean;
+  /** Codex: the thread that spawned this sub-agent. */
+  parentId?: string | null;
 }
 
 const GENERIC_CLAUDE_TITLES = new Set([
@@ -429,6 +433,7 @@ export function clearTranscriptCaches(): void {
   fileTitleCache.clear();
   titleLookupCache.clear();
   sessionHeadCwdCache.clear();
+  codexSubagentHeads.clear();
   remoteTranscriptCache.clear();
   localTranscriptReadInFlight.clear();
 }
@@ -3175,28 +3180,75 @@ async function readFileHead(filePath: string, size: number, maxBytes = 4096): Pr
   }
 }
 
-async function readCodexSessionCwd(filePath: string, stat: fs.Stats): Promise<string | null> {
+/** Codex's sub-agent markers in session_meta (`source: {subagent: …}`, `thread_source: "subagent"`). */
+const CODEX_SUBAGENT_META_RE = /"source"\s*:\s*\{\s*"subagent"\s*:|"thread_source"\s*:\s*"subagent"/;
+/** How much of a rollout's first line is read: its folder and sub-agent markers come early in it. */
+const CODEX_HEAD_READ_BYTES = 4096;
+
+/**
+ * When a Codex rollout was last written. Codex keeps the file open while the session runs, and on Windows its
+ * modified time then stays at creation (often even after it is closed), while the change time follows every append.
+ * Elsewhere the modified time follows appends, and the change time also moves on chmod, renames and restores.
+ */
+function codexFileRecencyMs(stat: fs.Stats): number {
+  return process.platform === 'win32' ? Math.max(stat.mtimeMs, stat.ctimeMs) : stat.mtimeMs;
+}
+
+interface CodexSessionHead {
+  cwd: string | null;
+  subagent: boolean;
+  /** For a sub-agent: the thread that spawned it. */
+  parentId: string | null;
+}
+
+/**
+ * A Codex rollout's folder, and whether it is a sub-agent's thread. Codex's multi-agent mode writes each spawned
+ * agent to its own rollout in the same folder, starting with a copy of the conversation that spawned it: such a
+ * file matches the pane's screen and is newer, but the pane shows the session that spawned it.
+ */
+async function readCodexSessionHead(filePath: string, stat: fs.Stats): Promise<CodexSessionHead> {
   const cached = sessionHeadCwdCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.cwd;
+    return { cwd: cached.cwd, subagent: cached.subagent === true, parentId: cached.parentId ?? null };
   }
 
-  const head = await readFileHead(filePath, stat.size, 4096);
+  const head = await readFileHead(filePath, stat.size, CODEX_HEAD_READ_BYTES);
   let cwd: string | null = null;
+  let subagent = false;
+  let parentId: string | null = null;
   for (const rawLine of head.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     try {
       const entry = JSON.parse(line) as Record<string, unknown>;
       if (entry.type === 'session_meta' && entry.payload && typeof entry.payload === 'object') {
-        const rawCwd = (entry.payload as Record<string, unknown>).cwd;
+        const payload = entry.payload as Record<string, unknown>;
+        const rawCwd = payload.cwd;
         if (typeof rawCwd === 'string' && rawCwd.trim()) {
           cwd = rawCwd.trim();
+        }
+        const source = asRecord(payload.source);
+        subagent = (source !== null && 'subagent' in source) || payload.thread_source === 'subagent';
+        if (subagent) {
+          const spawn = asRecord(asRecord(source?.subagent)?.thread_spawn);
+          parentId =
+            nonEmptyString(payload.parent_thread_id) ??
+            nonEmptyString(spawn?.parent_thread_id) ??
+            nonEmptyString(payload.forked_from_id) ??
+            null;
         }
         break;
       }
     } catch {
       if (line.includes('"session_meta"')) {
+        // Longer than the head read: the markers come early in the line.
+        subagent = CODEX_SUBAGENT_META_RE.test(line);
+        if (subagent) {
+          parentId =
+            /"parent_thread_id"\s*:\s*"([^"\\]+)"/.exec(line)?.[1] ??
+            /"forked_from_id"\s*:\s*"([^"\\]+)"/.exec(line)?.[1] ??
+            null;
+        }
         const m = /"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(line);
         if (m) {
           try {
@@ -3211,8 +3263,8 @@ async function readCodexSessionCwd(filePath: string, stat: fs.Stats): Promise<st
     }
   }
 
-  sessionHeadCwdCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
-  return cwd;
+  sessionHeadCwdCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, cwd, subagent, parentId });
+  return { cwd, subagent, parentId };
 }
 
 async function readCopilotSessionCwd(filePath: string, stat: fs.Stats): Promise<string | null> {
@@ -3456,9 +3508,13 @@ async function parseCodexFileAtStat(
   sessionId: string,
   stat: fs.Stats,
 ): Promise<ChatTranscript | null> {
+  // One rollout is asked for by herdr's session id or by its file name (a folder scan). The parse is the same
+  // either way; the name is the caller's, so neither a cache hit nor an append depends on who read it first.
   const cached = transcriptCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.transcript;
+    return sessionId && cached.transcript.sessionId !== sessionId
+      ? { ...cached.transcript, sessionId }
+      : cached.transcript;
   }
 
   const resolvedSessionId =
@@ -3467,7 +3523,7 @@ async function parseCodexFileAtStat(
     path.basename(filePath, '.jsonl');
 
   const inc = incrementalTranscriptCache.get(filePath);
-  if (inc && inc.kind === 'codex' && inc.sessionId === resolvedSessionId) {
+  if (inc && inc.kind === 'codex') {
     try {
       const chunk = await readIncrementalAppendChunk(filePath, stat.size, inc);
       if (chunk && inc.size === chunk.fromSize) {
@@ -3643,13 +3699,13 @@ async function locateCodexSessionByCwd(
     return null;
   }
 
-  // Scan across all date directories (up to MAX_CODEX_SCAN_FILES) BEFORE sorting by mtimeMs so
+  // Scan across all date directories (up to MAX_CODEX_SCAN_FILES) BEFORE sorting by the last write so
   // sessions created weeks/months ago and just resumed via `/resume` rise to the top!
   const collected: Array<{ fullPath: string; stat: fs.Stats }> = [];
   await collectRecentCodexFiles(codexSessionsDir, collected, MAX_CODEX_SCAN_FILES);
   if (collected.length === 0) return null;
 
-  collected.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  collected.sort((a, b) => codexFileRecencyMs(b.stat) - codexFileRecencyMs(a.stat));
 
   const hasVisibleText = Boolean(visibleText && visibleText.trim());
   const triedForVisible = new Set<string>();
@@ -3680,8 +3736,14 @@ async function locateCodexSessionByCwd(
   // immediately even when the outer shell pane.cwd stayed at the launch directory).
   const statusBarMatching: Array<{ fullPath: string; stat: fs.Stats }> = [];
   const paneCwdMatching: Array<{ fullPath: string; stat: fs.Stats }> = [];
+  const sessions: Array<{ fullPath: string; stat: fs.Stats }> = [];
   for (const cand of collected) {
-    const metaCwd = await readCodexSessionCwd(cand.fullPath, cand.stat);
+    const head = await readCodexSessionHead(cand.fullPath, cand.stat);
+    // A sub-agent's thread copies the conversation that spawned it: it matches the screen, but the pane shows
+    // the session that spawned it.
+    if (head.subagent) continue;
+    sessions.push(cand);
+    const metaCwd = head.cwd;
     if (!metaCwd) continue;
     const normMeta = normalizeFsPath(metaCwd);
     if (statusBarCwd && normMeta === statusBarCwd) {
@@ -3710,7 +3772,7 @@ async function locateCodexSessionByCwd(
     }
     // Tier 2: Cross-CWD `/resume` match across the most recently updated Codex sessions globally
     const globalHit = await matchVisibleFromList(
-      collected,
+      sessions,
       MAX_CODEX_GLOBAL_VISIBLE_MATCH_CANDIDATES,
     );
     if (globalHit) return screenMatch(globalHit);
@@ -3725,7 +3787,7 @@ async function locateCodexSessionByCwd(
   // explicitly points to a different directory.
   if (statusBarCwd && statusBarCwd !== targetCwd) {
     const newestStatusBar = statusBarMatching[0];
-    if (newestStatusBar && Date.now() - newestStatusBar.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+    if (newestStatusBar && Date.now() - codexFileRecencyMs(newestStatusBar.stat) < CWD_FALLBACK_MAX_AGE_MS) {
       const transcript = await readOrParseCodexFile(
         newestStatusBar.fullPath,
         path.basename(newestStatusBar.fullPath, '.jsonl'),
@@ -3738,7 +3800,7 @@ async function locateCodexSessionByCwd(
   }
 
   const newest = paneCwdMatching[0];
-  if (newest && Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+  if (newest && Date.now() - codexFileRecencyMs(newest.stat) < CWD_FALLBACK_MAX_AGE_MS) {
     const transcript = await readOrParseCodexFile(
       newest.fullPath,
       path.basename(newest.fullPath, '.jsonl'),
@@ -3759,14 +3821,56 @@ export async function readCodexTranscript(
   const codexSessionsDir =
     opts?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
 
-  const filePath = await findCodexSessionFile(sessionValue, kind, codexSessionsDir);
+  let filePath = await findCodexSessionFile(sessionValue, kind, codexSessionsDir);
   if (!filePath) return null;
 
-  const sessionId =
+  let sessionId =
     kind === 'path' || sessionValue.endsWith('.jsonl')
       ? path.basename(filePath, '.jsonl')
       : sessionValue;
+
+  // Spawned agents start sessions of their own, so the id reported can be a sub-agent's thread: the pane shows
+  // the session that spawned it. With no parent to be found, nothing (the screen route decides instead).
+  for (let hop = 0; ; hop++) {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      return null;
+    }
+    const head = await readCodexSubagentHead(filePath, stat);
+    if (!head.subagent) break;
+    if (hop >= MAX_CODEX_SUBAGENT_HOPS || !head.parentId) return null;
+    const parentPath = await findCodexSessionFile(head.parentId, 'id', codexSessionsDir);
+    if (!parentPath) return null;
+    filePath = parentPath;
+    sessionId = head.parentId;
+  }
   return readOrParseCodexFile(filePath, sessionId);
+}
+
+/** Sub-agents can spawn agents too; past a few levels the chain is not followed. */
+const MAX_CODEX_SUBAGENT_HOPS = 4;
+
+/**
+ * Whether a rollout is a sub-agent's thread, and its parent. The first line never changes, so it is read once per
+ * file (again only if the file is created anew) and shared by overlapping reads; appends cost nothing.
+ */
+const codexSubagentHeads = new Map<string, { birthtimeMs: number; head: Promise<CodexSessionHead> }>();
+const MAX_CODEX_SUBAGENT_HEADS = 2000;
+
+function readCodexSubagentHead(filePath: string, stat: fs.Stats): Promise<CodexSessionHead> {
+  const known = codexSubagentHeads.get(filePath);
+  if (known && known.birthtimeMs === stat.birthtimeMs) return known.head;
+  const head = readCodexSessionHead(filePath, stat);
+  // Only a full head read is final: a file Codex is still writing its first line to is read again next time.
+  if (stat.size < CODEX_HEAD_READ_BYTES) return head;
+  codexSubagentHeads.set(filePath, { birthtimeMs: stat.birthtimeMs, head });
+  if (codexSubagentHeads.size > MAX_CODEX_SUBAGENT_HEADS) {
+    const oldest = codexSubagentHeads.keys().next().value;
+    if (oldest !== undefined) codexSubagentHeads.delete(oldest);
+  }
+  return head;
 }
 
 /**

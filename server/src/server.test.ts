@@ -3423,13 +3423,18 @@ describe('Codex new sessions never show another session’s chat', () => {
       '  ? for shortcuts',
     ].join('\n');
 
-  async function writeRollout(dir: string, name: string, cwd: string, lines: string[]): Promise<void> {
+  async function writeRollout(
+    dir: string,
+    name: string,
+    cwd: string,
+    lines: string[],
+    meta: Record<string, unknown> = {},
+  ): Promise<string> {
     const day = path.join(dir, '2026', '12', '18');
     await fs.promises.mkdir(day, { recursive: true });
-    await fs.promises.writeFile(
-      path.join(day, name),
-      [line('session_meta', { id: name, cwd }), ...lines].join('\n') + '\n',
-    );
+    const filePath = path.join(day, name);
+    await fs.promises.writeFile(filePath, [line('session_meta', { id: name, cwd, ...meta }), ...lines].join('\n') + '\n');
+    return filePath;
   }
 
   const updateBox = [
@@ -3462,6 +3467,197 @@ describe('Codex new sessions never show another session’s chat', () => {
     ].join('\n');
     assert.equal(isFreshCodexScreen(`${tscOutput}\n${tail}`), false);
     assert.equal(isFreshCodexScreen(`/srv/app/config.toml\naccount: prod-east\nsandbox: off\n${tail}`), false);
+  });
+
+  it('never shows a sub-agent’s thread, which starts with a copy of the conversation that spawned it', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-subagent-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      const prompt = (text: string) =>
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+      const reply = (text: string) =>
+        line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+      const conversation = [
+        prompt('explain how the deploy pipeline works'),
+        reply('The pipeline builds, runs the tests, then deploys to staging.'),
+      ];
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-00-00-main.jsonl',
+        cwd,
+        [...conversation, prompt('why did you open the browser'), reply('I should have used the CLI.')],
+        { source: 'cli', thread_source: 'user' },
+      );
+      const spawn = { thread_spawn: { parent_thread_id: 'main', depth: 1, agent_path: '/root/verify' } };
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-05-00-verifier.jsonl',
+        cwd,
+        [...conversation, reply('## Verification Report\nStatus: PASS')],
+        { forked_from_id: 'main', source: { subagent: spawn }, thread_source: 'subagent' },
+      );
+      // Newest: marked only by thread_source, with a first line longer than the head the server reads.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-06-00-reviewer.jsonl',
+        cwd,
+        [...conversation, reply('Review done.')],
+        { thread_source: 'subagent', base_instructions: 'x'.repeat(10_000) },
+      );
+
+      const screen = [
+        '› explain how the deploy pipeline works',
+        '• The pipeline builds, runs the tests, then deploys to staging.',
+        '› Ask Codex to do anything',
+      ].join('\n');
+      assert.match((await findCodexSessionFileByCwd(cwd, root, screen)) ?? '', /-main\.jsonl$/, 'by the screen');
+      // Without a screen the folder's newest session is the guess, and a sub-agent's thread is never it.
+      assert.match((await findCodexSessionFileByCwd(cwd, root)) ?? '', /-main\.jsonl$/, 'the newest guess');
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('shows the session a reported sub-agent thread belongs to', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-subagent-id-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      const prompt = (text: string) =>
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+      const reply = (text: string) =>
+        line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+      const conversation = [prompt('plan the next release'), reply('The release plan is ready.')];
+      const subagentOf = (parent: string, extra: Record<string, unknown> = {}) => ({
+        forked_from_id: parent,
+        parent_thread_id: parent,
+        source: { subagent: { thread_spawn: { parent_thread_id: parent, depth: 1, agent_path: '/root/verify' } } },
+        thread_source: 'subagent',
+        ...extra,
+      });
+      await writeRollout(root, 'rollout-2026-12-18T09-00-00-main-thread.jsonl', cwd, conversation, {
+        id: 'main-thread',
+        source: 'cli',
+        thread_source: 'user',
+      });
+      // Real first lines are longer than the head the server reads: the parent is found in the text.
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-01-00-verify-thread.jsonl',
+        cwd,
+        [...conversation, reply('## Verification Report')],
+        subagentOf('main-thread', { id: 'verify-thread', base_instructions: 'x'.repeat(10_000) }),
+      );
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-02-00-nested-thread.jsonl',
+        cwd,
+        [...conversation, reply('Nested check done.')],
+        subagentOf('verify-thread', { id: 'nested-thread' }),
+      );
+      await writeRollout(
+        root,
+        'rollout-2026-12-18T09-03-00-orphan-thread.jsonl',
+        cwd,
+        [...conversation, reply('Orphan report.')],
+        subagentOf('gone-thread', { id: 'orphan-thread' }),
+      );
+
+      const byId = (id: string) => readCodexTranscript(id, 'id', { codexSessionsDir: root });
+      const verify = await byId('verify-thread');
+      assert.equal(verify?.sessionId, 'main-thread');
+      assert.equal(verify?.messages.at(-1)?.text, 'The release plan is ready.');
+      assert.equal((await byId('nested-thread'))?.sessionId, 'main-thread', 'two levels up');
+      assert.equal(await byId('orphan-thread'), null, 'no parent to be found');
+
+      // Read while Codex is still writing its first line: what that read saw is not kept.
+      const latePath = await writeRollout(root, 'rollout-2026-12-18T09-04-00-late-thread.jsonl', cwd, [], {});
+      const lateMeta = line('session_meta', {
+        id: 'late-thread',
+        cwd,
+        ...subagentOf('main-thread', { base_instructions: 'x'.repeat(10_000) }),
+      });
+      await fs.promises.writeFile(latePath, lateMeta.slice(0, 120));
+      await byId('late-thread');
+      await fs.promises.writeFile(latePath, [lateMeta, ...conversation, reply('Late report.')].join('\n') + '\n');
+      assert.equal((await byId('late-thread'))?.sessionId, 'main-thread', 'decided on the full first line');
+
+      // A pane reported with the orphan's id: the screen route shows the main session instead.
+      const chat = await readPaneTranscript(
+        {
+          pane_id: 'w1:p1',
+          agent: 'codex',
+          cwd,
+          agent_session: { agent: 'codex', kind: 'id', value: 'orphan-thread' },
+        },
+        {
+          codexSessionsDir: root,
+          visibleText: '› plan the next release\n• The release plan is ready.\n› Ask Codex to do anything',
+        },
+      );
+      assert.match(chat?.sessionId ?? '', /main-thread$/);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('names a session the way it was asked for, whichever read cached it first', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-label-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      const prompt = (text: string) =>
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+      const file = await writeRollout(root, 'rollout-2026-12-18T09-00-00-thread-7.jsonl', cwd, [prompt('first prompt')]);
+      const byFolder = () => readPaneTranscript({ pane_id: 'w1:p1', agent: 'codex', cwd }, { codexSessionsDir: root });
+      const byId = () => readCodexTranscript('thread-7', 'id', { codexSessionsDir: root });
+
+      // A folder scan reads the file first, under its file name; herdr's id still gets its own name.
+      assert.equal((await byFolder())?.sessionId, 'rollout-2026-12-18T09-00-00-thread-7');
+      assert.equal((await byId())?.sessionId, 'thread-7');
+      // After an append (the incremental read), each still gets its own name and the new prompt.
+      await fs.promises.appendFile(file, `${prompt('second prompt')}\n`);
+      const appended = await byId();
+      assert.equal(appended?.sessionId, 'thread-7');
+      assert.equal(appended?.messages.at(-1)?.text, 'second prompt');
+      assert.equal((await byFolder())?.sessionId, 'rollout-2026-12-18T09-00-00-thread-7');
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  // Windows only: elsewhere the modified time follows the writes and the change time is not used.
+  it('counts a session as recent by its last write, though Windows keeps an open file’s modified time', {
+    skip: process.platform !== 'win32',
+  }, async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-codex-recency-'));
+    try {
+      clearTranscriptCaches();
+      const cwd = 'Q:\\src\\demo-repo';
+      const prompt = (text: string) =>
+        line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+      // An idle session whose modified time is half an hour old.
+      const idle = await writeRollout(root, 'rollout-2026-12-18T09-00-00-idle.jsonl', cwd, [prompt('an idle session')]);
+      await fs.promises.utimes(idle, new Date(), new Date(Date.now() - 30 * 60_000));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The session Codex is writing now: it holds the file open, so the modified time stayed at creation (an
+      // hour ago) while the change time follows the writes.
+      const active = await writeRollout(root, 'rollout-2026-12-18T08-00-00-active.jsonl', cwd, [prompt('the active one')]);
+      await fs.promises.utimes(active, new Date(), new Date(Date.now() - 60 * 60_000));
+      const [idleStat, activeStat] = await Promise.all([fs.promises.stat(idle), fs.promises.stat(active)]);
+      assert.ok(activeStat.mtimeMs < idleStat.mtimeMs && activeStat.ctimeMs > idleStat.ctimeMs, 'fixture times');
+
+      assert.match((await findCodexSessionFileByCwd(cwd, root)) ?? '', /-active\.jsonl$/);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
   });
 
   it('ignores the composer’s rotating suggestion when matching a screen', async () => {
@@ -7008,10 +7204,11 @@ describe('HTTP compression, differential pane_output, and tail/incremental JSONL
         row('first') + `${filler}\n`.repeat(Math.ceil((3.5 * 1024 * 1024) / filler.length)),
       );
 
-      // Cold overlapping readers: one bounded tail parse, one shared immutable snapshot.
+      // Cold overlapping readers: one bounded tail parse, one shared immutable snapshot. The file's first line
+      // (is it a sub-agent's thread?) is read once, shared too.
       opens = 0;
       const cold = await Promise.all(Array.from({ length: 6 }, read));
-      assert.equal(opens, 2, 'one 3 MB tail read plus one 16 MB expansion, not one per reader');
+      assert.equal(opens, 3, 'one head read, one 3 MB tail read and one 16 MB expansion, not one per reader');
       for (const result of cold) assert.equal(result, cold[0]);
       assert.deepEqual(cold[0]?.messages.map((m) => m.text), ['first']);
 
