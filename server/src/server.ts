@@ -36,6 +36,9 @@ import {
 import {
   isCodexSessionPickerScreen,
   isFreshCodexScreen,
+  isFreshOpenCodeScreen,
+  isFreshPiScreen,
+  isPiAgentName,
   normalizeFsPath,
   readPaneTranscript,
   readRemotePaneTranscript,
@@ -370,7 +373,10 @@ function codexPaneIdentity(pane: HerdrPane, agentName: string): string {
   ]);
 }
 
-/** Terminal fallback preview; Codex picker rows (other sessions) and startup chrome never are. */
+/**
+ * Terminal fallback preview; Codex picker rows (other sessions) and a new session's start screen
+ * (Codex, OpenCode, Pi: logo, tips, key hints) never are.
+ */
 function fallbackPreviewLine(pane: HerdrPane | undefined, text: string): string {
   if (
     pane &&
@@ -379,26 +385,25 @@ function fallbackPreviewLine(pane: HerdrPane | undefined, text: string): string 
   ) {
     return '';
   }
+  const agentName = pane ? paneAgentName(pane) : '';
+  if (agentName.includes('opencode') && isFreshOpenCodeScreen(text)) return '';
+  if (isPiAgentName(agentName) && isFreshPiScreen(text)) return '';
   return extractPreviewLine(text);
 }
 
 function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
   if (!pane) return false;
   const agentName = paneAgentName(pane);
-  // Always include visible text for Codex panes so in-place `/resume` switches (even across
-  // CWDs or when Herdr still reports the pre-resume agent_session) resolve accurately.
-  if (agentName.includes('codex')) {
+  // Always include visible text for Codex, OpenCode and Pi panes so in-place `/resume` or `/new`
+  // switches (even across CWDs or when Herdr still reports the earlier agent_session) resolve
+  // accurately: a new session's start screen shows no chat, not the previous one.
+  if (agentName.includes('codex') || agentName.includes('opencode') || isPiAgentName(agentName)) {
     return true;
   }
   const sessionValue =
     typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
   if (sessionValue) return false;
-  if (
-    agentName.includes('copilot') ||
-    agentName.includes('gemini') ||
-    agentName === 'pi' ||
-    agentName.includes('opencode')
-  ) {
+  if (agentName.includes('copilot') || agentName.includes('gemini')) {
     return true;
   }
   const title = (

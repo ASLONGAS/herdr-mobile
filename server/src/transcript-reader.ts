@@ -74,7 +74,7 @@ const MAX_QUESTION_TOOL_INPUT_CHARS = 4000;
 const MAX_TOOL_OUTPUT_CHARS = 1500;
 
 function getToolInputCharLimit(toolName: string): number {
-  return /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message)$/i.test(
+  return /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message|question)$/i.test(
     toolName.trim(),
   )
     ? MAX_QUESTION_TOOL_INPUT_CHARS
@@ -511,11 +511,18 @@ const OPENCODE_DIVIDER_RE =
 const OPENCODE_SHELL_BOOTSTRAP_RE =
   /^(?:(?:\([^)]+\)\s*)?PS\s+[^>]*>(?:\s*(?:&\s*)?.*)?$|Windows PowerShell\b|PowerShell\s+7\b|Copyright\s*\(C\)\s*Microsoft\b|Loading personal and system profiles\b|[❯›>$]\s*(?:&\s*)?opencode(?:\s+.*)?$)/i;
 const OPENCODE_STARTUP_CHROME_RE =
-  /^Ask anything[….]+|^Build\s*·\s*.*\bOpenCode\b|\btab\s+agents\b.*\bctrl\+p\b|^[●•]\s*Tip\s+Run\s+\/connect\b|^~\s+\d+\.\d+\.\d+$/i;
+  /^Ask anything[….]+|^Build\s*·\s*.*\bOpenCode\b|\btab\s+agents\b.*\bctrl\+p\b|^[●•]\s*Tip\b|^~\s+\d+\.\d+\.\d+$/i;
+/** The top row of the logo OpenCode draws only on its home screen, where the next message starts a new session. */
+const OPENCODE_LOGO_TOP_RE = /^█▀▀█\s*█▀▀█\s*█▀▀█\s*█▀▀▄/;
 
+/**
+ * OpenCode's home screen: its logo (whatever tip or typed draft shows under it), or nothing but startup chrome.
+ * A conversation never shows the logo.
+ */
 export function isFreshOpenCodeScreen(visibleText?: string): boolean {
   if (!visibleText) return false;
   const lines = visibleText.split(/\r?\n/);
+  let onlyChrome = true;
 
   for (const rawLine of lines) {
     const line = rawLine
@@ -523,15 +530,16 @@ export function isFreshOpenCodeScreen(visibleText?: string): boolean {
       .replace(/\s?[│┃║|]\s*$/, '')
       .trim();
     if (!line) continue;
+    if (OPENCODE_LOGO_TOP_RE.test(line)) return true;
     if (OPENCODE_DIVIDER_RE.test(line)) continue;
     if (/^[❯›>$]\s*$/.test(line)) continue;
     if (OPENCODE_SHELL_BOOTSTRAP_RE.test(line)) continue;
     if (OPENCODE_STARTUP_CHROME_RE.test(line)) continue;
 
-    return false;
+    onlyChrome = false;
   }
 
-  return true;
+  return onlyChrome;
 }
 
 export function isFreshGeminiScreen(visibleText?: string): boolean {
@@ -4485,16 +4493,32 @@ export async function readGeminiTranscript(
   return null;
 }
 
+/** Pi's folder name for a cwd's sessions. Pi encodes its resolved cwd: pass `path.resolve(cwd)`. */
 export function encodePiSessionDir(cwd: string): string {
-  const cleaned = cwd.trim().replace(/[\\/]+$/, '');
+  const trimmed = cwd.trim();
+  // A resolved path ends in a separator only at a root ("/", "C:\"), which Pi keeps.
+  const cleaned = /^(?:[\\/]|[A-Za-z]:[\\/])$/.test(trimmed) ? trimmed : trimmed.replace(/[\\/]+$/, '');
   const safePath = cleaned.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-');
   return `--${safePath}--`;
 }
 
-function getDefaultPiSessionsDir(): string {
+/** A Pi path setting with a leading `~` expanded, as Pi reads its folder settings. */
+function expandPiHomePath(p: string): string {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+/** Pi's agent folder: PI_CODING_AGENT_DIR, else ~/.pi/agent. */
+function getPiAgentDir(): string {
   const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  const baseDir = customAgentDir || path.join(os.homedir(), '.pi', 'agent');
-  return path.join(baseDir, 'sessions');
+  return customAgentDir
+    ? path.resolve(expandPiHomePath(customAgentDir))
+    : path.join(os.homedir(), '.pi', 'agent');
+}
+
+function getDefaultPiSessionsDir(): string {
+  return path.join(getPiAgentDir(), 'sessions');
 }
 
 function toIsoTimestamp(value: unknown): string | undefined {
@@ -4521,6 +4545,89 @@ function extractPiTextContent(content: unknown): string {
   return parts.join('\n\n').trim();
 }
 
+/** A chat row for something that happened in a session rather than something said: a compaction, a rename. */
+function sessionEventMessage(
+  id: string,
+  tool: Omit<ChatToolCall, 'id'>,
+  timestamp: string | undefined,
+): ChatMessage {
+  return { id, role: 'assistant', text: '', tools: [{ id: `${id}-event`, ...tool }], timestamp };
+}
+
+/** 950 → "950", 1234 → "1.2k", 50000 → "50k", 1250000 → "1.3M". */
+function shortTokenCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(n);
+}
+
+/**
+ * The text of a reply that stopped early. Esc is "Interrupted", not an error; a failure keeps its error text and
+ * isError.
+ */
+function stoppedReplyText(
+  text: string,
+  interrupted: boolean,
+  errorDetail: string | null,
+): { text: string; isError: boolean } {
+  if (errorDetail) {
+    const formatted = formatErrorDisplayText(errorDetail);
+    return { text: text ? `${text}\n\n${formatted}` : formatted, isError: true };
+  }
+  if (interrupted) return { text: text ? `${text}\n\nInterrupted` : 'Interrupted', isError: false };
+  return { text, isError: false };
+}
+
+interface UserShellRun {
+  command: string;
+  output: string;
+  exitCode: number | null;
+  cancelled?: boolean;
+  timedOut?: boolean;
+  truncated?: boolean;
+  running?: boolean;
+}
+
+/** A command the user ran themselves (`!cmd`), as a Shell row. A non-zero exit is an error. */
+function userShellMessage(id: string, run: UserShellRun, timestamp: string | undefined): ChatMessage {
+  const failedExit = run.exitCode !== null && run.exitCode !== 0;
+  const output = [
+    run.output.replace(/\r\n/g, '\n').trimEnd(),
+    run.cancelled ? '[cancelled]' : run.timedOut ? '[timed out]' : failedExit ? `[exit code ${run.exitCode}]` : '',
+    run.truncated ? '[output truncated]' : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const message = sessionEventMessage(
+    id,
+    {
+      name: 'Shell',
+      summary: collapseOneLine(run.command || 'command'),
+      input: run.command ? truncateText(run.command, MAX_TOOL_INPUT_CHARS) : undefined,
+      output: output ? truncateMiddle(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+      status: run.running
+        ? 'running'
+        : run.cancelled || run.timedOut || failedExit
+          ? 'error'
+          : 'done',
+    },
+    timestamp,
+  );
+  return failedExit && !run.cancelled ? { ...message, isError: true } : message;
+}
+
+/** An extension's message the Pi TUI shows (`display: true`), as a note row. */
+function piNoteMessage(id: string, content: unknown, timestamp: string | undefined): ChatMessage | null {
+  const text = extractPiTextContent(content);
+  if (!text) return null;
+  return sessionEventMessage(
+    id,
+    { name: 'Note', summary: collapseOneLine(text), output: truncateText(text, MAX_TOOL_OUTPUT_CHARS), status: 'done' },
+    timestamp,
+  );
+}
+
 export function parsePiJsonlContent(
   content: string,
   fallbackSessionId: string,
@@ -4534,9 +4641,8 @@ export function parsePiJsonlContent(
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const obj = parsed as Record<string, unknown>;
+      const obj = asRecord(JSON.parse(trimmed));
+      if (!obj) continue;
       if (obj.type === 'session') {
         if (typeof obj.id === 'string' && obj.id.trim()) {
           sessionId = obj.id.trim();
@@ -4545,13 +4651,14 @@ export function parsePiJsonlContent(
       }
       entries.push(obj);
     } catch {
-      // Skip malformed line
+      // Skip malformed line (or the half-written last one)
     }
   }
 
   if (entries.length === 0) return null;
 
-  // Follow active tree branch from the latest entry back via parentId if tree IDs are present
+  // Pi's active tip on load is the last entry of any type (a label or a model change too); the branch it shows is
+  // that entry's parentId chain. Files without ids (the first, linear format) read in order.
   const byId = new Map<string, Record<string, unknown>>();
   for (const entry of entries) {
     if (typeof entry.id === 'string' && entry.id) {
@@ -4583,25 +4690,90 @@ export function parsePiJsonlContent(
   const messages: ChatMessage[] = [];
   const toolIndex = new Map<string, ChatToolCall>();
   let msgSeq = 0;
+  // What the session is set to use: the latest model and thinking level on the branch, as Pi itself reads them.
+  let currentModel: string | undefined;
+  let currentEffort: string | undefined;
 
   for (const entry of orderedEntries) {
-    if (entry.type !== 'message') continue;
-    const msg = entry.message;
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
-    const m = msg as Record<string, unknown>;
-    const role = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
-    const ts = toIsoTimestamp(entry.timestamp) ?? toIsoTimestamp(m.timestamp);
     const id = typeof entry.id === 'string' && entry.id ? entry.id : `pi-${++msgSeq}`;
+    const entryTs = toIsoTimestamp(entry.timestamp);
+
+    switch (entry.type) {
+      case 'model_change':
+        currentModel = asString(entry.modelId).trim() || currentModel;
+        continue;
+      case 'thinking_level_change':
+        currentEffort = asString(entry.thinkingLevel).trim() || currentEffort;
+        continue;
+      case 'compaction': {
+        const summary = asString(entry.summary).trim();
+        const tokensBefore =
+          typeof entry.tokensBefore === 'number' && entry.tokensBefore > 0 ? entry.tokensBefore : 0;
+        messages.push(
+          sessionEventMessage(
+            id,
+            {
+              name: 'Context',
+              summary: tokensBefore
+                ? `Context compacted (${shortTokenCount(tokensBefore)} tokens)`
+                : 'Context compacted',
+              output: summary ? truncateText(summary, MAX_TOOL_OUTPUT_CHARS) : undefined,
+              status: 'done',
+            },
+            entryTs,
+          ),
+        );
+        continue;
+      }
+      case 'branch_summary': {
+        const summary = asString(entry.summary).trim();
+        messages.push(
+          sessionEventMessage(
+            id,
+            {
+              name: 'Branch',
+              summary: 'Branch summary',
+              output: summary ? truncateText(summary, MAX_TOOL_OUTPUT_CHARS) : undefined,
+              status: 'done',
+            },
+            entryTs,
+          ),
+        );
+        continue;
+      }
+      case 'custom_message': {
+        if (entry.display === true) {
+          const note = piNoteMessage(id, entry.content, entryTs);
+          if (note) messages.push(note);
+        }
+        continue;
+      }
+      case 'session_info': {
+        const name = asString(entry.name).trim();
+        if (name) {
+          messages.push(
+            sessionEventMessage(id, { name: 'Session', summary: collapseOneLine(`Named "${name}"`), status: 'done' }, entryTs),
+          );
+        }
+        continue;
+      }
+      case 'message':
+        break;
+      default:
+        // label, context_edit (it changes only what the model sees), custom, usage: not part of the chat.
+        continue;
+    }
+
+    const m = asRecord(entry.message);
+    if (!m) continue;
+    const role = asString(m.role).trim().toLowerCase();
+    const ts = entryTs ?? toIsoTimestamp(m.timestamp);
 
     if (role === 'user') {
       const text = extractPiTextContent(m.content);
-      if (!text) continue;
-      messages.push({
-        id,
-        role: 'user',
-        text,
-        timestamp: ts,
-      });
+      if (text) {
+        messages.push({ id, role: 'user', text, timestamp: ts });
+      }
       continue;
     }
 
@@ -4614,36 +4786,27 @@ export function parsePiJsonlContent(
         if (m.content.trim()) textParts.push(m.content.trim());
       } else if (Array.isArray(m.content)) {
         for (const item of m.content) {
-          if (!item || typeof item !== 'object') continue;
-          const block = item as Record<string, unknown>;
+          const block = asRecord(item);
+          if (!block) continue;
           if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
             textParts.push(block.text.trim());
-          } else if (
-            block.type === 'thinking' &&
-            typeof block.thinking === 'string' &&
-            block.thinking.trim()
-          ) {
+          } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
             thinkingParts.push(block.thinking.trim());
           } else if (block.type === 'toolCall') {
-            const name =
-              typeof block.name === 'string' && block.name.trim() ? block.name.trim() : 'tool';
-            const callId =
-              typeof block.id === 'string' && block.id.trim()
-                ? block.id.trim()
-                : `${id}-tool-${tools.length + 1}`;
+            const name = asString(block.name).trim() || 'tool';
+            const callId = asString(block.id).trim() || `${id}-tool-${tools.length + 1}`;
             const rawArgs = block.arguments;
-            const inputStr =
-              rawArgs !== undefined
-                ? truncateText(
-                    typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs, null, 2),
-                    MAX_TOOL_INPUT_CHARS,
-                  )
-                : undefined;
             const toolCall: ChatToolCall = {
               id: callId,
               name,
               summary: summarizeToolCall(name, rawArgs),
-              input: inputStr,
+              input:
+                rawArgs !== undefined
+                  ? truncateText(
+                      typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs, null, 2),
+                      getToolInputCharLimit(name),
+                    )
+                  : undefined,
               status: 'running',
             };
             tools.push(toolCall);
@@ -4652,53 +4815,85 @@ export function parsePiJsonlContent(
         }
       }
 
-      const rawText = textParts.join('\n\n').trim();
       const thinkingRaw = thinkingParts.join('\n\n').trim();
       const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
-      const model =
-        typeof m.responseModel === 'string' && m.responseModel.trim()
-          ? m.responseModel.trim()
-          : typeof m.model === 'string' && m.model.trim()
-            ? m.model.trim()
-            : undefined;
+      const requestedModel = asString(m.model).trim();
+      const model = asString(m.responseModel).trim() || requestedModel || undefined;
+      // The Pi thinking level the reply was requested with (the provider's own level is providerThinkingLevel).
+      const effort = asString(m.thinkingLevel).trim() || undefined;
+      if (requestedModel) currentModel = requestedModel;
+      if (effort) currentEffort = effort;
 
-      const stopReason = typeof m.stopReason === 'string' ? m.stopReason.trim().toLowerCase() : '';
-      const errDetail = extractErrorText(m.errorMessage) ?? extractErrorText(m.error);
-      const isError = stopReason === 'error' || Boolean(errDetail);
-      let text = rawText;
-      if (isError) {
-        const formatted = formatErrorDisplayText(errDetail ?? 'Request failed');
-        text = text ? `${text}\n\n${formatted}` : formatted;
-      } else if (stopReason === 'aborted' && !text && !thinking && tools.length === 0) {
-        text = 'Error: Request aborted';
+      const stopReason = asString(m.stopReason).trim().toLowerCase();
+      const interrupted = stopReason === 'aborted';
+      const errDetail = interrupted
+        ? null
+        : (extractErrorText(m.errorMessage) ??
+          extractErrorText(m.error) ??
+          (stopReason === 'error' ? 'Request failed' : null));
+      const stopped = stoppedReplyText(textParts.join('\n\n').trim(), interrupted, errDetail);
+      // Pi never runs the tool calls of a reply that stopped.
+      if (interrupted || errDetail) {
+        for (const tool of tools) {
+          if (tool.status === 'running') tool.status = 'error';
+        }
       }
 
-      if (!text && !thinking && tools.length === 0) continue;
+      if (!stopped.text && !thinking && tools.length === 0) continue;
 
       messages.push({
         id,
         role: 'assistant',
-        text,
+        text: stopped.text,
         thinking,
         tools: tools.length > 0 ? tools : undefined,
         model,
+        ...(effort ? { effort } : {}),
         timestamp: ts,
-        ...(isError || stopReason === 'aborted' ? { isError: true } : {}),
+        ...(stopped.isError ? { isError: true } : {}),
       });
       continue;
     }
 
     if (role === 'toolresult') {
-      const callId = typeof m.toolCallId === 'string' ? m.toolCallId.trim() : '';
+      const callId = asString(m.toolCallId).trim();
       const target = callId ? toolIndex.get(callId) : undefined;
       if (target) {
         const outputText = extractPiTextContent(m.content);
         if (outputText) {
-          target.output = truncateText(outputText, MAX_TOOL_OUTPUT_CHARS);
+          target.output = truncateMiddle(outputText, MAX_TOOL_OUTPUT_CHARS);
         }
         target.status = m.isError === true ? 'error' : 'done';
+        // The edit tool's result carries the change as a unified diff: show it instead of the raw arguments.
+        const patch = asString(asRecord(m.details)?.patch).replace(/\r\n/g, '\n').trim();
+        if (patch) target.input = truncateText(patch, MAX_DIFF_INPUT_CHARS);
       }
+      continue;
     }
+
+    if (role === 'bashexecution') {
+      messages.push(
+        userShellMessage(
+          id,
+          {
+            command: asString(m.command).trim(),
+            output: asString(m.output),
+            exitCode: typeof m.exitCode === 'number' ? m.exitCode : null,
+            cancelled: m.cancelled === true,
+            truncated: m.truncated === true,
+          },
+          ts,
+        ),
+      );
+      continue;
+    }
+
+    // An extension message stored as a message entry (sessions from before custom_message entries).
+    if (role === 'custom' && m.display === true) {
+      const note = piNoteMessage(id, m.content, ts);
+      if (note) messages.push(note);
+    }
+    // system: the prompt and tool loadout, never shown.
   }
 
   if (messages.length === 0) return null;
@@ -4713,6 +4908,14 @@ export function parsePiJsonlContent(
     messages: capped,
     lastPreview,
     updatedAt: lastActivityAt,
+    ...(currentModel || currentEffort
+      ? {
+          settings: {
+            ...(currentModel ? { model: currentModel } : {}),
+            ...(currentEffort ? { effort: currentEffort } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -4773,79 +4976,170 @@ async function readOrParsePiFile(
   return transcript;
 }
 
-export async function readPiTranscript(
-  pane: HerdrPane,
-  opts?: TranscriptReaderOptions,
-): Promise<ChatTranscript | null> {
-  const sessionValue =
-    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+/** A Pi header line is a few hundred bytes (type, version, id, timestamp, cwd, parentSession). */
+const PI_HEADER_READ_BYTES = 8 * 1024;
+/** Newest files of a flat session folder whose header is read to find this cwd's sessions. */
+const MAX_PI_FLAT_DIR_HEADER_READS = 50;
 
-  // 1. Direct JSONL file path from agent_session
-  if (sessionValue && (pane.agent_session?.kind === 'path' || sessionValue.endsWith('.jsonl'))) {
-    const direct = await readOrParsePiFile(sessionValue, path.basename(sessionValue, '.jsonl'));
-    if (direct) return direct;
-  }
+interface PiSessionFile {
+  fullPath: string;
+  name: string;
+  stat: fs.Stats;
+}
 
-  if (!sessionValue && opts?.visibleText && isFreshPiScreen(opts.visibleText)) {
-    return null;
-  }
-
-  const cwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
-  if (!cwd) return null;
-
-  const sessionsRoot = opts?.piSessionsDir ?? getDefaultPiSessionsDir();
-  const cwdSessionDir = path.join(sessionsRoot, encodePiSessionDir(cwd));
-
+/** The non-empty `.jsonl` files of one folder, newest first. Only names `nameFilter` accepts are stat'ed. */
+async function listPiSessionFiles(
+  dir: string,
+  nameFilter?: (name: string) => boolean,
+): Promise<PiSessionFile[]> {
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(cwdSessionDir, { withFileTypes: true });
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
   } catch {
-    return null;
+    return [];
   }
-
-  const candidates: Array<{ fullPath: string; name: string; stat: fs.Stats }> = [];
+  const files: PiSessionFile[] = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-    const fullPath = path.join(cwdSessionDir, entry.name);
+    if (nameFilter && !nameFilter(entry.name)) continue;
+    const fullPath = path.join(dir, entry.name);
     try {
-      const st = await fs.promises.stat(fullPath);
-      if (st.size > 0) {
-        candidates.push({ fullPath, name: entry.name, stat: st });
-      }
+      const stat = await fs.promises.stat(fullPath);
+      if (stat.size > 0) files.push({ fullPath, name: entry.name, stat });
     } catch {
       // Ignore unreadable file
     }
   }
+  return files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+}
 
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+/** The header line of a Pi session file: `{type: "session", id, cwd, …}`. */
+async function readPiSessionHeader(filePath: string, size: number): Promise<{ id: string; cwd: string } | null> {
+  const head = await readFileHead(filePath, size, PI_HEADER_READ_BYTES);
+  const firstLine = head.split(/\r?\n/, 1)[0]?.trim();
+  if (!firstLine) return null;
+  try {
+    const header = asRecord(JSON.parse(firstLine));
+    if (header?.type !== 'session') return null;
+    return { id: asString(header.id).trim(), cwd: asString(header.cwd).trim() };
+  } catch {
+    return null;
+  }
+}
 
+async function readPiSessionDirSetting(settingsPath: string): Promise<string | null> {
+  try {
+    const value = asRecord(JSON.parse(await fs.promises.readFile(settingsPath, 'utf8')))?.sessionDir;
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Folders where Pi keeps every session flat instead of in the cwd's own folder: PI_CODING_AGENT_SESSION_DIR and the
+ * `sessionDir` setting (the project's .pi/settings.json over the global one). A `--session-dir` flag is not visible
+ * from here.
+ */
+async function getPiFlatSessionDirs(cwd: string): Promise<string[]> {
+  const dirs: string[] = [];
+  const fromEnv = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
+  if (fromEnv) dirs.push(path.resolve(cwd, expandPiHomePath(fromEnv)));
+  for (const settingsPath of [path.join(cwd, '.pi', 'settings.json'), path.join(getPiAgentDir(), 'settings.json')]) {
+    const setting = await readPiSessionDirSetting(settingsPath);
+    if (setting) {
+      dirs.push(path.resolve(cwd, expandPiHomePath(setting)));
+      break;
+    }
+  }
+  return Array.from(new Set(dirs));
+}
+
+/**
+ * The file of a session herdr names by id alone: `<timestamp>_<id>.jsonl` exactly, with that id in its header. A
+ * name that merely contains the id is another session's.
+ */
+async function findPiSessionFileById(id: string, cwd: string, sessionsRoot: string): Promise<string | null> {
+  const suffix = `_${id}.jsonl`;
+  const dirs = [path.join(sessionsRoot, encodePiSessionDir(cwd)), ...(await getPiFlatSessionDirs(cwd))];
+  for (const dir of dirs) {
+    for (const file of await listPiSessionFiles(dir, (name) => name.endsWith(suffix))) {
+      const header = await readPiSessionHeader(file.fullPath, file.stat.size);
+      if (header?.id === id) return file.fullPath;
+    }
+  }
+  return null;
+}
+
+/** This cwd's sessions, newest first: its own folder, and the flat folders' files whose header names this cwd. */
+async function listPiSessionsForCwd(cwd: string, sessionsRoot: string): Promise<PiSessionFile[]> {
+  const files = await listPiSessionFiles(path.join(sessionsRoot, encodePiSessionDir(cwd)));
+  const seen = new Set(files.map((f) => normalizeFsPath(f.fullPath)));
+  const target = normalizeFsPath(cwd);
+  for (const dir of await getPiFlatSessionDirs(cwd)) {
+    for (const file of (await listPiSessionFiles(dir)).slice(0, MAX_PI_FLAT_DIR_HEADER_READS)) {
+      const key = normalizeFsPath(file.fullPath);
+      if (seen.has(key)) continue;
+      const header = await readPiSessionHeader(file.fullPath, file.stat.size);
+      if (!header?.cwd || normalizeFsPath(path.resolve(header.cwd)) !== target) continue;
+      seen.add(key);
+      files.push(file);
+    }
+  }
+  return files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+}
+
+export async function readPiTranscript(
+  pane: HerdrPane,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const agentSession = pane.agent_session;
+  const sessionValue = typeof agentSession?.value === 'string' ? agentSession.value.trim() : '';
+  const visibleText = opts?.visibleText;
+
+  // Pi's startup screen is a new session, whatever herdr last reported.
+  if (visibleText?.trim() && isFreshPiScreen(visibleText)) {
+    return null;
+  }
+
+  // herdr reports the session file at session start and agent start, but Pi writes it only at the first message:
+  // a reported file that does not exist yet is a new, empty session. Never fall back to another file in the
+  // folder: that is the previous chat.
+  if (sessionValue && (agentSession?.kind === 'path' || sessionValue.endsWith('.jsonl'))) {
+    return readOrParsePiFile(sessionValue, path.basename(sessionValue, '.jsonl'));
+  }
+
+  const rawCwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
+  if (!rawCwd) return null;
+  const cwd = path.resolve(rawCwd);
+  const sessionsRoot = opts?.piSessionsDir ?? getDefaultPiSessionsDir();
+
+  // An id alone (a session Pi does not save has no file): that session's file, or nothing.
   if (sessionValue) {
-    for (const cand of candidates) {
-      if (cand.name.includes(sessionValue)) {
-        const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
-        if (transcript) return transcript;
-      }
-    }
+    const filePath = await findPiSessionFileById(sessionValue, cwd, sessionsRoot);
+    return filePath ? readOrParsePiFile(filePath, sessionValue) : null;
+  }
+
+  // Nothing reported (no herdr hook): the session on screen, else this folder's newest. A blank screen (Pi still
+  // starting) shows none.
+  if (visibleText && isFreshPiScreen(visibleText)) return null;
+  const candidates = await listPiSessionsForCwd(cwd, sessionsRoot);
+  if (candidates.length === 0) return null;
+
+  if (visibleText?.trim()) {
     for (const cand of candidates.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
       const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
-      if (transcript && transcript.sessionId === sessionValue) {
+      if (transcript && transcriptMatchesVisibleText(transcript, visibleText)) {
         return transcript;
       }
     }
   }
 
-  if (opts?.visibleText && opts.visibleText.trim()) {
-    for (const cand of candidates.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
-      const transcript = await readOrParsePiFile(cand.fullPath, path.basename(cand.name, '.jsonl'));
-      if (transcript && transcriptMatchesVisibleText(transcript, opts.visibleText)) {
-        return transcript;
-      }
-    }
-  }
+  // Another Pi pane works in this folder: the newest session is as likely to be that pane's.
+  if (opts?.sharedCwd) return null;
 
   const newest = candidates[0];
-  if (sessionValue || Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
+  if (Date.now() - newest.stat.mtimeMs < CWD_FALLBACK_MAX_AGE_MS) {
     return readOrParsePiFile(newest.fullPath, path.basename(newest.name, '.jsonl'));
   }
 
@@ -4867,17 +5161,340 @@ export interface OpenCodePartRow {
   data: string;
 }
 
-function getDefaultOpenCodeDbPath(): string {
+/** OpenCode's data folder: $XDG_DATA_HOME/opencode, else ~/.local/share/opencode, on every OS (Windows too). */
+function getOpenCodeDataDir(): string {
   const xdgData = process.env.XDG_DATA_HOME?.trim();
-  const base = xdgData || path.join(os.homedir(), '.local', 'share');
-  return path.join(base, 'opencode', 'opencode.db');
+  return path.join(xdgData || path.join(os.homedir(), '.local', 'share'), 'opencode');
 }
 
+/** OpenCode's database: OPENCODE_DB (a path, or a file name in the data folder), else opencode.db. */
+function getDefaultOpenCodeDbPath(): string | null {
+  const override = process.env.OPENCODE_DB?.trim();
+  if (override) return override === ':memory:' ? null : path.resolve(getOpenCodeDataDir(), override);
+  return path.join(getOpenCodeDataDir(), 'opencode.db');
+}
+
+/** The database of a release channel other than latest/beta/dev: `opencode-<channel>.db`. */
+const OPENCODE_CHANNEL_DB_RE = /^opencode-[A-Za-z0-9._-]+\.db$/;
+
+/** The databases a session can be in: OpenCode's own, then other release channels' beside it. */
+async function listOpenCodeDbPaths(opts?: TranscriptReaderOptions): Promise<string[]> {
+  if (opts?.opencodeDbPath) return [opts.opencodeDbPath];
+  const primary = getDefaultOpenCodeDbPath();
+  if (!primary) return [];
+  if (process.env.OPENCODE_DB?.trim()) return [primary];
+  const dataDir = getOpenCodeDataDir();
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(dataDir);
+  } catch {
+    return [primary];
+  }
+  return [primary, ...names.filter((n) => OPENCODE_CHANNEL_DB_RE.test(n)).sort().map((n) => path.join(dataDir, n))];
+}
+
+/** A row of OpenCode 2.x's `session_message`: `type` is the row's kind, `seq` its order in the session. */
+export interface OpenCodeV2MessageRow {
+  id: string;
+  type: string;
+  seq: number;
+  time_created: number;
+  time_updated: number;
+  data: string;
+}
+
+/** A row of OpenCode 2.2+'s `session_part`: one item of an assistant row's content, in `ordinal` order. */
+export interface OpenCodeV2PartRow {
+  message_id: string;
+  ordinal: number;
+  type?: string;
+  data: string;
+}
+
+/** What a session's own row says about its messages. */
+export interface OpenCodeSessionContext {
+  /** `revert.messageID`: `/undo` hides this message and everything after it. */
+  revertMessageId?: string;
+  /** The session's model (`{id, providerID, variant?}`), for settings when no message names one. */
+  sessionModel?: unknown;
+  /** The session is not running (`time_busy <= coalesce(time_idle, -1)`): a call still "running" was cut off. */
+  idle?: boolean;
+}
+
+function parseOpenCodeJson(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string') return asRecord(raw);
+  try {
+    return asRecord(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A model reference: 1.x `{modelID, providerID, variant}`, 2.x `{id, providerID, variant}`. The variant is the
+ * reasoning effort the user picked (e.g. "high"); without one it is the model's default, which is not recorded.
+ */
+function openCodeModelOf(value: unknown): ChatSettings | null {
+  const rec = parseOpenCodeJson(value);
+  const model = asString(rec?.modelID).trim() || asString(rec?.id).trim();
+  if (!model) return null;
+  const effort = asString(rec?.variant).trim();
+  return effort ? { model, effort } : { model };
+}
+
+/** A reply the user stopped (Esc): 1.x MessageAbortedError, 2.x an error of type "aborted". */
+function isOpenCodeAbort(error: unknown): boolean {
+  const rec = asRecord(error);
+  return rec !== null && (asString(rec.name) === 'MessageAbortedError' || asString(rec.type) === 'aborted');
+}
+
+const OPENCODE_SHELL_TOOL_RE = /^(?:bash|shell)$/i;
+const OPENCODE_FILE_TOOL_RE = /^(?:read|edit|write|patch|apply_patch|multiedit)$/i;
+/** Tool errors that are a person saying no (1.x writes prose; 2.x a message with a type). */
+const OPENCODE_DECLINED_RE =
+  /rejected permission|user rejected|user declined|declined this|dismissed this question|specified a rule which prevents|permission denied/i;
+const OPENCODE_INTERRUPTED_RE = /execution (?:was )?(?:aborted|interrupted)|^interrupted\b/i;
+
+/** Why a tool call ended in an error when the tool itself did not fail: "Declined" or "Interrupted" (Esc). */
+function openCodeToolErrorNote(error: unknown, errText: string, metadata: Record<string, unknown>): string {
+  const type = asString(asRecord(error)?.type);
+  if (OPENCODE_DECLINED_RE.test(errText) || /declin|reject|dismiss|permission/i.test(type)) return 'Declined';
+  if (metadata.interrupted === true || OPENCODE_INTERRUPTED_RE.test(errText) || /abort|interrupt/i.test(type)) {
+    return 'Interrupted';
+  }
+  return '';
+}
+
+/** A tool call's result text: 1.x `state.output`, 2.x the text items of `state.content`. */
+function openCodeToolResultText(state: Record<string, unknown>): string {
+  if (typeof state.output === 'string') return state.output.trim();
+  if (Array.isArray(state.content)) {
+    return state.content
+      .map((item) => {
+        const rec = asRecord(item);
+        if (rec?.type === 'text') return asString(rec.text);
+        if (rec?.type === 'file') return asString(rec.name) ? `[file: ${asString(rec.name)}]` : '[file]';
+        return '';
+      })
+      .filter((text) => text.trim())
+      .join('\n')
+      .trim();
+  }
+  return serializeTruncated(state.output, MAX_TOOL_OUTPUT_CHARS) ?? '';
+}
+
+/** The change a file tool made, as a unified diff: `metadata.files[].patch` (2.x, 1.x apply_patch) or `diff` (1.x). */
+function openCodeToolDiff(metadata: Record<string, unknown>): string {
+  const patches = Array.isArray(metadata.files)
+    ? metadata.files.map((f) => asString(asRecord(f)?.patch).replace(/\r\n/g, '\n').trim()).filter(Boolean)
+    : [];
+  if (patches.length > 0) return patches.join('\n');
+  return typeof metadata.diff === 'string' ? metadata.diff.replace(/\r\n/g, '\n').trim() : '';
+}
+
+/** A question call's answers (`metadata.answers`: the labels picked, one list per question). */
+function openCodeQuestionAnswers(input: Record<string, unknown>, metadata: Record<string, unknown>): string {
+  if (!Array.isArray(metadata.answers)) return '';
+  const questions = Array.isArray(input.questions) ? input.questions.map(asRecord) : [];
+  return metadata.answers
+    .map((answer, i) => {
+      const question = questions[i];
+      const label =
+        asString(question?.question).trim() || asString(question?.header).trim() || `Question ${i + 1}`;
+      const picked = Array.isArray(answer)
+        ? answer.filter((a): a is string => typeof a === 'string' && a.trim() !== '')
+        : [];
+      return `${label}\n→ ${picked.length > 0 ? picked.join(', ') : 'No answer'}`;
+    })
+    .join('\n');
+}
+
+/** A todo list (`[{content, status}]`) as checklist lines and a count. */
+function openCodeTodoList(raw: unknown): { lines: string[]; summary: string } | null {
+  if (!Array.isArray(raw)) return null;
+  const todos = raw
+    .map(asRecord)
+    .filter((t): t is Record<string, unknown> => t !== null && asString(t.content).trim() !== '');
+  if (todos.length === 0) return { lines: [], summary: 'Todos cleared' };
+  const marks: Record<string, string> = { completed: '[x]', in_progress: '[~]', cancelled: '[-]' };
+  const done = todos.filter((t) => t.status === 'completed').length;
+  return {
+    lines: todos.map((t) => `${marks[asString(t.status)] ?? '[ ]'} ${collapseOneLine(asString(t.content), 200)}`),
+    summary: `${done}/${todos.length} done`,
+  };
+}
+
+function openCodeToolFileNames(name: string, input: Record<string, unknown>, metadata: Record<string, unknown>): string[] {
+  const names = new Set<string>();
+  if (Array.isArray(metadata.files)) {
+    for (const entry of metadata.files) {
+      const file = asRecord(entry);
+      const p = asString(file?.file) || asString(file?.relativePath) || asString(file?.filePath);
+      if (p.trim()) names.add(basenameOfPath(p));
+    }
+  }
+  if (names.size === 0 && OPENCODE_FILE_TOOL_RE.test(name)) {
+    const p = asString(input.filePath) || asString(input.file_path) || asString(input.path);
+    if (p.trim()) names.add(basenameOfPath(p));
+  }
+  return Array.from(names);
+}
+
+function openCodeToolSummary(
+  name: string,
+  rawInput: unknown,
+  input: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+  todoSummary: string | undefined,
+): string {
+  const lower = name.toLowerCase();
+  if (OPENCODE_SHELL_TOOL_RE.test(name)) {
+    const text = asString(input.description).trim() || asString(input.command).trim();
+    if (text) return collapseOneLine(text);
+  }
+  if (lower === 'question') {
+    const questions = Array.isArray(input.questions) ? input.questions.map(asRecord) : [];
+    const first = asString(questions[0]?.question).trim() || asString(questions[0]?.header).trim();
+    if (first) return collapseOneLine(questions.length > 1 ? `${first} (+${questions.length - 1})` : first);
+  }
+  if (todoSummary) return todoSummary;
+  const files = openCodeToolFileNames(name, input, metadata);
+  if (files.length > 0) {
+    return collapseOneLine(files.length <= 2 ? files.join(', ') : `${files.slice(0, 2).join(', ')} +${files.length - 2}`);
+  }
+  if (lower === 'subagent' || lower === 'task') {
+    const text = asString(input.description).trim() || asString(input.prompt).trim();
+    if (text) return collapseOneLine(text);
+  }
+  return summarizeToolCall(name, rawInput);
+}
+
+function openCodeToolInputText(state: Record<string, unknown>, name: string): string | undefined {
+  const limit = getToolInputCharLimit(name);
+  const raw = state.input;
+  // 2.x streaming: the arguments so far, as text
+  if (typeof raw === 'string') return raw.trim() ? truncateText(raw.trim(), limit) : undefined;
+  const rec = asRecord(raw);
+  if (rec && Object.keys(rec).length > 0) return truncateText(JSON.stringify(rec, null, 2), limit);
+  if (!rec && raw !== undefined && raw !== null) return serializeTruncated(raw, limit);
+  // 1.x pending: the arguments streamed so far
+  return typeof state.raw === 'string' && state.raw.trim() ? truncateText(state.raw.trim(), limit) : undefined;
+}
+
+interface OpenCodeToolRow {
+  tool: ChatToolCall;
+  /** A shell call whose command OpenCode moved to the background: it keeps running after the turn. */
+  background: boolean;
+  shellId?: string;
+}
+
+/**
+ * One tool call, from a 1.x `tool` part or a 2.x `tool` content item. States: 1.x pending/running/completed
+ * `{output, title, metadata}`/error `{error: string}`; 2.x streaming/running/completed `{content[], metadata}`/error
+ * `{error: {type, message}}`. A completed call can still be an error (a shell exit ≠ 0) or still running (a shell
+ * moved to the background, `metadata.status: "running"`).
+ */
+function buildOpenCodeToolRow(part: Record<string, unknown>, fallbackId: string): OpenCodeToolRow {
+  // 1.x names the tool `tool` and the call `callID`; 2.x `name` and `id`.
+  const name = asString(part.tool).trim() || asString(part.name).trim() || 'tool';
+  const lower = name.toLowerCase();
+  const id = asString(part.callID).trim() || asString(part.callId).trim() || asString(part.id).trim() || fallbackId;
+  const state = asRecord(part.state) ?? {};
+  const stateStatus = asString(state.status).trim().toLowerCase();
+  const metadata = asRecord(state.metadata) ?? {};
+  const input = parseMaybeJsonObject(state.input) ?? {};
+  const finished = stateStatus === 'completed' || stateStatus === 'done';
+  const exit = typeof metadata.exit === 'number' ? metadata.exit : null;
+  const failedExit = exit !== null && exit !== 0;
+  const background = finished && metadata.status === 'running';
+
+  let status: ChatToolCall['status'] = 'running'; // pending, streaming, running
+  if (stateStatus === 'error') status = 'error';
+  else if (finished) status = background ? 'running' : failedExit ? 'error' : 'done';
+
+  let output = '';
+  if (stateStatus === 'error') {
+    const errText = (
+      typeof state.error === 'string'
+        ? state.error
+        : asString(asRecord(state.error)?.message) || extractErrorText(state.error) || ''
+    ).trim();
+    const note = openCodeToolErrorNote(state.error, errText, metadata);
+    output = [note && errText ? `${note}: ${errText}` : note || errText, openCodeToolResultText(state)]
+      .filter(Boolean)
+      .join('\n');
+  } else if (finished) {
+    output = (lower === 'question' && openCodeQuestionAnswers(input, metadata)) || openCodeToolResultText(state);
+    if (failedExit) output = [output, `[exit code ${exit}]`].filter(Boolean).join('\n');
+  }
+  const todos = lower === 'todowrite' ? openCodeTodoList(input.todos ?? metadata.todos) : null;
+  if (todos) output = todos.lines.join('\n');
+
+  const diff = openCodeToolDiff(metadata);
+  const command = OPENCODE_SHELL_TOOL_RE.test(name) ? asString(input.command).trim() : '';
+  const inputText = diff
+    ? truncateText(diff, MAX_DIFF_INPUT_CHARS)
+    : command
+      ? truncateText(command, MAX_TOOL_INPUT_CHARS)
+      : todos
+        ? undefined
+        : openCodeToolInputText(state, name);
+
+  const shellId = asString(metadata.shellID).trim();
+  return {
+    tool: {
+      id,
+      name,
+      summary: asString(state.title).trim() || openCodeToolSummary(name, state.input, input, metadata, todos?.summary),
+      input: inputText,
+      output: output ? truncateMiddle(output, MAX_TOOL_OUTPUT_CHARS) : undefined,
+      status,
+    },
+    background,
+    ...(shellId ? { shellId } : {}),
+  };
+}
+
+function finishOpenCodeTranscript(
+  sessionId: string,
+  messages: ChatMessage[],
+  settings: ChatSettings | null,
+  context: OpenCodeSessionContext,
+  fallbackUpdatedAt: number,
+  keepRunning: Set<ChatToolCall>,
+): ChatTranscript | null {
+  if (messages.length === 0) return null;
+
+  if (context.idle) {
+    // The session is not running, so a call still "running" was cut off (OpenCode stopped mid-call).
+    for (const msg of messages) {
+      for (const tool of msg.tools ?? []) {
+        if (tool.status !== 'running' || keepRunning.has(tool)) continue;
+        tool.status = 'error';
+        tool.output = tool.output ? `${tool.output}\nInterrupted` : 'Interrupted';
+      }
+    }
+  }
+
+  const capped = messages.length > MAX_MESSAGES ? messages.slice(-MAX_MESSAGES) : messages;
+  const current = settings ?? openCodeModelOf(context.sessionModel);
+  return {
+    source: 'opencode',
+    sessionId,
+    messages: capped,
+    lastPreview: computeLastPreview(capped),
+    updatedAt: resolveLastMessageTimestamp(capped, fallbackUpdatedAt),
+    ...(current ? { settings: current } : {}),
+  };
+}
+
+/** An OpenCode 1.x session: `message` rows (data has the role) and their `part` rows. */
 export function parseOpenCodeSessionRows(
   sessionId: string,
   messageRows: OpenCodeMessageRow[],
   partRows: OpenCodePartRow[],
   fallbackUpdatedAt: number = Date.now(),
+  context: OpenCodeSessionContext = {},
 ): ChatTranscript | null {
   if (messageRows.length === 0) return null;
 
@@ -4891,159 +5508,308 @@ export function parseOpenCodeSessionRows(
     }
   }
 
+  // 1.x orders a session's messages by creation time, then id.
+  const rows = [...messageRows].sort(
+    (a, b) => a.time_created - b.time_created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
   const messages: ChatMessage[] = [];
+  const keepRunning = new Set<ChatToolCall>();
+  let settings: ChatSettings | null = null;
 
-  for (const row of messageRows) {
-    let meta: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(row.data) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        meta = parsed as Record<string, unknown>;
-      }
-    } catch {
-      continue;
-    }
+  for (const row of rows) {
+    // `/undo` hides the message it went back to and everything after it.
+    if (context.revertMessageId && row.id === context.revertMessageId) break;
+    const meta = parseOpenCodeJson(row.data);
+    if (!meta) continue;
 
-    const roleRaw = typeof meta.role === 'string' ? meta.role.trim().toLowerCase() : '';
-    if (roleRaw !== 'user' && roleRaw !== 'assistant') continue;
+    const role = asString(meta.role).trim().toLowerCase();
+    if (role !== 'user' && role !== 'assistant') continue;
+    // A prompt records the model picked for it; a reply the model and variant that wrote it.
+    const rowModel =
+      role === 'assistant'
+        ? (openCodeModelOf({ modelID: meta.modelID, variant: meta.variant }) ?? openCodeModelOf(meta.model))
+        : openCodeModelOf(meta.model);
+    if (rowModel) settings = rowModel;
 
-    const msgParts = partsByMessage.get(row.id) ?? [];
     const textParts: string[] = [];
     const thinkingParts: string[] = [];
     const tools: ChatToolCall[] = [];
+    let compaction = false;
 
-    for (const partRow of msgParts) {
-      let part: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(partRow.data) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-        part = parsed as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const partType = typeof part.type === 'string' ? part.type.trim().toLowerCase() : '';
-      if (partType === 'text' && typeof part.text === 'string' && part.text.trim()) {
-        if (part.ignored !== true && part.synthetic !== true) {
-          textParts.push(part.text.trim());
-        }
-      } else if (
-        (partType === 'reasoning' || partType === 'thinking') &&
-        typeof part.text === 'string' &&
-        part.text.trim()
-      ) {
-        thinkingParts.push(part.text.trim());
+    for (const partRow of partsByMessage.get(row.id) ?? []) {
+      const part = parseOpenCodeJson(partRow.data);
+      if (!part) continue;
+      const partType = asString(part.type).trim().toLowerCase();
+      if (partType === 'text') {
+        const text = asString(part.text).trim();
+        if (text && part.ignored !== true && part.synthetic !== true) textParts.push(text);
+      } else if (partType === 'reasoning' || partType === 'thinking') {
+        const text = asString(part.text).trim();
+        if (text) thinkingParts.push(text);
       } else if (partType === 'tool') {
-        const name =
-          (typeof part.tool === 'string' && part.tool.trim()) ||
-          (typeof part.name === 'string' && part.name.trim()) ||
-          'tool';
-        const callId =
-          (typeof part.callID === 'string' && part.callID.trim()) ||
-          (typeof part.callId === 'string' && part.callId.trim()) ||
-          partRow.id;
-        const state =
-          part.state && typeof part.state === 'object' && !Array.isArray(part.state)
-            ? (part.state as Record<string, unknown>)
-            : {};
-        const stateStatus =
-          typeof state.status === 'string' ? state.status.trim().toLowerCase() : '';
-        const status: ChatToolCall['status'] =
-          stateStatus === 'error'
-            ? 'error'
-            : stateStatus === 'completed' || stateStatus === 'done'
-              ? 'done'
-              : 'running';
-
-        const rawInput = state.input;
-        const inputStr =
-          rawInput !== undefined
-            ? truncateText(
-                typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput, null, 2),
-                MAX_TOOL_INPUT_CHARS,
-              )
-            : undefined;
-        const rawOutput =
-          stateStatus === 'error'
-            ? (typeof state.error === 'string' && state.error) || state.output
-            : state.output;
-        const outputStr =
-          rawOutput !== undefined && rawOutput !== null
-            ? truncateText(
-                typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2),
-                MAX_TOOL_OUTPUT_CHARS,
-              )
-            : undefined;
-        const title = typeof state.title === 'string' ? state.title.trim() : '';
-
-        tools.push({
-          id: callId,
-          name,
-          summary: title || summarizeToolCall(name, rawInput),
-          input: inputStr,
-          output: outputStr,
-          status,
-        });
+        const built = buildOpenCodeToolRow(part, partRow.id);
+        if (built.background) keepRunning.add(built.tool);
+        tools.push(built.tool);
+      } else if (partType === 'compaction') {
+        compaction = true;
       }
+      // file, agent, subtask, step-start, step-finish, snapshot, patch, retry: not shown
     }
 
-    const rawText = textParts.join('\n\n').trim();
-    const thinkingRaw = thinkingParts.join('\n\n').trim();
-    const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
-    const errDetail = roleRaw === 'assistant' ? extractErrorText(meta.error) : null;
-    const isError = Boolean(errDetail);
-    let text = rawText;
-    if (errDetail) {
-      const formatted = formatErrorDisplayText(errDetail);
-      text = text ? `${text}\n\n${formatted}` : formatted;
-    }
-    if (!text && !thinking && tools.length === 0) continue;
-
-    const modelObj =
-      meta.model && typeof meta.model === 'object' && !Array.isArray(meta.model)
-        ? (meta.model as Record<string, unknown>)
-        : null;
-    const model =
-      (typeof meta.modelID === 'string' && meta.modelID.trim()) ||
-      (typeof modelObj?.modelID === 'string' && modelObj.modelID.trim()) ||
-      undefined;
-
-    const timeObj =
-      meta.time && typeof meta.time === 'object' && !Array.isArray(meta.time)
-        ? (meta.time as Record<string, unknown>)
-        : null;
+    const timeObj = asRecord(meta.time);
     const tsMs =
       (typeof timeObj?.completed === 'number' && timeObj.completed) ||
       (typeof timeObj?.created === 'number' && timeObj.created) ||
       (typeof row.time_updated === 'number' && row.time_updated) ||
       (typeof row.time_created === 'number' && row.time_created) ||
       undefined;
+    const timestamp = toIsoTimestamp(tsMs);
+    const rawText = textParts.join('\n\n').trim();
+    const interrupted = role === 'assistant' && isOpenCodeAbort(meta.error);
+    const errDetail = role === 'assistant' && !interrupted ? extractErrorText(meta.error) : null;
+
+    // `/compact`: a prompt that only asks for it, then a reply (summary: true) whose text is the summary.
+    if (role === 'user' && compaction && !rawText) continue;
+    if (role === 'assistant' && meta.summary === true) {
+      const detail = rawText || errDetail || '';
+      messages.push(
+        sessionEventMessage(
+          row.id,
+          {
+            name: 'Context',
+            summary: errDetail ? 'Compaction failed' : interrupted ? 'Compaction interrupted' : 'Context compacted',
+            output: detail ? truncateText(detail, MAX_TOOL_OUTPUT_CHARS) : undefined,
+            status: errDetail || interrupted ? 'error' : rawText || typeof timeObj?.completed === 'number' ? 'done' : 'running',
+          },
+          timestamp,
+        ),
+      );
+      continue;
+    }
+
+    const thinkingRaw = thinkingParts.join('\n\n').trim();
+    const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
+    const stopped = stoppedReplyText(rawText, interrupted, errDetail);
+    if (!stopped.text && !thinking && tools.length === 0) continue;
 
     messages.push({
       id: row.id,
-      role: roleRaw,
-      text,
+      role,
+      text: stopped.text,
       thinking,
       tools: tools.length > 0 ? tools : undefined,
-      model,
-      timestamp: toIsoTimestamp(tsMs),
-      ...(isError ? { isError: true } : {}),
+      ...(role === 'assistant' && rowModel
+        ? { model: rowModel.model, ...(rowModel.effort ? { effort: rowModel.effort } : {}) }
+        : {}),
+      timestamp,
+      ...(stopped.isError ? { isError: true } : {}),
     });
   }
 
-  if (messages.length === 0) return null;
+  return finishOpenCodeTranscript(sessionId, messages, settings, context, fallbackUpdatedAt, keepRunning);
+}
 
-  const capped = messages.length > MAX_MESSAGES ? messages.slice(-MAX_MESSAGES) : messages;
-  const lastPreview = computeLastPreview(capped);
-  const lastActivityAt = resolveLastMessageTimestamp(capped, fallbackUpdatedAt);
+/**
+ * An OpenCode 2.x session: `session_message` rows in `seq` order. `type` is user, assistant (one row per model
+ * step), compaction, shell (the user's `!cmd`), idle (ends a turn), synthetic, system, skill, agent-switched,
+ * model-switched or location-switched. An assistant row's content is its `session_part` rows by ordinal, then any
+ * content still inline.
+ */
+export function parseOpenCodeV2SessionRows(
+  sessionId: string,
+  messageRows: OpenCodeV2MessageRow[],
+  partRows: OpenCodeV2PartRow[],
+  fallbackUpdatedAt: number = Date.now(),
+  context: OpenCodeSessionContext = {},
+): ChatTranscript | null {
+  if (messageRows.length === 0) return null;
 
-  return {
-    source: 'opencode',
-    sessionId,
-    messages: capped,
-    lastPreview,
-    updatedAt: lastActivityAt,
-  };
+  const partsByMessage = new Map<string, OpenCodeV2PartRow[]>();
+  for (const part of partRows) {
+    const arr = partsByMessage.get(part.message_id);
+    if (arr) {
+      arr.push(part);
+    } else {
+      partsByMessage.set(part.message_id, [part]);
+    }
+  }
+  for (const parts of partsByMessage.values()) parts.sort((a, b) => a.ordinal - b.ordinal);
+
+  const rows = [...messageRows].sort((a, b) => a.seq - b.seq);
+  const messages: ChatMessage[] = [];
+  const keepRunning = new Set<ChatToolCall>();
+  const backgroundShells = new Map<string, ChatToolCall>();
+  let settings: ChatSettings | null = null;
+  // The current turn already shows how it ended, so its idle row adds nothing.
+  let turnInterrupted = false;
+  let turnFailed = false;
+
+  for (const row of rows) {
+    if (context.revertMessageId && row.id === context.revertMessageId) break;
+    const data = parseOpenCodeJson(row.data);
+    if (!data) continue;
+    const timeObj = asRecord(data.time);
+    const created = typeof timeObj?.created === 'number' ? timeObj.created : row.time_created;
+    const timestamp = toIsoTimestamp(created);
+
+    switch (row.type) {
+      case 'user': {
+        turnInterrupted = false;
+        turnFailed = false;
+        const text = asString(data.text).trim();
+        if (text) messages.push({ id: row.id, role: 'user', text, timestamp });
+        break;
+      }
+      case 'assistant': {
+        const content: Record<string, unknown>[] = [];
+        for (const partRow of partsByMessage.get(row.id) ?? []) {
+          const part = parseOpenCodeJson(partRow.data);
+          if (part) content.push(part.type === undefined && partRow.type ? { ...part, type: partRow.type } : part);
+        }
+        if (Array.isArray(data.content)) {
+          for (const item of data.content) {
+            const rec = asRecord(item);
+            if (rec) content.push(rec);
+          }
+        }
+
+        const textParts: string[] = [];
+        const thinkingParts: string[] = [];
+        const tools: ChatToolCall[] = [];
+        for (const item of content) {
+          if (item.type === 'text') {
+            const text = asString(item.text).trim();
+            if (text) textParts.push(text);
+          } else if (item.type === 'reasoning') {
+            const text = asString(item.text).trim();
+            if (text) thinkingParts.push(text);
+          } else if (item.type === 'tool') {
+            const built = buildOpenCodeToolRow(item, `${row.id}-tool-${tools.length + 1}`);
+            if (built.background) {
+              keepRunning.add(built.tool);
+              if (built.shellId) backgroundShells.set(built.shellId, built.tool);
+            }
+            tools.push(built.tool);
+          }
+        }
+
+        const rowModel = openCodeModelOf(data.model);
+        if (rowModel) settings = rowModel;
+        const interrupted = isOpenCodeAbort(data.error);
+        const errDetail = interrupted ? null : extractErrorText(data.error);
+        if (interrupted) turnInterrupted = true;
+        if (errDetail) turnFailed = true;
+
+        const thinkingRaw = thinkingParts.join('\n\n').trim();
+        const thinking = thinkingRaw ? truncateText(thinkingRaw, MAX_THINKING_CHARS) : undefined;
+        const stopped = stoppedReplyText(textParts.join('\n\n').trim(), interrupted, errDetail);
+        if (!stopped.text && !thinking && tools.length === 0) break;
+
+        const completed = typeof timeObj?.completed === 'number' ? timeObj.completed : undefined;
+        messages.push({
+          id: row.id,
+          role: 'assistant',
+          text: stopped.text,
+          thinking,
+          tools: tools.length > 0 ? tools : undefined,
+          ...(rowModel ? { model: rowModel.model, ...(rowModel.effort ? { effort: rowModel.effort } : {}) } : {}),
+          timestamp: toIsoTimestamp(completed ?? created),
+          ...(stopped.isError ? { isError: true } : {}),
+        });
+        break;
+      }
+      case 'model-switched': {
+        const switched = openCodeModelOf(data.model);
+        if (switched) settings = switched;
+        break;
+      }
+      case 'compaction': {
+        const compactionStatus = asString(data.status);
+        const detail =
+          compactionStatus === 'completed'
+            ? asString(data.summary).trim()
+            : compactionStatus === 'failed'
+              ? (extractErrorText(data.error) ?? '')
+              : '';
+        messages.push(
+          sessionEventMessage(
+            row.id,
+            {
+              name: 'Context',
+              summary:
+                compactionStatus === 'failed'
+                  ? 'Compaction failed'
+                  : compactionStatus === 'completed'
+                    ? asString(data.reason) === 'auto'
+                      ? 'Context compacted (auto)'
+                      : 'Context compacted'
+                    : 'Compacting context…',
+              output: detail ? truncateText(detail, MAX_TOOL_OUTPUT_CHARS) : undefined,
+              status: compactionStatus === 'failed' ? 'error' : compactionStatus === 'completed' ? 'done' : 'running',
+            },
+            timestamp,
+          ),
+        );
+        break;
+      }
+      case 'shell': {
+        const shellStatus = asString(data.status);
+        const output = asRecord(data.output);
+        const message = userShellMessage(
+          row.id,
+          {
+            command: asString(data.command).trim(),
+            output: asString(output?.output),
+            exitCode: typeof data.exit === 'number' ? data.exit : null,
+            cancelled: shellStatus === 'killed',
+            timedOut: shellStatus === 'timeout',
+            truncated: output?.truncated === true,
+            running: shellStatus === 'running',
+          },
+          timestamp,
+        );
+        // The user's own command runs outside the agent's turn.
+        for (const tool of message.tools ?? []) keepRunning.add(tool);
+        messages.push(message);
+        break;
+      }
+      case 'synthetic': {
+        // A background shell command finished: a synthetic row names its shell and how it ended.
+        const meta = asRecord(data.metadata);
+        const shellId = asString(meta?.shellID);
+        const target = asString(meta?.source) === 'shell' && shellId ? backgroundShells.get(shellId) : undefined;
+        if (target) {
+          const outcome = asString(meta?.state);
+          const exit = typeof meta?.exit === 'number' ? meta.exit : null;
+          target.status = outcome === 'completed' && (exit === null || exit === 0) ? 'done' : 'error';
+          const note = outcome === 'cancelled' ? '[cancelled]' : exit !== null && exit !== 0 ? `[exit code ${exit}]` : '';
+          if (note) target.output = target.output ? `${target.output}\n${note}` : note;
+          keepRunning.delete(target);
+          backgroundShells.delete(shellId);
+        }
+        break;
+      }
+      case 'idle': {
+        const outcome = asString(data.outcome);
+        if (outcome === 'interrupted' && !turnInterrupted) {
+          messages.push({ id: row.id, role: 'assistant', text: 'Interrupted', timestamp });
+          turnInterrupted = true;
+        } else if (outcome === 'failed' && !turnFailed) {
+          const detail = extractErrorText(data.error);
+          if (detail) {
+            messages.push({ id: row.id, role: 'assistant', text: formatErrorDisplayText(detail), timestamp, isError: true });
+            turnFailed = true;
+          }
+        }
+        break;
+      }
+      default:
+        // system, skill, agent-switched, location-switched: not part of the chat.
+        break;
+    }
+  }
+
+  return finishOpenCodeTranscript(sessionId, messages, settings, context, fallbackUpdatedAt, keepRunning);
 }
 
 interface NodeSqliteModule {
@@ -5071,18 +5837,261 @@ async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
   return cachedSqliteModule;
 }
 
-export async function readOpenCodeTranscript(
-  pane: HerdrPane,
-  opts?: TranscriptReaderOptions,
-): Promise<ChatTranscript | null> {
-  const sessionValue =
-    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+interface OpenCodeDb {
+  exec(sql: string): void;
+  prepare(sql: string): { all(...params: unknown[]): unknown[]; get(...params: unknown[]): unknown };
+  close(): void;
+}
 
-  if (!sessionValue && opts?.visibleText && isFreshOpenCodeScreen(opts.visibleText)) {
+/** Short: the read is synchronous, so a wait for OpenCode's lock holds up the whole server. */
+const OPENCODE_BUSY_TIMEOUT_MS = 500;
+/** The newest message rows read per session: plenty for MAX_MESSAGES chat rows. */
+const OPENCODE_MAX_MESSAGE_ROWS = 400;
+const OPENCODE_MAX_ROOT_SESSIONS = 200;
+const OPENCODE_SESSION_COLUMNS = [
+  'id',
+  'parent_id',
+  'directory',
+  'time_updated',
+  'time_archived',
+  'revert',
+  'model',
+  'time_busy',
+  'time_idle',
+];
+
+/**
+ * Reads OpenCode's database, which is in WAL mode and written while we read: open it read-only, wait briefly
+ * for a lock, and do every read in one transaction so messages and parts are one snapshot. Null if it failed.
+ */
+function readOpenCodeDb<T>(sqlite: NodeSqliteModule, dbPath: string, read: (db: OpenCodeDb) => T): T | null {
+  let db: OpenCodeDb | null = null;
+  let inTransaction = false;
+  try {
+    const Database = sqlite.DatabaseSync as unknown as new (
+      location: string,
+      options?: { readOnly?: boolean; timeout?: number },
+    ) => OpenCodeDb;
+    db = new Database(dbPath, { readOnly: true, timeout: OPENCODE_BUSY_TIMEOUT_MS });
+    db.exec(`PRAGMA busy_timeout = ${OPENCODE_BUSY_TIMEOUT_MS}`);
+    db.exec('BEGIN');
+    inTransaction = true;
+    return read(db);
+  } catch {
     return null;
+  } finally {
+    if (db) {
+      if (inTransaction) {
+        try {
+          db.exec('COMMIT');
+        } catch {
+          // The reads are done either way
+        }
+      }
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
+}
 
-  const dbPath = opts?.opencodeDbPath ?? getDefaultOpenCodeDbPath();
+type OpenCodeSessionTable = 'session_v2' | 'session';
+
+interface OpenCodeSchema {
+  tables: Set<string>;
+  /** The session tables' columns, which differ between versions (2.0 has no time_busy). */
+  sessionColumns: Map<OpenCodeSessionTable, Set<string>>;
+}
+
+function readOpenCodeSchema(db: OpenCodeDb): OpenCodeSchema {
+  const names = (rows: unknown[]) => new Set(rows.map((r) => asString(asRecord(r)?.name)).filter(Boolean));
+  const tables = names(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all());
+  const sessionColumns = new Map<OpenCodeSessionTable, Set<string>>();
+  for (const table of ['session_v2', 'session'] as const) {
+    if (tables.has(table)) sessionColumns.set(table, names(db.prepare('SELECT name FROM pragma_table_info(?)').all(table)));
+  }
+  return { tables, sessionColumns };
+}
+
+interface OpenCodeSessionRow {
+  id: string;
+  directory: string;
+  timeUpdated: number;
+  revert: unknown;
+  model: unknown;
+  /** Known where the session row records it (2.2+). */
+  idle?: boolean;
+}
+
+function selectOpenCodeSessions(
+  db: OpenCodeDb,
+  schema: OpenCodeSchema,
+  table: OpenCodeSessionTable,
+  clause: string,
+  params: unknown[],
+): OpenCodeSessionRow[] {
+  const columns = schema.sessionColumns.get(table);
+  if (!columns?.has('id')) return [];
+  const select = OPENCODE_SESSION_COLUMNS.filter((c) => columns.has(c)).join(', ');
+  return db
+    .prepare(`SELECT ${select} FROM ${table}${clause}`)
+    .all(...params)
+    .flatMap((raw): OpenCodeSessionRow[] => {
+      const rec = asRecord(raw);
+      const id = asString(rec?.id);
+      if (!rec || !id) return [];
+      const busyAt = typeof rec.time_busy === 'number' ? rec.time_busy : null;
+      const idleAt = typeof rec.time_idle === 'number' ? rec.time_idle : -1;
+      return [
+        {
+          id,
+          directory: asString(rec.directory),
+          timeUpdated: typeof rec.time_updated === 'number' ? rec.time_updated : 0,
+          revert: rec.revert,
+          model: rec.model,
+          // A session is running while time_busy > coalesce(time_idle, -1).
+          ...(columns.has('time_busy') ? { idle: !(busyAt !== null && busyAt > idleAt) } : {}),
+        },
+      ];
+    });
+}
+
+/** A session by id: session_v2 first (2.x, and 1.x sessions an upgrade copied there), then 1.x's session table. */
+function findOpenCodeSession(db: OpenCodeDb, schema: OpenCodeSchema, id: string): OpenCodeSessionRow | null {
+  for (const table of ['session_v2', 'session'] as const) {
+    const [row] = selectOpenCodeSessions(db, schema, table, ' WHERE id = ?', [id]);
+    if (row) return row;
+  }
+  return null;
+}
+
+/** The newest top-level sessions in a folder: not a subagent's (no parent), not archived. */
+function listOpenCodeRootSessions(db: OpenCodeDb, schema: OpenCodeSchema, targetCwd: string): OpenCodeSessionRow[] {
+  const byId = new Map<string, OpenCodeSessionRow>();
+  for (const table of ['session_v2', 'session'] as const) {
+    const columns = schema.sessionColumns.get(table);
+    if (!columns?.has('directory') || !columns.has('time_updated')) continue;
+    const filters = [
+      columns.has('parent_id') ? 'parent_id IS NULL' : '',
+      columns.has('time_archived') ? 'time_archived IS NULL' : '',
+    ].filter(Boolean);
+    const clause = `${filters.length > 0 ? ` WHERE ${filters.join(' AND ')}` : ''} ORDER BY time_updated DESC LIMIT ?`;
+    for (const row of selectOpenCodeSessions(db, schema, table, clause, [OPENCODE_MAX_ROOT_SESSIONS])) {
+      // 2.x stores the folder with forward slashes on Windows; normalizeFsPath compares either.
+      if (!byId.has(row.id) && normalizeFsPath(row.directory) === targetCwd) byId.set(row.id, row);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.timeUpdated - a.timeUpdated);
+}
+
+/** The newest row time of a session in one message store, or null when that store has none of its rows. */
+function openCodeStoreUpdatedAt(db: OpenCodeDb, table: 'session_message' | 'message', sessionId: string): number | null {
+  const rec = asRecord(
+    db.prepare(`SELECT count(*) AS n, max(time_updated) AS t FROM ${table} WHERE session_id = ?`).get(sessionId),
+  );
+  return Number(rec?.n ?? 0) > 0 ? Number(rec?.t ?? 0) : null;
+}
+
+function readOpenCodeV1Chat(
+  db: OpenCodeDb,
+  schema: OpenCodeSchema,
+  sessionId: string,
+  context: OpenCodeSessionContext,
+  fallbackUpdatedAt: number,
+): ChatTranscript | null {
+  // The newest rows before any /undo point, oldest first, and their parts.
+  let before = '';
+  const params: unknown[] = [sessionId];
+  if (context.revertMessageId) {
+    const at = asRecord(
+      db.prepare('SELECT time_created, id FROM message WHERE session_id = ? AND id = ?').get(sessionId, context.revertMessageId),
+    );
+    if (at) {
+      before = ' AND (time_created < ? OR (time_created = ? AND id < ?))';
+      params.push(at.time_created, at.time_created, at.id);
+    }
+  }
+  params.push(OPENCODE_MAX_MESSAGE_ROWS);
+  const tail = `SELECT id FROM message WHERE session_id = ?${before} ORDER BY time_created DESC, id DESC LIMIT ?`;
+  const messageRows = db
+    .prepare(`SELECT id, time_created, time_updated, data FROM message WHERE id IN (${tail}) ORDER BY time_created ASC, id ASC`)
+    .all(...params) as OpenCodeMessageRow[];
+  if (messageRows.length === 0) return null;
+  const partRows = schema.tables.has('part')
+    ? (db
+        .prepare(
+          `SELECT id, message_id, time_created, time_updated, data FROM part WHERE message_id IN (${tail}) ORDER BY message_id ASC, id ASC`,
+        )
+        .all(...params) as OpenCodePartRow[])
+    : [];
+  return parseOpenCodeSessionRows(sessionId, messageRows, partRows, fallbackUpdatedAt, context);
+}
+
+function readOpenCodeV2Chat(
+  db: OpenCodeDb,
+  schema: OpenCodeSchema,
+  sessionId: string,
+  context: OpenCodeSessionContext,
+  fallbackUpdatedAt: number,
+): ChatTranscript | null {
+  let before = '';
+  const params: unknown[] = [sessionId];
+  if (context.revertMessageId) {
+    const at = asRecord(
+      db.prepare('SELECT seq FROM session_message WHERE session_id = ? AND id = ?').get(sessionId, context.revertMessageId),
+    );
+    if (typeof at?.seq === 'number') {
+      before = ' AND seq < ?';
+      params.push(at.seq);
+    }
+  }
+  params.push(OPENCODE_MAX_MESSAGE_ROWS);
+  const tail = `SELECT id FROM session_message WHERE session_id = ?${before} ORDER BY seq DESC LIMIT ?`;
+  const messageRows = db
+    .prepare(`SELECT id, type, seq, time_created, time_updated, data FROM session_message WHERE id IN (${tail}) ORDER BY seq ASC`)
+    .all(...params) as OpenCodeV2MessageRow[];
+  if (messageRows.length === 0) return null;
+  // 2.2+ keeps assistant content in session_part rows; 2.0 keeps it inline in the message.
+  const partRows = schema.tables.has('session_part')
+    ? (db
+        .prepare(
+          `SELECT message_id, ordinal, type, data FROM session_part WHERE message_id IN (${tail}) ORDER BY message_id ASC, ordinal ASC`,
+        )
+        .all(...params) as OpenCodeV2PartRow[])
+    : [];
+  return parseOpenCodeV2SessionRows(sessionId, messageRows, partRows, fallbackUpdatedAt, context);
+}
+
+/**
+ * A session's chat. An upgrade keeps 1.x's message/part tables and copies sessions into session_message, so a
+ * session can be in both stores: read the one with its rows, the newer when both have them.
+ */
+function readOpenCodeSessionChat(
+  db: OpenCodeDb,
+  schema: OpenCodeSchema,
+  session: OpenCodeSessionRow,
+  fallbackUpdatedAt: number,
+): ChatTranscript | null {
+  const v2At = schema.tables.has('session_message') ? openCodeStoreUpdatedAt(db, 'session_message', session.id) : null;
+  const v1At = schema.tables.has('message') ? openCodeStoreUpdatedAt(db, 'message', session.id) : null;
+  if (v2At === null && v1At === null) return null;
+
+  const revertMessageId = asString(parseOpenCodeJson(session.revert)?.messageID).trim();
+  const context: OpenCodeSessionContext = {
+    ...(revertMessageId ? { revertMessageId } : {}),
+    ...(session.model !== undefined && session.model !== null ? { sessionModel: session.model } : {}),
+    ...(session.idle !== undefined ? { idle: session.idle } : {}),
+  };
+  const updatedAt = session.timeUpdated || fallbackUpdatedAt;
+  return v2At !== null && (v1At === null || v2At >= v1At)
+    ? readOpenCodeV2Chat(db, schema, session.id, context, updatedAt)
+    : readOpenCodeV1Chat(db, schema, session.id, context, updatedAt);
+}
+
+/** A database's change stamp. WAL writes land in the -wal file first, so its time and size count too. */
+async function statOpenCodeDb(dbPath: string): Promise<{ mtimeMs: number; size: number } | null> {
   let dbStat: fs.Stats;
   try {
     dbStat = await fs.promises.stat(dbPath);
@@ -5090,8 +6099,6 @@ export async function readOpenCodeTranscript(
   } catch {
     return null;
   }
-
-  // Include WAL file mtime/size in cache key since SQLite WAL writes update -wal before main db
   let walMtime = 0;
   let walSize = 0;
   try {
@@ -5101,111 +6108,112 @@ export async function readOpenCodeTranscript(
   } catch {
     // No active WAL file
   }
+  return { mtimeMs: Math.max(dbStat.mtimeMs, walMtime), size: dbStat.size + walSize };
+}
+
+function cacheOpenCodeChat(
+  cacheKey: string,
+  stamp: { mtimeMs: number; size: number },
+  transcript: ChatTranscript,
+): void {
+  transcriptCache.set(cacheKey, {
+    mtimeMs: stamp.mtimeMs,
+    size: stamp.size,
+    transcript,
+    continuedInSessionId: null,
+    titles: new Set(),
+  });
+}
+
+export async function readOpenCodeTranscript(
+  pane: HerdrPane,
+  opts?: TranscriptReaderOptions,
+): Promise<ChatTranscript | null> {
+  const sessionValue =
+    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
+  const visibleText = opts?.visibleText;
+
+  // The home screen starts a new conversation. After /new, OpenCode reports nothing until the first prompt, so
+  // herdr still has the previous session's id: the screen wins over it.
+  if (visibleText?.trim() && isFreshOpenCodeScreen(visibleText)) {
+    return null;
+  }
 
   const sqlite = await loadNodeSqlite();
   if (!sqlite) return null;
+  const dbPaths = await listOpenCodeDbPaths(opts);
 
-  const cwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
-  const targetCwd = cwd ? normalizeFsPath(cwd) : '';
-  const cacheKey = `opencode::${dbPath}::${sessionValue || targetCwd}`;
-  const combinedMtime = Math.max(dbStat.mtimeMs, walMtime);
-  const combinedSize = dbStat.size + walSize;
-
-  const cached = transcriptCache.get(cacheKey);
-  if (cached && cached.mtimeMs === combinedMtime && cached.size === combinedSize) {
-    return cached.transcript;
+  if (sessionValue) {
+    // The root session the TUI shows, or nothing: never another session of the folder.
+    for (const dbPath of dbPaths) {
+      const stamp = await statOpenCodeDb(dbPath);
+      if (!stamp) continue;
+      const cacheKey = `opencode::${dbPath}::${sessionValue}`;
+      const cached = transcriptCache.get(cacheKey);
+      if (cached && cached.mtimeMs === stamp.mtimeMs && cached.size === stamp.size) {
+        return cached.transcript;
+      }
+      const found = readOpenCodeDb(sqlite, dbPath, (db) => {
+        const schema = readOpenCodeSchema(db);
+        const session = findOpenCodeSession(db, schema, sessionValue);
+        return session
+          ? { chat: readOpenCodeSessionChat(db, schema, session, Math.round(stamp.mtimeMs)) }
+          : { missing: true as const };
+      });
+      // The read failed (database busy or unreadable): keep the chat read last rather than none.
+      if (!found) {
+        if (cached) return cached.transcript;
+        continue;
+      }
+      // Not in this database: a session has no row before its first prompt (or it was deleted).
+      if ('missing' in found) continue;
+      if (found.chat) cacheOpenCodeChat(cacheKey, stamp, found.chat);
+      return found.chat;
+    }
+    return null;
   }
 
-  let db: InstanceType<NodeSqliteModule['DatabaseSync']> | null = null;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  // No id (no herdr hook): a top-level session of this folder, the one on screen first. A blank screen (OpenCode
+  // still starting) shows none.
+  if (visibleText && isFreshOpenCodeScreen(visibleText)) return null;
+  const cwd = typeof pane.cwd === 'string' ? pane.cwd.trim() : '';
+  if (!cwd) return null;
+  const targetCwd = normalizeFsPath(cwd);
 
-    interface SessionRow {
-      id: string;
-      directory: string;
-      time_updated: number;
-    }
+  for (const dbPath of dbPaths) {
+    const stamp = await statOpenCodeDb(dbPath);
+    if (!stamp) continue;
+    const chat = readOpenCodeDb(sqlite, dbPath, (db) => {
+      const schema = readOpenCodeSchema(db);
+      const roots = listOpenCodeRootSessions(db, schema, targetCwd);
+      const readSession = (session: OpenCodeSessionRow): ChatTranscript | null => {
+        const cacheKey = `opencode::${dbPath}::${session.id}`;
+        const cached = transcriptCache.get(cacheKey);
+        if (cached && cached.mtimeMs === stamp.mtimeMs && cached.size === stamp.size) return cached.transcript;
+        const read = readOpenCodeSessionChat(db, schema, session, Math.round(stamp.mtimeMs));
+        if (read) cacheOpenCodeChat(cacheKey, stamp, read);
+        return read;
+      };
 
-    let matchedSessions: SessionRow[] = [];
-    if (sessionValue) {
-      const exact = db
-        .prepare('SELECT id, directory, time_updated FROM session WHERE id = ? LIMIT 1')
-        .get(sessionValue) as SessionRow | undefined;
-      if (exact) {
-        matchedSessions = [exact];
-      }
-    }
-
-    if (matchedSessions.length === 0 && targetCwd) {
-      const recentRows = db
-        .prepare(
-          'SELECT id, directory, time_updated FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 30',
-        )
-        .all() as SessionRow[];
-      matchedSessions = recentRows.filter(
-        (r) => typeof r.directory === 'string' && normalizeFsPath(r.directory) === targetCwd,
-      );
-    }
-
-    if (matchedSessions.length === 0) return null;
-
-    const readSession = (row: SessionRow): ChatTranscript | null => {
-      const msgRows = db!
-        .prepare(
-          'SELECT id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created ASC',
-        )
-        .all(row.id) as OpenCodeMessageRow[];
-      if (msgRows.length === 0) return null;
-      const partRows = db!
-        .prepare(
-          'SELECT id, message_id, time_created, time_updated, data FROM part WHERE session_id = ? ORDER BY time_created ASC',
-        )
-        .all(row.id) as OpenCodePartRow[];
-      return parseOpenCodeSessionRows(
-        row.id,
-        msgRows,
-        partRows,
-        typeof row.time_updated === 'number' ? row.time_updated : Math.round(combinedMtime),
-      );
-    };
-
-    let chosen: ChatTranscript | null = null;
-    if (opts?.visibleText && opts.visibleText.trim() && matchedSessions.length > 1) {
-      for (const s of matchedSessions.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
-        const candidate = readSession(s);
-        if (candidate && transcriptMatchesVisibleText(candidate, opts.visibleText)) {
-          chosen = candidate;
-          break;
+      if (visibleText?.trim()) {
+        for (const session of roots.slice(0, MAX_VISIBLE_MATCH_CANDIDATES)) {
+          const candidate = readSession(session);
+          if (candidate && transcriptMatchesVisibleText(candidate, visibleText)) return candidate;
         }
       }
-    }
-
-    if (!chosen) {
-      const newest = matchedSessions[0];
-      if (sessionValue || Date.now() - newest.time_updated < CWD_FALLBACK_MAX_AGE_MS) {
-        chosen = readSession(newest);
-      }
-    }
-
-    if (!chosen) return null;
-
-    transcriptCache.set(cacheKey, {
-      mtimeMs: combinedMtime,
-      size: combinedSize,
-      transcript: chosen,
-      continuedInSessionId: null,
-      titles: new Set(),
+      // Another OpenCode pane works in this folder: the newest session is as likely to be that pane's.
+      if (opts?.sharedCwd) return null;
+      const newest = roots[0];
+      return newest && Date.now() - newest.timeUpdated < CWD_FALLBACK_MAX_AGE_MS ? readSession(newest) : null;
     });
-    return chosen;
-  } catch {
-    return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Ignore close errors
-    }
+    if (chat) return chat;
   }
+  return null;
+}
+
+/** Pi's agent name as herdr may report it (lower-cased): "pi" or its symbol "π". */
+export function isPiAgentName(agentName: string): boolean {
+  return agentName === 'pi' || agentName === 'π';
 }
 
 const transcriptAdapters: TranscriptAdapter[] = [
@@ -5295,7 +6303,7 @@ const transcriptAdapters: TranscriptAdapter[] = [
   },
   {
     id: 'pi',
-    match: (agentName: string) => agentName === 'pi' || agentName === 'π',
+    match: isPiAgentName,
     read: async (pane: HerdrPane, opts?: TranscriptReaderOptions): Promise<ChatTranscript | null> => {
       return readPiTranscript(pane, opts);
     },

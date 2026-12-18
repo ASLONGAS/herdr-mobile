@@ -2,7 +2,7 @@
 // so they run here; test files are not part of the server build.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isRiskyOptionLabel, menuDigestLine } from '../../web/src/utils/menuSafety.js';
+import { isQuestionAnsweredByPrompt, isRiskyOptionLabel, menuDigestLine } from '../../web/src/utils/menuSafety.js';
 
 describe('menu safety: risky options and volatile text', () => {
   it('asks for a second tap on standing grants and destructive choices', () => {
@@ -51,5 +51,15 @@ describe('menu safety: risky options and volatile text', () => {
     differ('docker run -m 512m app', 'docker run -m 1024m app');
     differ('sleep 5s && deploy', 'sleep 50s && deploy');
     differ('running-migrations.sh --step 5m', 'running-migrations.sh --step 50m');
+  });
+
+  it('sends a tapped question option as a prompt only where a new message is the answer', () => {
+    for (const name of ['request_user_input_async', 'send_user_message', ' Request_User_Input_Async ']) {
+      assert.equal(isQuestionAnsweredByPrompt(name), true, name);
+    }
+    // These wait in the agent's own picker: a prompt would be typed into it, or arrive after the answer.
+    for (const name of ['AskUserQuestion', 'question', 'request_user_input', 'ask_user']) {
+      assert.equal(isQuestionAnsweredByPrompt(name), false, name);
+    }
   });
 });

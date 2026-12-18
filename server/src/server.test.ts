@@ -3623,6 +3623,177 @@ describe('Codex new sessions never show another session’s chat', () => {
   });
 });
 
+describe('OpenCode and Pi: a new session never shows the previous one', () => {
+  it('a Pi start screen hides the still-reported previous session on the card and in the chat', async () => {
+    clearTranscriptCaches();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-pi-new-card-'));
+    const freshPiScreen = [
+      ' pi v0.80.0',
+      ' escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more',
+      ' Press ctrl+o to show full startup help and loaded resources.',
+      '~',
+    ].join('\n');
+    try {
+      const file = path.join(root, 'previous.jsonl');
+      const at = '2026-12-18T01:00:00.000Z';
+      await fs.promises.writeFile(
+        file,
+        [
+          { type: 'session', version: 3, id: 'previous-1', timestamp: at, cwd: root },
+          {
+            type: 'message',
+            id: 'u1',
+            parentId: null,
+            timestamp: at,
+            message: { role: 'user', content: [{ type: 'text', text: 'Old question about the parser' }] },
+          },
+          {
+            type: 'message',
+            id: 'a1',
+            parentId: 'u1',
+            timestamp: at,
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Old answer about the parser' }],
+              provider: 'anthropic',
+              model: 'claude-sonnet-9',
+              stopReason: 'stop',
+            },
+          },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n') + '\n',
+      );
+      const mock = new MockHerdrClient();
+      // After /new, herdr still reports the previous session file until Pi writes the new one.
+      mock.snapshot.panes[0] = {
+        ...mock.snapshot.panes[0],
+        agent: 'pi',
+        cwd: root,
+        agent_session: { agent: 'pi', kind: 'path', value: file },
+      };
+      mock.snapshot.agents = [{ id: 'ag-1', pane_id: 'pane-agent', kind: 'pi', name: 'pi', status: 'idle' }];
+      mock.paneContent['pane-agent'] = { ansi: freshPiScreen, clean: freshPiScreen };
+
+      const app = createTestAppServer({ port: 0, herdrClient: mock, autoConnectHerdr: false });
+      const { port } = await app.start();
+      const baseUrl = `http://127.0.0.1:${port}`;
+      try {
+        const snapBody = (await (await fetch(`${baseUrl}/api/snapshot`)).json()) as { previews: Record<string, string> };
+        assert.equal(snapBody.previews['pane-agent'], '', 'The card shows neither the previous chat nor the start screen');
+        const fresh = (await (await fetch(`${baseUrl}/api/pane/pane-agent/messages`)).json()) as { chat: unknown };
+        assert.equal(fresh.chat, null);
+
+        // A screen showing the conversation brings the reported session back.
+        const convo = 'Old question about the parser\nOld answer about the parser';
+        mock.paneContent['pane-agent'] = { ansi: convo, clean: convo };
+        const back = (await (await fetch(`${baseUrl}/api/pane/pane-agent/messages`)).json()) as {
+          chat: ChatTranscript | null;
+        };
+        assert.equal(back.chat?.sessionId, 'previous-1');
+      } finally {
+        await app.close();
+      }
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('an OpenCode home screen hides the still-reported previous session on the card and in the chat', async (t) => {
+    type SqliteDb = {
+      exec(sql: string): void;
+      prepare(sql: string): { run(...params: unknown[]): unknown };
+      close(): void;
+    };
+    const sqliteModule = (await import('node:sqlite').catch(() => null)) as {
+      DatabaseSync?: new (location: string) => SqliteDb;
+    } | null;
+    const DatabaseSync = sqliteModule?.DatabaseSync;
+    if (!DatabaseSync) {
+      t.skip('node:sqlite is not available');
+      return;
+    }
+    clearTranscriptCaches();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'herdr-opencode-new-card-'));
+    const homeScreen = [
+      '█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█',
+      '█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀',
+      '▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀',
+      '┃  Ask anything',
+      '● Tip Use /share to share the current session',
+      'tab agents  ctrl+p commands',
+    ].join('\n');
+    try {
+      const dbPath = path.join(root, 'opencode.db');
+      const db = new DatabaseSync(dbPath);
+      const now = Date.now();
+      db.exec(`
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL,
+          directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL, revert TEXT, model TEXT,
+          time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_busy INTEGER, time_idle INTEGER,
+          time_archived INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+          seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+          type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));
+      `);
+      db.prepare(
+        `INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, version, time_created, time_updated)
+         VALUES ('ses_prev', 'global', NULL, 'slug', ?, '2.6.1', ?, ?)`,
+      ).run(root, now - 5000, now - 1000);
+      const addMessage = db.prepare(
+        'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      addMessage.run('msg_1', 'ses_prev', 'user', 1, now - 3000, now - 3000, JSON.stringify({ text: 'Old question about the cache', time: { created: now - 3000 } }));
+      addMessage.run('msg_2', 'ses_prev', 'assistant', 2, now - 2000, now - 2000, JSON.stringify({ agent: 'build', content: [], time: { created: now - 2000 } }));
+      db.prepare(
+        'INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run('msg_2', 'ses_prev', 0, 'text', now - 2000, now - 2000, JSON.stringify({ type: 'text', text: 'Old answer about the cache' }));
+      db.close();
+
+      const mock = new MockHerdrClient();
+      // After /new, herdr still reports the previous session id until the first prompt.
+      mock.snapshot.panes[0] = {
+        ...mock.snapshot.panes[0],
+        agent: 'opencode',
+        cwd: root,
+        agent_session: { agent: 'opencode', kind: 'id', value: 'ses_prev' },
+      };
+      mock.snapshot.agents = [{ id: 'ag-1', pane_id: 'pane-agent', kind: 'opencode', name: 'opencode', status: 'idle' }];
+      mock.paneContent['pane-agent'] = { ansi: homeScreen, clean: homeScreen };
+
+      const app = createTestAppServer({
+        port: 0,
+        herdrClient: mock,
+        autoConnectHerdr: false,
+        transcriptReaderOptions: { opencodeDbPath: dbPath },
+      });
+      const { port } = await app.start();
+      const baseUrl = `http://127.0.0.1:${port}`;
+      try {
+        const snapBody = (await (await fetch(`${baseUrl}/api/snapshot`)).json()) as { previews: Record<string, string> };
+        assert.equal(snapBody.previews['pane-agent'], '', 'The card shows neither the previous chat nor the logo');
+        const fresh = (await (await fetch(`${baseUrl}/api/pane/pane-agent/messages`)).json()) as { chat: unknown };
+        assert.equal(fresh.chat, null);
+
+        const convo = 'Old question about the cache\nOld answer about the cache';
+        mock.paneContent['pane-agent'] = { ansi: convo, clean: convo };
+        const back = (await (await fetch(`${baseUrl}/api/pane/pane-agent/messages`)).json()) as {
+          chat: ChatTranscript | null;
+        };
+        assert.equal(back.chat?.sessionId, 'ses_prev');
+      } finally {
+        await app.close();
+      }
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
 describe('model and reasoning effort in chats', () => {
   const ts = '2026-12-18T10:00:00Z';
   const replyMeta = (chat: ChatTranscript) =>

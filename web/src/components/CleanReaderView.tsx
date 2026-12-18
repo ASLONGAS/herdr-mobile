@@ -26,6 +26,7 @@ import {
 } from '../utils/format';
 import { formatBytes } from '../utils/images';
 import { formatModelEffort } from '../utils/agentSettings';
+import { isQuestionAnsweredByPrompt } from '../utils/menuSafety';
 import {
   InteractiveCommandCard,
   extractInteractiveCommandPanel,
@@ -647,7 +648,7 @@ interface StructuredQuestionData {
 }
 
 const QUESTION_TOOL_NAME_RE =
-  /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message)$/i;
+  /^(?:ask_user|AskUserQuestion|request_user_input|request_user_input_async|send_user_message|question)$/i;
 
 function parseStructuredQuestionTool(tool: ChatToolCall): StructuredQuestionData | null {
   if (!QUESTION_TOOL_NAME_RE.test(tool.name.trim())) return null;
@@ -1522,6 +1523,7 @@ export function CleanReaderView({
                       const canReplyDirectly = Boolean(
                         questionData &&
                           questionData.kind === 'questions' &&
+                          isQuestionAnsweredByPrompt(tool.name) &&
                           !hasLaterUserMsg &&
                           !interactivePanel &&
                           !chatIsCached &&

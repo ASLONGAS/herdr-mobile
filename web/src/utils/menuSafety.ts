@@ -32,6 +32,17 @@ export function isRiskyOptionLabel(label: string): boolean {
 }
 
 /**
+ * Question tools answered by a new user message (Codex request_user_input_async, send_user_message),
+ * so a tapped option can go as a prompt. The others (Claude AskUserQuestion, OpenCode question, Codex
+ * request_user_input) wait in the agent's own picker and take the answer as their result: the option
+ * panel answers a live one, while a prompt would be typed into that picker, or, once it is answered,
+ * reach the agent as an unrelated new message.
+ */
+export function isQuestionAnsweredByPrompt(toolName: string): boolean {
+  return /^(?:request_user_input_async|send_user_message)$/i.test(toolName.trim());
+}
+
+/**
  * Lines that tick on their own while a menu is up: a spinner frame, or the agent's activity line
  * (Working… / Thinking… / esc to interrupt / token and context counters).
  */

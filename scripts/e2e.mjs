@@ -1759,6 +1759,49 @@ async function runSuite6(browser) {
     // 1. Claude fixture
     writeClaudeSession(claudeProjectsDir, cwdClaude, 'claude-s6', [
       { type: 'user', uuid: 'cu1', timestamp: nowIso, message: { content: 'Inspect health checks' } },
+      // A question already answered in Claude Code's own picker: the answer is the tool result.
+      {
+        type: 'assistant',
+        uuid: 'ca0',
+        timestamp: nowIso,
+        message: {
+          id: 'cm0',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu-ask',
+              name: 'AskUserQuestion',
+              input: {
+                questions: [
+                  {
+                    question: 'Which check first?',
+                    header: 'Check',
+                    multiSelect: false,
+                    options: [
+                      { label: 'Liveness', description: 'Process is up' },
+                      { label: 'Readiness', description: 'Accepts traffic' },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'cu2',
+        timestamp: nowIso,
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu-ask',
+              content: 'User has answered your questions: "Which check first?"="Liveness".',
+            },
+          ],
+        },
+      },
       {
         type: 'assistant',
         uuid: 'ca1',
@@ -2104,8 +2147,16 @@ async function runSuite6(browser) {
     // Check Claude
     await page.locator('aside [role="button"]', { hasText: 'Claude Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Claude' }).waitFor({ state: 'visible' });
-    await main.locator('span', { hasText: /^Claude$/ }).waitFor({ state: 'visible' });
+    await main.locator('span', { hasText: /^Claude$/ }).first().waitFor({ state: 'visible' });
     assert.ok((await main.textContent())?.includes('Structured Claude transcript verified.'));
+    // An answered question shows its options, but a tap must not send one as a new prompt.
+    const askCard = main.getByTestId('structured-question-card').filter({ hasText: 'Which check first?' });
+    await askCard.waitFor({ state: 'visible' });
+    assert.equal(
+      await askCard.locator('button[data-testid="structured-question-option"]').count(),
+      0,
+      'An answered AskUserQuestion must not offer tap-to-send options',
+    );
 
     // Check Codex (cwd fallback without agent_session)
     await back.click();
