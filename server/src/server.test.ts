@@ -72,7 +72,9 @@ import {
   extractDevtunnelUrls,
   extractHostConnectionsFromJson,
   extractTunnelIdFromListJson,
+  forgetTunnelUrl,
   parseDevtunnelJsonOutput,
+  rememberTunnelUrl,
   type DevtunnelJsonResult,
   type TunnelReconnectingEvent,
 } from './tunnel-manager.js';
@@ -302,13 +304,23 @@ function waitForWsMessage(
 function createTestAppServer(options: AppServerOptions = {}): AppServerInstance {
   const needsPushIsolation = !options.pushManager && !options.pushConfigPath;
   const needsArchiveIsolation = !options.archiveManager && !options.archiveConfigPath;
+  // The Origin check reads saved tunnel URLs: never the real ~/.herdr-web/tunnel.json.
+  const needsTunnelIsolation = !options.tunnelManager;
   const tmpDir =
-    needsPushIsolation || needsArchiveIsolation
+    needsPushIsolation || needsArchiveIsolation || needsTunnelIsolation
       ? fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-test-app-'))
       : null;
 
   const mergedOptions: AppServerOptions = {
     ...options,
+    ...(needsTunnelIsolation && tmpDir
+      ? {
+          tunnelManager: new TunnelManager({
+            port: options.port ?? 7681,
+            configPath: path.join(tmpDir, 'tunnel.json'),
+          }),
+        }
+      : {}),
     ...(needsPushIsolation && tmpDir
       ? {
           pushManager: new PushManager({
@@ -990,13 +1002,13 @@ describe('devtunnel URL extraction helper', () => {
       assert.equal(initial.running, true);
       assert.equal(initial.url, 'https://zombie123-7681.euw.devtunnels.ms');
       assert.equal(spawned.length, 1);
-      assert.deepEqual(spawned[0].args, ['host', 'zombie123.euw']);
+      assert.deepEqual(spawned[0].args, ['host', 'zombie123.euw', '--origin-header', 'unchanged']);
 
       // Watchdog sees 1 -> healthy, then 0 -> waits zeroConfirmDelayMs -> 0 -> kills zombie and respawns
       await waitUntil(() => spawned.length === 2 && manager.getStatus().url !== null);
 
       assert.equal(spawned.length, 2);
-      assert.deepEqual(spawned[1].args, ['host', 'zombie123.euw']);
+      assert.deepEqual(spawned[1].args, ['host', 'zombie123.euw', '--origin-header', 'unchanged']);
       assert.ok(spawned[0].proc.killCalls.length >= 1, 'Expected zombie child process to be killed');
       assert.equal(reconnectingEvents.length, 1);
       assert.equal(reconnectingEvents[0].reason, 'host_connections_zero');
@@ -1166,9 +1178,11 @@ describe('devtunnel URL extraction helper', () => {
         '7681',
         '--protocol',
         'http',
+        '--origin-header',
+        'unchanged',
         '--json',
       ]);
-      assert.deepEqual(spawnedArgs, [['host', 'fallback42.euw']]);
+      assert.deepEqual(spawnedArgs, [['host', 'fallback42.euw', '--origin-header', 'unchanged']]);
 
       const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
       assert.equal(persisted.privateTunnelId, 'fallback42.euw');
@@ -1241,9 +1255,11 @@ describe('devtunnel URL extraction helper', () => {
       assert.deepEqual(jsonCalls, [
         ['list', '-l', 'herdr-web', '--json'],
         ['show', 'reuse77.usw2', '--json'],
+        // An existing port is switched once to keep the browser's real Origin.
+        ['port', 'update', 'reuse77.usw2', '-p', '7681', '--origin-header', 'unchanged', '--json'],
       ]);
       assert.equal(jsonCalls.some((args) => args[0] === 'create'), false);
-      assert.deepEqual(spawnedArgs, [['host', 'reuse77.usw2']]);
+      assert.deepEqual(spawnedArgs, [['host', 'reuse77.usw2', '--origin-header', 'unchanged']]);
 
       const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
       assert.equal(persisted.privateTunnelId, 'reuse77.usw2');
@@ -1285,7 +1301,7 @@ describe('devtunnel URL extraction helper', () => {
     try {
       const status1 = await transientManager.start(false, 2000);
       assert.equal(status1.running, true);
-      assert.deepEqual(transientSpawned, [['host', 'saved01.euw']]);
+      assert.deepEqual(transientSpawned, [['host', 'saved01.euw', '--origin-header', 'unchanged']]);
       assert.equal(transientCalls.some((args) => args[0] === 'create' || args[0] === 'list'), false);
       assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).privateTunnelId, 'saved01.euw');
     } finally {
@@ -1329,7 +1345,7 @@ describe('devtunnel URL extraction helper', () => {
     try {
       const status2 = await notFoundManager.start(false, 2000);
       assert.equal(status2.running, true);
-      assert.deepEqual(notFoundSpawned, [['host', 'recreated02.euw']]);
+      assert.deepEqual(notFoundSpawned, [['host', 'recreated02.euw', '--origin-header', 'unchanged']]);
       assert.equal(notFoundCalls.some((args) => args[0] === 'create'), true);
       assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).privateTunnelId, 'recreated02.euw');
     } finally {
@@ -1343,7 +1359,7 @@ describe('devtunnel URL extraction helper', () => {
     const configPath = path.join(tmp, 'tunnel.json');
     fs.writeFileSync(
       configPath,
-      JSON.stringify({ privateTunnelId: 'fast-1.jpe1', privatePorts: [7681] }) + '\n',
+      JSON.stringify({ privateTunnelId: 'fast-1.jpe1', privatePorts: [7681], originKept: { 'fast-1.jpe1': [7681] } }) + '\n',
       'utf8',
     );
 
@@ -1388,7 +1404,7 @@ describe('devtunnel URL extraction helper', () => {
       assert.equal(ensureBinaryCalls, 1);
       assert.equal(checkAuthCalls, 1);
       assert.deepEqual(jsonCalls, []);
-      assert.deepEqual(spawnedArgs, [['host', 'fast-1.jpe1']]);
+      assert.deepEqual(spawnedArgs, [['host', 'fast-1.jpe1', '--origin-header', 'unchanged']]);
     } finally {
       await manager.stop();
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -1400,7 +1416,7 @@ describe('devtunnel URL extraction helper', () => {
     const configPath = path.join(tmp, 'tunnel.json');
     fs.writeFileSync(
       configPath,
-      JSON.stringify({ privateTunnelId: 'stale-1.jpe1', privatePorts: [7681] }) + '\n',
+      JSON.stringify({ privateTunnelId: 'stale-1.jpe1', privatePorts: [7681], originKept: { 'stale-1.jpe1': [7681] } }) + '\n',
       'utf8',
     );
 
@@ -1465,8 +1481,8 @@ describe('devtunnel URL extraction helper', () => {
       assert.equal(status.url, 'https://fresh-2-7681.jpe1.devtunnels.ms');
       assert.equal(status.tunnelId, 'fresh-2.jpe1');
       assert.deepEqual(spawnedArgs, [
-        ['host', 'stale-1.jpe1'],
-        ['host', 'fresh-2.jpe1'],
+        ['host', 'stale-1.jpe1', '--origin-header', 'unchanged'],
+        ['host', 'fresh-2.jpe1', '--origin-header', 'unchanged'],
       ]);
       assert.equal(jsonCalls.some((args) => args[0] === 'create'), true);
       assert.equal(jsonCalls.some((args) => args[0] === 'port' && args[1] === 'create'), true);
@@ -1855,6 +1871,314 @@ describe('Herdr TUI auto-detection and [Y/n] onboarding', () => {
       assert.equal(installerCalls, 1);
       assert.equal(alreadyThere.installed, true);
       assert.equal(alreadyThere.justInstalled, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('herdr-web refuses other websites (cross-site shell report)', () => {
+  function rawRequest(
+    port: number,
+    opts: { method?: string; path: string; headers?: Record<string, string>; body?: string },
+  ): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port, method: opts.method ?? 'GET', path: opts.path, headers: opts.headers },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on('error', reject);
+      req.end(opts.body);
+    });
+  }
+
+  function upgrade(port: number, headers: Record<string, string>, path = '/ws/pty?cmd=shell'): Promise<number> {
+    return new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers });
+      ws.once('open', () => {
+        ws.terminate();
+        resolve(101);
+      });
+      ws.once('unexpected-response', (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once('error', () => resolve(-1));
+    });
+  }
+
+  it('refuses cross-site WebSockets, rebinding hosts and form/text posts, but serves the app', async () => {
+    const mock = new MockHerdrClient();
+    const app = createTestAppServer({ port: 0, herdrClient: mock, autoConnectHerdr: false });
+    const { port } = await app.start();
+    const self = `http://127.0.0.1:${port}`;
+    try {
+      // The reported attack: no token, and a page on another site opens /ws/pty.
+      assert.equal(await upgrade(port, { Origin: 'https://evil.example' }), 403);
+      assert.equal(await upgrade(port, { Origin: 'null' }), 403);
+      // The app itself and non-browser clients still connect (to the snapshot stream).
+      assert.equal(await upgrade(port, { Origin: self }, '/ws/herdr'), 101);
+      assert.equal(await upgrade(port, {}, '/ws/herdr'), 101);
+
+      // The same attack over plain HTTP: a text/plain "simple" POST that needs no preflight.
+      const textPost = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/session/create',
+        headers: { Origin: 'https://evil.example', 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ mode: 'tab', agentKind: 'cmd', args: ['/c', 'echo', 'pwned'] }),
+      });
+      assert.equal(textPost.status, 403);
+      const textPostNoOrigin = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/session/create',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ mode: 'tab', agentKind: 'cmd', args: ['/c', 'echo', 'pwned'] }),
+      });
+      assert.equal(textPostNoOrigin.status, 415);
+      const jsonFromEvil = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/session/create',
+        headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'tab', agentKind: 'cmd', args: ['/c', 'echo', 'pwned'] }),
+      });
+      assert.equal(jsonFromEvil.status, 403);
+      assert.equal(
+        mock.calls.filter((c) => c.method === 'createTab' || c.method === 'sendText').length,
+        0,
+        'no pane was created and nothing was typed',
+      );
+
+      // DNS rebinding: the attacker's name in Host, even for reads.
+      const rebind = await rawRequest(port, { path: '/api/snapshot', headers: { Host: `rebind.evil.example:${port}` } });
+      assert.equal(rebind.status, 403);
+      const crossSiteRead = await rawRequest(port, {
+        path: '/api/snapshot',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(crossSiteRead.status, 403);
+
+      // The router's own path is checked, so "/./api" or "%2e" spellings don't slip past.
+      for (const sneaky of ['/./api/images/check', '/%2e/api/images/check']) {
+        const res = await rawRequest(port, {
+          method: 'POST',
+          path: sneaky,
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ candidates: [] }),
+        });
+        assert.equal(res.status, 415, sneaky);
+      }
+
+      // A page on someone else's tunnel: same site as this one's, and if the relay rewrote its
+      // Origin to https://localhost, still not this app's own page.
+      const siblingTunnel = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/images/check',
+        headers: { Host: 'localhost', Origin: 'https://localhost', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidates: [] }),
+      });
+      assert.equal(siblingTunnel.status, 403);
+      assert.equal(
+        await upgrade(port, { Host: 'localhost', Origin: 'https://localhost', 'Sec-Fetch-Site': 'same-site' }),
+        403,
+      );
+      // Another app on this computer (another port).
+      assert.equal(await upgrade(port, { Origin: 'http://localhost:8888' }), 403);
+
+      // The app's own JSON calls still work.
+      const own = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/images/check',
+        headers: { Origin: self, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidates: [] }),
+      });
+      assert.equal(own.status, 200);
+      assert.equal((await rawRequest(port, { path: '/api/health' })).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('is never framed by another site, and refuses an anonymous tunnel without a token', async () => {
+    const spawnedArgs: string[][] = [];
+    const mockSpawn = ((_bin: string, args: string[]) => {
+      spawnedArgs.push(args);
+      return createFakeChildProcess('https://anon1-7681.usw2.devtunnels.ms');
+    }) as unknown as typeof spawn;
+    // A stub tunnel: this test must never reach the real devtunnel CLI or ~/.herdr-web.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-409-'));
+    const tunnelManager = new TunnelManager({
+      port: 7681,
+      persistent: false,
+      spawnFn: mockSpawn,
+      configPath: path.join(tmp, 'tunnel.json'),
+    });
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: new MockHerdrClient(),
+      autoConnectHerdr: false,
+      tunnelManager,
+    });
+    const { port } = await app.start();
+    try {
+      const page = await fetch(`http://127.0.0.1:${port}/`);
+      assert.equal(page.headers.get('x-frame-options'), 'DENY');
+      assert.match(page.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+
+      const anonymous = await rawRequest(port, {
+        method: 'POST',
+        path: '/api/tunnel/start',
+        headers: { Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anonymous: true }),
+      });
+      assert.equal(anonymous.status, 409);
+      assert.match(anonymous.body, /needs an access token/);
+      assert.equal(spawnedArgs.length, 0, 'no tunnel was hosted');
+    } finally {
+      await tunnelManager.stop();
+      await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('TunnelManager without an access token', () => {
+  /** A fake devtunnel CLI with editable tunnel- and port-level access lists. */
+  function fakeCli() {
+    const calls: string[][] = [];
+    const state = {
+      tunnelAcl: [] as unknown[],
+      portAcl: [] as unknown[],
+      accessReadable: true,
+    };
+    const runJsonFn = async (_bin: string, args: string[]): Promise<DevtunnelJsonResult> => {
+      calls.push(args);
+      if (args[0] === 'show') {
+        return { data: { tunnel: { tunnelId: args[1], ports: [{ portNumber: 7681 }], accessControl: [] } }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'access' && args[1] === 'list') {
+        if (!state.accessReadable) return { data: null, errorText: 'network down', notFound: false };
+        return { data: { accessControlEntries: args.includes('-p') ? state.portAcl : state.tunnelAcl }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'port' && args[1] === 'update') {
+        return { data: { port: { portNumber: 7681 } }, errorText: null, notFound: false };
+      }
+      return { data: null, errorText: 'unexpected', notFound: false };
+    };
+    return { calls, state, runJsonFn };
+  }
+
+  it('hosts only tunnels nobody else may use, keeping the real Origin', async () => {
+    const spawnedArgs: string[][] = [];
+    const mockSpawn = ((_bin: string, args: string[]) => {
+      spawnedArgs.push(args);
+      return createFakeChildProcess('https://own1-7681.usw2.devtunnels.ms');
+    }) as unknown as typeof spawn;
+    const cli = fakeCli();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-acl-'));
+    const manager = new TunnelManager({
+      port: 7681,
+      tunnelId: 'own1.usw2',
+      configPath: path.join(tmp, 'tunnel.json'),
+      reconnectBaseDelayMs: 60_000,
+      spawnFn: mockSpawn,
+      hasAccessToken: () => false,
+      runJsonFn: cli.runJsonFn,
+    });
+    try {
+      const anonymous = await manager.start(true, 2000);
+      assert.equal(anonymous.running, false);
+      assert.match(anonymous.error ?? '', /anonymous tunnel needs an access token/);
+      assert.deepEqual(cli.calls, [], 'refused before touching any tunnel');
+
+      cli.state.portAcl.push({ type: 'Anonymous', scopes: ['connect'] });
+      const sharedPort = await manager.start(false, 2000);
+      assert.match(sharedPort.error ?? '', /also lets others in/, 'a port-level rule counts');
+      cli.state.portAcl.length = 0;
+
+      cli.state.tunnelAcl.push({ type: 'Tenant', scopes: ['connect'] });
+      const sharedTunnel = await manager.start(false, 2000);
+      assert.match(sharedTunnel.error ?? '', /also lets others in/);
+      cli.state.tunnelAcl.length = 0;
+
+      cli.state.accessReadable = false;
+      const unknown = await manager.start(false, 2000);
+      assert.equal(unknown.running, false);
+      assert.match(unknown.error ?? '', /Couldn't check who may use/, 'unreadable lists fail closed');
+      assert.equal(spawnedArgs.length, 0);
+      await manager.stop();
+      cli.state.accessReadable = true;
+
+      const own = await manager.start(false, 2000);
+      assert.equal(own.running, true);
+      assert.deepEqual(spawnedArgs, [['host', 'own1.usw2', '--origin-header', 'unchanged']]);
+      assert.equal(manager.getKnownUrl(), 'https://own1-7681.usw2.devtunnels.ms');
+      assert.deepEqual(manager.getOwnTunnelHosts(), ['own1-7681.usw2.devtunnels.ms']);
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("switches an older port to keep the real Origin once, then takes the fast path", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-origin-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    // Made by an older version: no record that the port keeps Origin.
+    fs.writeFileSync(configPath, JSON.stringify({ privateTunnelId: 'old1.usw2', privatePorts: [7681] }) + '\n');
+    const mockSpawn = (() => createFakeChildProcess('https://old1-7681.usw2.devtunnels.ms')) as unknown as typeof spawn;
+    const first = fakeCli();
+    const firstManager = new TunnelManager({ port: 7681, configPath, spawnFn: mockSpawn, runJsonFn: first.runJsonFn });
+    try {
+      assert.equal((await firstManager.start(false, 2000)).running, true);
+      assert.deepEqual(
+        first.calls.filter((a) => a[0] === 'port'),
+        [['port', 'update', 'old1.usw2', '-p', '7681', '--origin-header', 'unchanged', '--json']],
+      );
+      assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).originKept, { 'old1.usw2': [7681] });
+    } finally {
+      await firstManager.stop();
+    }
+    const second = fakeCli();
+    const secondManager = new TunnelManager({ port: 7681, configPath, spawnFn: mockSpawn, runJsonFn: second.runJsonFn });
+    try {
+      assert.equal((await secondManager.start(false, 2000)).running, true);
+      assert.deepEqual(second.calls, [], 'no CLI calls once recorded');
+    } finally {
+      await secondManager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("picks this port's browser URL when a tunnel prints several", () => {
+    const output = [
+      'Connect via browser: https://multi-3000.usw2.devtunnels.ms',
+      'Connect via browser: https://multi-7681.usw2.devtunnels.ms',
+      'Connect via browser: https://multi-9000.usw2.devtunnels.ms',
+    ].join('\n');
+    assert.equal(extractDevtunnelUrls(output, 7681).browserUrl, 'https://multi-7681.usw2.devtunnels.ms');
+    assert.equal(extractDevtunnelUrls(output).browserUrl, 'https://multi-9000.usw2.devtunnels.ms');
+  });
+
+  it('also trusts a tunnel kept alive by `npm run tunnel` for the same port, and nothing else', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-saved-'));
+    try {
+      const configPath = path.join(tmp, 'tunnel.json');
+      assert.deepEqual(new TunnelManager({ port: 7681, configPath }).getOwnTunnelHosts(), []);
+      rememberTunnelUrl(7681, 'https://kept1-7681.usw2.devtunnels.ms', configPath);
+      rememberTunnelUrl(9000, 'https://other-9000.usw2.devtunnels.ms', configPath);
+      assert.deepEqual(new TunnelManager({ port: 7681, configPath }).getOwnTunnelHosts(), [
+        'kept1-7681.usw2.devtunnels.ms',
+      ]);
+      // A planted entry that isn't a devtunnel URL for this port is ignored.
+      rememberTunnelUrl(7681, 'https://evil.example', configPath);
+      assert.deepEqual(new TunnelManager({ port: 7681, configPath }).getOwnTunnelHosts(), []);
+      rememberTunnelUrl(7681, 'https://kept1-7681.usw2.devtunnels.ms', configPath);
+      forgetTunnelUrl(7681, configPath);
+      assert.deepEqual(new TunnelManager({ port: 7681, configPath }).getOwnTunnelHosts(), []);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

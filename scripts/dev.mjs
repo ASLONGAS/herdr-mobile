@@ -88,6 +88,8 @@ for (const svc of SERVICES) {
     env: {
       ...process.env,
       FORCE_COLOR: isTty ? '1' : '0',
+      // The Vite dev page (port 5173) proxies the API: let the server accept its Origin.
+      HERDR_WEB_DEV_ORIGIN_PORTS: '5173',
     },
   });
 

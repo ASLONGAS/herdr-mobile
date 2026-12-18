@@ -170,10 +170,10 @@ npx herdr-mobile
 > [!NOTE]
 > **Local-first by default.** Your code, transcripts, and terminal streams never pass through any third-party app server.
 
-- **Private by default**: `--tunnel` creates a **private** Microsoft DevTunnel (`Access control: {}`) that returns `401 Unauthorized` to anyone not authenticated as your account. Never pass `--public` without `--token`.
+- **Private by default**: `--tunnel` creates a **private** Microsoft DevTunnel (`Access control: {}`) that returns `401 Unauthorized` to anyone not authenticated as your account.
 - **Loopback binding**: the local server binds strictly to `127.0.0.1:7681` unless you explicitly set `--host 0.0.0.0`.
-- **Optional second lock**: pass `--token <secret>` (or `HERDR_WEB_TOKEN`) to require a bearer/cookie passphrase on top of DevTunnel authentication.
-
+- **Other websites are refused** (since v0.4.10): a browser lets any page reach `127.0.0.1`, so the server only takes API and WebSocket calls from its own pages. It checks `Host` and `Origin` (a page on this computer must use herdr-mobile's own port), requires `Sec-Fetch-Site: same-origin`, only takes JSON posts, and can't be framed. The tunnel passes the real `Origin` through (`--origin-header unchanged`), so pages on other people's `*.devtunnels.ms` tunnels are refused too. Behind your own reverse proxy, add its host name with `--allow-host`.
+- **Token when others could connect**: with `--host 0.0.0.0` (LAN), `--public` (anonymous tunnel) or `--allow-host` (proxy), a token is always required. If you don't pass `--token`, one is created in `~/.herdr-web/token`, readable only by you, and printed once. Without a token, herdr-mobile won't host an anonymous tunnel or one whose access list lets others in. You can still add `--token <secret>` (or `HERDR_WEB_TOKEN`) as a second lock anywhere.
 ---
 
 ## ⚙️ CLI Options
@@ -187,9 +187,10 @@ herdr-mobile [options]
 | `--tunnel` | `false` | Start persistent private Microsoft DevTunnel + print QR code |
 | `--port`, `-p <port>` | `7681` | HTTP & WebSocket port (`PORT` env var) |
 | `--host <host>` | `127.0.0.1` | Bind host (`HOST` env var) |
-| `--token <secret>` | *(none)* | Optional bearer / `HttpOnly` cookie auth token (`HERDR_WEB_TOKEN`) |
+| `--token <secret>` | *(none; auto with `--public` or a LAN `--host`)* | Bearer / `HttpOnly` cookie access token (`HERDR_WEB_TOKEN`) |
+| `--allow-host <host>` | — | Also accept this host name, e.g. your reverse proxy's; comma-separated (`HERDR_WEB_ALLOWED_HOSTS`) |
 | `--tunnel-id <id>` | *(auto)* | Pin a specific DevTunnel ID (`HERDR_TUNNEL_ID`) |
-| `--public` | `false` | Allow anonymous DevTunnel access (pair with `--token`) |
+| `--public` | `false` | Allow anonymous DevTunnel access (a token is then required) |
 | `--session <name>` | *(default)* | Target a specific named Herdr session (`HERDR_SESSION`) |
 | `--socket <path>` | *(auto)* | Override Herdr socket / Windows Named Pipe path |
 | `--version`, `-v` | — | Print installed version |

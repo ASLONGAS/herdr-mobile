@@ -25,7 +25,18 @@ interface PersistedTunnelConfig {
   anonymousTunnelId?: string;
   privatePorts?: number[];
   anonymousPorts?: number[];
+  /** URL per port of a tunnel hosted by another process (`npm run tunnel`), for the server's Origin check. */
+  urls?: Record<string, string>;
+  /** Tunnel id → ports whose stored settings keep the browser's real Origin. */
+  originKept?: Record<string, number[]>;
 }
+
+/**
+ * Keep the browser's real Origin. By default devtunnel rewrites it to https://localhost, and
+ * every *.devtunnels.ms page is the same site, so anyone's tunnel page would pass as this app.
+ * The setting is stored on the tunnel port and also given to `devtunnel host`.
+ */
+const KEEP_ORIGIN_ARGS = ['--origin-header', 'unchanged'];
 
 function getDefaultConfigPath(): string {
   return path.join(os.homedir(), '.herdr-web', 'tunnel.json');
@@ -50,6 +61,42 @@ function savePersistedConfig(configPath: string, data: PersistedTunnelConfig): v
     fs.writeFileSync(configPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
   } catch {
     // Non-fatal if config cannot be persisted
+  }
+}
+
+/**
+ * Saves the URL of a tunnel hosted outside the server process (scripts/tunnel.mjs), so a
+ * server on that port accepts pages coming through it.
+ */
+export function rememberTunnelUrl(port: number, url: string, configPath = getDefaultConfigPath()): void {
+  const saved = loadPersistedConfig(configPath);
+  if (saved.urls?.[String(port)] === url) return;
+  saved.urls = { ...(saved.urls ?? {}), [String(port)]: url };
+  savePersistedConfig(configPath, saved);
+}
+
+/** Drops that URL again when the separate tunnel stops. */
+export function forgetTunnelUrl(port: number, configPath = getDefaultConfigPath()): void {
+  const saved = loadPersistedConfig(configPath);
+  if (!saved.urls?.[String(port)]) return;
+  const urls = { ...saved.urls };
+  delete urls[String(port)];
+  saved.urls = urls;
+  savePersistedConfig(configPath, saved);
+}
+
+/** Only a devtunnel URL for this exact port counts (the file is not a place to add any host). */
+export function isTunnelUrlForPort(url: string | null | undefined, port: number): boolean {
+  if (!url) return false;
+  return new RegExp(`^https://[a-z0-9-]+-${port}\\.[a-z0-9]+\\.devtunnels\\.ms/?$`, 'i').test(url.trim());
+}
+
+function hostOfUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.toLowerCase() || null;
+  } catch {
+    return null;
   }
 }
 
@@ -266,10 +313,15 @@ export function cleanMatchedUrl(raw: string): string {
   return raw.replace(/[.,;:)\]}>'"]+$/g, '');
 }
 
-export function extractDevtunnelUrls(text: string): {
+export function extractDevtunnelUrls(
+  text: string,
+  port?: number,
+): {
   browserUrl: string | null;
   anyUrl: string | null;
 } {
+  // A tunnel with several ports prints a browser URL for each: keep this port's.
+  const portTag = port ? `-${port}.` : null;
   const clean = stripAnsi(text);
   const lines = clean.split(/\r?\n/);
   let browserUrl: string | null = null;
@@ -283,7 +335,10 @@ export function extractDevtunnelUrls(text: string): {
       const cleaned = cleanMatchedUrl(raw);
       if (!cleaned) continue;
       if (isBrowserLine) {
-        browserUrl = cleaned;
+        const currentFits = browserUrl !== null && (!portTag || browserUrl.includes(portTag));
+        if (!currentFits || !portTag || cleaned.includes(portTag)) {
+          browserUrl = cleaned;
+        }
       }
       if (!anyUrl || (!/-inspect\./i.test(cleaned) && /-inspect\./i.test(anyUrl))) {
         anyUrl = cleaned;
@@ -324,6 +379,27 @@ export interface TunnelManagerOptions {
   ) => Promise<DevtunnelResolution>;
   checkAuthFn?: (binPath: string) => Promise<DevtunnelAuthStatus>;
   runJsonFn?: (binPath: string, args: string[]) => Promise<DevtunnelJsonResult>;
+  /**
+   * Whether herdr-mobile requires its access token. Without one, it refuses to host a
+   * tunnel that lets anyone but its owner in (anonymous, tenant, organization…).
+   */
+  hasAccessToken?: () => boolean;
+}
+
+/** True when a tunnel's access list lets anyone besides its owner connect. */
+export function tunnelLetsOthersIn(info: unknown): boolean {
+  if (!info || typeof info !== 'object') return false;
+  const tunnel = ('tunnel' in info ? (info as { tunnel: unknown }).tunnel : info) as Record<string, unknown> | null;
+  if (!tunnel || typeof tunnel !== 'object') return false;
+  const raw = tunnel.accessControl ?? tunnel.accessControlEntries;
+  const entries = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { entries?: unknown }).entries)
+      ? (raw as { entries: unknown[] }).entries
+      : [];
+  return entries.some(
+    (entry) => !(entry && typeof entry === 'object' && (entry as { isDeny?: unknown }).isDeny === true),
+  );
 }
 
 export class TunnelManager extends EventEmitter {
@@ -343,6 +419,9 @@ export class TunnelManager extends EventEmitter {
   private checkAuthFn: (binPath: string) => Promise<DevtunnelAuthStatus>;
   private runJsonFn: (binPath: string, args: string[]) => Promise<DevtunnelJsonResult>;
   private hasCustomRunJsonFn: boolean;
+  private hasAccessTokenFn: () => boolean;
+  private lastKnownUrl: string | null = null;
+  private savedHostCache: { at: number; host: string | null } | null = null;
   private resolvedBinPath: string | null = null;
   private cliSource: DevtunnelBinarySource | null = null;
   private lastAuthOkAt = 0;
@@ -395,6 +474,8 @@ export class TunnelManager extends EventEmitter {
       (isMockSpawn ? async () => ({ loggedIn: true }) : (binPath) => checkDevtunnelAuth(binPath));
     this.runJsonFn = options.runJsonFn ?? runDevtunnelJsonResult;
     this.hasCustomRunJsonFn = Boolean(options.runJsonFn);
+    // The app server always passes this; bare TunnelManager users (tests) keep the old behavior.
+    this.hasAccessTokenFn = options.hasAccessToken ?? (() => true);
     this.checkHostConnectionsFn =
       options.checkHostConnections ??
       (async (tunnelId: string) => {
@@ -409,6 +490,31 @@ export class TunnelManager extends EventEmitter {
   setPort(port: number, localUrl?: string): void {
     this.port = port;
     this.localUrl = localUrl ?? `http://127.0.0.1:${port}`;
+  }
+
+  /**
+   * This server's own tunnel URL, kept across reconnects (the status URL is cleared while
+   * the tunnel reconnects, but the phone's page still comes from the same host).
+   */
+  getKnownUrl(): string | null {
+    return this.url ?? this.lastKnownUrl;
+  }
+
+  /**
+   * Host names of this user's own tunnels to this port: the one this process hosts, plus one
+   * kept alive by `npm run tunnel` in another terminal. Pages there are this app's own.
+   */
+  getOwnTunnelHosts(): string[] {
+    const now = Date.now();
+    if (!this.savedHostCache || now - this.savedHostCache.at > 5000) {
+      const savedUrl = loadPersistedConfig(this.configPath).urls?.[String(this.port)];
+      this.savedHostCache = {
+        at: now,
+        host: isTunnelUrlForPort(savedUrl, this.port) ? hostOfUrl(savedUrl) : null,
+      };
+    }
+    const hosts = [hostOfUrl(this.getKnownUrl()), this.savedHostCache.host];
+    return hosts.filter((h): h is string => Boolean(h));
   }
 
   getStatus(): TunnelStatus {
@@ -688,12 +794,14 @@ export class TunnelManager extends EventEmitter {
     let existingInfo: Record<string, unknown> | null = null;
 
     // Fast path: reuse saved tunnel ID + confirmed port with zero preflight CLI calls
+    // (once that port is known to keep the browser's real Origin).
     if (
       !forceVerify &&
       !this.configuredTunnelId &&
       tunnelId &&
       Array.isArray(saved[portsKey]) &&
-      saved[portsKey].includes(this.port)
+      saved[portsKey].includes(this.port) &&
+      Boolean(saved.originKept?.[tunnelId]?.includes(this.port))
     ) {
       return tunnelId;
     }
@@ -758,8 +866,9 @@ export class TunnelManager extends EventEmitter {
       }
     }
 
-    // Step D: Ensure the requested port exists on this persistent tunnel
+    // Step D: Ensure the requested port exists on this persistent tunnel, keeping the real Origin
     let portConfirmed = hasPortInTunnelJson(existingInfo, this.port);
+    let originKept = Boolean(saved.originKept?.[tunnelId]?.includes(this.port));
     if (!portConfirmed) {
       const portRes = await this.runJsonFn(binPath, [
         'port',
@@ -769,16 +878,31 @@ export class TunnelManager extends EventEmitter {
         String(this.port),
         '--protocol',
         'http',
+        ...KEEP_ORIGIN_ARGS,
         '--json',
       ]);
-      if (
-        portRes.data !== null ||
-        (portRes.errorText !== null && /already\s+exists|conflict|409/i.test(portRes.errorText))
-      ) {
+      if (portRes.data !== null) {
+        portConfirmed = true;
+        originKept = true;
+      } else if (portRes.errorText !== null && /already\s+exists|conflict|409/i.test(portRes.errorText)) {
         portConfirmed = true;
       }
     }
+    // A port made by an older version still rewrites Origin: change it once.
+    if (portConfirmed && !originKept) {
+      const updateRes = await this.runJsonFn(binPath, [
+        'port',
+        'update',
+        tunnelId,
+        '-p',
+        String(this.port),
+        ...KEEP_ORIGIN_ARGS,
+        '--json',
+      ]);
+      originKept = updateRes.data !== null || updateRes.errorText === null;
+    }
 
+    let dirty = false;
     if (!this.configuredTunnelId && portConfirmed) {
       const existingPorts = Array.isArray(saved[portsKey])
         ? saved[portsKey].filter((p): p is number => typeof p === 'number' && Number.isInteger(p))
@@ -786,11 +910,29 @@ export class TunnelManager extends EventEmitter {
       if (!existingPorts.includes(this.port)) {
         saved[savedKey] = tunnelId;
         saved[portsKey] = [...existingPorts, this.port];
-        savePersistedConfig(this.configPath, saved);
+        dirty = true;
       }
     }
+    if (originKept) {
+      const kept = saved.originKept?.[tunnelId] ?? [];
+      if (!kept.includes(this.port)) {
+        saved.originKept = { ...(saved.originKept ?? {}), [tunnelId]: [...kept, this.port] };
+        dirty = true;
+      }
+    }
+    if (dirty) savePersistedConfig(this.configPath, saved);
 
     return tunnelId;
+  }
+
+  /** Stops trying: the tunnel would let people in that it shouldn't. */
+  private refuseTunnel(message: string): TunnelStatus {
+    this.running = false;
+    this.desiredRunning = false;
+    this.clearTimers();
+    this.error = message;
+    this.emitStatus();
+    return this.getStatus();
   }
 
   private setAuthRequiredError(binPath: string, source: DevtunnelBinarySource): void {
@@ -845,6 +987,14 @@ export class TunnelManager extends EventEmitter {
     this.recentOutput = [];
     this.emitStatus();
 
+    // Without a token, anyone with an anonymous link could open a shell: refuse before
+    // creating or touching any tunnel.
+    if (anonymous && !this.hasAccessTokenFn()) {
+      return this.refuseTunnel(
+        'An anonymous tunnel needs an access token. Restart herdr-mobile with --public (it creates one) or --token.',
+      );
+    }
+
     let resolution: DevtunnelResolution;
     try {
       resolution = await this.ensureCliReady();
@@ -892,10 +1042,42 @@ export class TunnelManager extends EventEmitter {
       return this.getStatus();
     }
 
+    // Without a token, only the owner may come in: check the tunnel's and this port's access
+    // lists. If they can't be read, don't host now; try again shortly.
+    if (!this.hasAccessTokenFn() && persistentId) {
+      const [tunnelLevel, portLevel] = await Promise.all([
+        this.runJsonFn(binPath, ['access', 'list', persistentId, '--json']),
+        this.runJsonFn(binPath, ['access', 'list', persistentId, '-p', String(this.port), '--json']),
+      ]);
+      if (!this.running || !this.desiredRunning) {
+        return this.getStatus();
+      }
+      if (tunnelLevel.data === null || portLevel.data === null) {
+        this.running = false;
+        this.error = `Couldn't check who may use devtunnel ${persistentId}; trying again.`;
+        this.emitStatus();
+        this.scheduleReconnect('process_error', { error: this.error });
+        return this.getStatus();
+      }
+      if (tunnelLetsOthersIn(tunnelLevel.data) || tunnelLetsOthersIn(portLevel.data)) {
+        return this.refuseTunnel(
+          `This devtunnel (${persistentId}) also lets others in. Restart herdr-mobile with --token, or make it private again: devtunnel access reset ${persistentId}`,
+        );
+      }
+    }
+
     this.activeTunnelId = persistentId;
     const args = persistentId
-      ? ['host', persistentId]
-      : ['host', '-p', String(this.port), '--protocol', 'http', ...(anonymous ? ['--allow-anonymous'] : [])];
+      ? ['host', persistentId, ...KEEP_ORIGIN_ARGS]
+      : [
+          'host',
+          '-p',
+          String(this.port),
+          '--protocol',
+          'http',
+          ...KEEP_ORIGIN_ARGS,
+          ...(anonymous ? ['--allow-anonymous'] : []),
+        ];
 
     let child: ChildProcess;
     try {
@@ -955,6 +1137,7 @@ export class TunnelManager extends EventEmitter {
           return;
         }
         this.url = nextUrl;
+        this.lastKnownUrl = nextUrl;
         if (isBrowser) this.hasBrowserUrl = true;
         this.error = null;
         this.authRequired = false;
@@ -985,7 +1168,7 @@ export class TunnelManager extends EventEmitter {
           }
         }
 
-        const { browserUrl, anyUrl } = extractDevtunnelUrls(buffer);
+        const { browserUrl, anyUrl } = extractDevtunnelUrls(buffer, this.port);
         if (browserUrl) {
           void handleUrlFound(browserUrl, true);
         } else if (anyUrl) {

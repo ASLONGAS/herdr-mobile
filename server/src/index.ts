@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadOrCreateAccessToken, needsAccessToken } from './access-token.js';
 import { prepareHerdrForCli } from './herdr-installer.js';
+import { isLoopbackHostname, parseHostList } from './request-guard.js';
 import { createAppServer } from './server.js';
 import {
   prepareDevtunnelForCli,
@@ -17,6 +19,7 @@ interface CliArgs {
   socketPath?: string;
   session?: string;
   token?: string;
+  allowedHosts: string[];
   tunnel: boolean;
   tunnelId?: string;
   publicTunnel: boolean;
@@ -45,6 +48,7 @@ function parseArgs(argv: string[]): CliArgs {
     socketPath: process.env.HERDR_SOCKET_PATH,
     session: process.env.HERDR_SESSION,
     token: process.env.HERDR_WEB_TOKEN,
+    allowedHosts: parseHostList(process.env.HERDR_WEB_ALLOWED_HOSTS),
     tunnel: false,
     tunnelId: process.env.HERDR_TUNNEL_ID,
     publicTunnel: false,
@@ -113,6 +117,10 @@ function parseArgs(argv: string[]): CliArgs {
         if (v) args.token = v;
         break;
       }
+      case '--allow-host': {
+        args.allowedHosts.push(...parseHostList(nextVal()));
+        break;
+      }
       case '--tunnel-id': {
         const v = nextVal();
         if (v) args.tunnelId = v;
@@ -151,7 +159,11 @@ Options:
   --host <host>         Bind host (default: 127.0.0.1, env: HOST)
   --socket <path>       Herdr socket/pipe path (env: HERDR_SOCKET_PATH)
   --session <name>      Herdr session name (env: HERDR_SESSION)
-  --token <secret>      Optional bearer/cookie auth token (env: HERDR_WEB_TOKEN)
+  --token <secret>      Bearer/cookie access token (env: HERDR_WEB_TOKEN). Required with
+                        --public or a non-loopback --host: one is then created and saved
+                        in ~/.herdr-web/token if you don't pass your own
+  --allow-host <host>   Also accept browsers using this host name, e.g. behind your own
+                        reverse proxy; comma-separated (env: HERDR_WEB_ALLOWED_HOSTS)
   --tunnel              Start persistent Microsoft Dev Tunnel (same URL across restarts)
   --tunnel-id <id>      Reuse a specific Dev Tunnel ID (env: HERDR_TUNNEL_ID)
   --public              Pass --allow-anonymous to devtunnel (use with --tunnel)
@@ -160,12 +172,10 @@ Options:
 `);
 }
 
-async function printTunnelReady(status: TunnelStatus, cli: CliArgs): Promise<void> {
+async function printTunnelReady(status: TunnelStatus): Promise<void> {
   if (!status.url) return;
-  const targetUrl =
-    cli.token && cli.publicTunnel
-      ? `${status.url}?token=${encodeURIComponent(cli.token)}`
-      : status.url;
+  // No ?token= in the link: the app doesn't read it, so it would only end up in histories.
+  const targetUrl = status.url;
   console.log(`  Tunnel:  ${status.url}`);
   if (status.tunnelId) {
     console.log(`  ID:      ${status.tunnelId} (persistent — same URL across restarts)`);
@@ -195,12 +205,23 @@ async function main(): Promise<void> {
     await prepareHerdrForCli();
   }
 
+  // Reachable by others (LAN bind, anonymous tunnel, reverse proxy): never run without a token.
+  let savedToken: { token: string; created: boolean; path: string } | null = null;
+  if (
+    !cli.token?.trim() &&
+    needsAccessToken({ host: cli.host, publicTunnel: cli.publicTunnel, allowedHosts: cli.allowedHosts })
+  ) {
+    savedToken = loadOrCreateAccessToken();
+    cli.token = savedToken.token;
+  }
+
   const app = createAppServer({
     host: cli.host,
     port: cli.port,
     socketPath: cli.socketPath,
     session: cli.session,
     token: cli.token,
+    allowedHosts: cli.allowedHosts,
     tunnelId: cli.tunnelId,
   });
 
@@ -217,7 +238,8 @@ async function main(): Promise<void> {
   const { host, port } = await app.start();
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
   const localUrl = `http://${displayHost}:${port}`;
-  const lanUrls = getLanUrls(port);
+  // LAN addresses only answer when bound beyond loopback.
+  const lanUrls = isLoopbackHostname(host) ? [] : getLanUrls(port);
 
   console.log('');
   console.log('herdr-mobile server listening');
@@ -227,7 +249,17 @@ async function main(): Promise<void> {
       console.log(`  LAN:     ${lanUrl}`);
     }
   }
-  console.log(`  Auth:    ${app.authManager.isAuthRequired() ? 'token required' : 'open (no token)'}`);
+  if (savedToken?.created) {
+    // Shown once; afterwards it stays in the file (logs shouldn't keep repeating it).
+    console.log(`  Auth:    token required — ${savedToken.token}`);
+    console.log(`           (new, saved to ${savedToken.path})`);
+  } else if (savedToken) {
+    console.log(`  Auth:    token required — it's in ${savedToken.path}`);
+  } else {
+    console.log(
+      `  Auth:    ${app.authManager.isAuthRequired() ? 'token required' : 'no token (requests from other websites are refused)'}`,
+    );
+  }
   console.log(`  PTY:     ${app.ptyManager.isAvailable() ? 'available' : 'unavailable'}`);
   if (app.herdrClient.isConnected()) {
     console.log('  Herdr:   connected');
@@ -247,7 +279,7 @@ async function main(): Promise<void> {
     if (cliReady) {
       const status = await app.tunnelManager.start(cli.publicTunnel);
       if (status.url) {
-        await printTunnelReady(status, cli);
+        await printTunnelReady(status);
       } else if (status.running) {
         console.log(
           '  Still connecting to Microsoft Dev Tunnels — QR code will appear as soon as ready...',
@@ -259,7 +291,7 @@ async function main(): Promise<void> {
             printedLateReady = true;
             app.tunnelManager.off('status', onLateStatus);
             console.log('');
-            void printTunnelReady(nextStatus, cli);
+            void printTunnelReady(nextStatus);
           } else if (nextStatus.authRequired) {
             printedLateReady = true;
             app.tunnelManager.off('status', onLateStatus);

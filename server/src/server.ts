@@ -27,6 +27,7 @@ import {
   type MachineEntry,
 } from './machine-manager.js';
 import { PtyManager } from './pty-manager.js';
+import { createRequestGuard, parseHostList, parsePortList } from './request-guard.js';
 import {
   PushError,
   PushManager,
@@ -127,6 +128,8 @@ export interface AppServerOptions {
   host?: string;
   port?: number;
   token?: string;
+  /** Extra host names browsers may use to reach this server, e.g. a reverse proxy's. */
+  allowedHosts?: string[];
   socketPath?: string;
   session?: string;
   tunnelId?: string;
@@ -638,7 +641,16 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       port: configuredPort,
       localUrl: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${configuredPort}`,
       tunnelId: options.tunnelId,
+      // Without a token, only the owner may come in through the tunnel.
+      hasAccessToken: () => authManager.isAuthRequired(),
     });
+  // Other websites must not drive this server through the user's browser (see request-guard.ts).
+  const requestGuard = createRequestGuard({
+    extraHosts: options.allowedHosts ?? parseHostList(process.env.HERDR_WEB_ALLOWED_HOSTS),
+    getTunnelHosts: () => tunnelManager.getOwnTunnelHosts(),
+    getServerPort: () => boundPort,
+    devOriginPorts: parsePortList(process.env.HERDR_WEB_DEV_ORIGIN_PORTS),
+  });
   const pushManager =
     options.pushManager ?? new PushManager({ configPath: options.pushConfigPath });
   const archiveManager =
@@ -2417,6 +2429,13 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       if (method === 'POST' && pathname === '/api/tunnel/start') {
         const body = await readJsonBody(req);
         const anonymous = body.anonymous === true;
+        if (anonymous && !authManager.isAuthRequired()) {
+          // Anyone with the link could otherwise open a shell on this computer.
+          sendJson(res, 409, {
+            error: 'An anonymous tunnel needs an access token. Restart herdr-mobile with --public (it creates one) or --token.',
+          });
+          return;
+        }
         const status = await tunnelManager.start(anonymous);
         sendJson(res, 200, status);
         return;
@@ -2933,10 +2952,31 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     }
   }
 
+  /** The path the router will use, so the guard checks exactly that; null when unparseable. */
+  function parseRequestUrl(rawUrl: string | undefined): URL | null {
+    try {
+      return new URL(rawUrl ?? '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+  }
+
   const server = http.createServer((req, res) => {
     resAcceptEncoding.set(res, selectHttpEncoding(req));
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    // Never inside another site's frame (clickjacking the approval buttons).
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    const url = parseRequestUrl(req.url);
+    if (!url) {
+      sendJson(res, 400, { error: 'Bad request' });
+      return;
+    }
     const pathname = url.pathname;
+    const verdict = requestGuard.check(req, 'http', pathname);
+    if (!verdict.ok) {
+      sendJson(res, verdict.status, { error: verdict.reason });
+      return;
+    }
 
     if (pathname.startsWith('/api/')) {
       void handleApiRequest(req, res, url);
@@ -2958,8 +2998,20 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   });
 
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const url = parseRequestUrl(req.url);
+    if (!url) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const pathname = url.pathname;
+    // Browsers let any page open a WebSocket to 127.0.0.1: refuse other websites first.
+    const verdict = requestGuard.check(req, 'upgrade', pathname);
+    if (!verdict.ok) {
+      socket.write(`HTTP/1.1 ${verdict.status} Forbidden\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
 
     if (!authManager.isRequestAuthorized(req)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');

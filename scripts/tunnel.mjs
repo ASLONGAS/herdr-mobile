@@ -1,6 +1,8 @@
 import {
   TunnelManager,
+  forgetTunnelUrl,
   prepareDevtunnelForCli,
+  rememberTunnelUrl,
   renderTerminalQr,
 } from '../server/dist/tunnel-manager.js';
 
@@ -10,11 +12,22 @@ const port =
   (portIdx !== -1 && Number.parseInt(args[portIdx + 1] ?? '', 10)) ||
   Number.parseInt(process.env.PORT ?? '7681', 10) ||
   7681;
-const anonymous = args.includes('--public');
+if (args.includes('--public')) {
+  // This tunnel outlives server restarts, so it can't make sure the server keeps a token.
+  console.error('npm run tunnel only hosts private tunnels. For a public one, run: herdr-mobile --tunnel --public');
+  process.exit(1);
+}
+const anonymous = false;
 const idIdx = args.indexOf('--tunnel-id');
 const tunnelId = idIdx !== -1 ? args[idIdx + 1] : process.env.HERDR_TUNNEL_ID;
 
-const manager = new TunnelManager({ port, tunnelId, persistent: true });
+// Treat the server as tokenless: then only a tunnel nobody else may use gets hosted.
+const manager = new TunnelManager({
+  port,
+  tunnelId,
+  persistent: true,
+  hasAccessToken: () => false,
+});
 
 console.log(`Starting persistent devtunnel for port ${port} (${anonymous ? 'public' : 'private auth'})...`);
 const cliReady = await prepareDevtunnelForCli(manager);
@@ -27,6 +40,8 @@ if (!status.url) {
   console.error(`Failed to start tunnel: ${status.error ?? 'Unknown error'}`);
   process.exit(1);
 }
+// The server on this port accepts pages that come through this tunnel.
+rememberTunnelUrl(port, status.url);
 
 console.log('');
 console.log(`  Persistent URL: ${status.url}`);
@@ -42,6 +57,7 @@ try {
 }
 
 const shutdown = async () => {
+  forgetTunnelUrl(port);
   await manager.stop();
   process.exit(0);
 };
