@@ -2210,7 +2210,14 @@ describe('TunnelManager without an access token', () => {
 
     const runJsonFn = async (_bin: string, args: string[]): Promise<DevtunnelJsonResult> => {
       if (args[0] === 'access' && args[1] === 'list' && args[2] === 'old-acct.usw2') {
-        return { data: null, errorText: 'Tunnel not found in usw2: old-acct', notFound: true };
+        // Real DevTunnel error when signed in under another account (Microsoft <-> GitHub switch):
+        // contains "Unauthorized tunnel access" even though the user IS authenticated.
+        return {
+          data: null,
+          errorText:
+            'Tunnel service error: Request not permitted. Unauthorized tunnel access: Authenticated user has scopes [create]; expected one or more of [manage, manage:ports, host, inspect, connect].',
+          notFound: false,
+        };
       }
       if (args[0] === 'list') {
         return { data: { tunnels: [] }, errorText: null, notFound: false };

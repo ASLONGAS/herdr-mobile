@@ -113,7 +113,14 @@ const DEVTUNNEL_NOT_FOUND_REGEX =
 // between Microsoft and GitHub devtunnel logins).
 const DEVTUNNEL_INACCESSIBLE_REGEX = /\b(?:403|forbidden|not\s+authorized|access\s+denied)\b/i;
 
+// DevTunnel explicitly reports "Authenticated user has scopes [create]" alongside
+// "Unauthorized tunnel (port) access" when the user IS signed in, just not as the owner of
+// the cached tunnel ID. Must be checked before isDevtunnelAuthErrorText (which matches "unauthorized").
+const DEVTUNNEL_WRONG_OWNER_REGEX =
+  /request\s+not\s+permitted|unauthorized\s+tunnel(?:\s+port)?\s+access|authenticated\s+user\s+has\s+scopes/i;
+
 function isStaleOrInaccessibleTunnelError(text: string | null | undefined, notFound = false): boolean {
+  if (text && DEVTUNNEL_WRONG_OWNER_REGEX.test(text)) return true;
   // Never confuse an expired CLI login ("token expired. Run devtunnel user login.") with a missing tunnel.
   if (text && isDevtunnelAuthErrorText(text)) return false;
   if (notFound) return true;
@@ -1102,7 +1109,10 @@ export class TunnelManager extends EventEmitter {
           return this.launchHostProcess(anonymous, waitTimeoutMs, false, true, false);
         }
         this.running = false;
-        this.error = `Couldn't check who may use devtunnel ${persistentId}; trying again.`;
+        const firstLine = combinedErr.split(/\r?\n/)[0]?.trim().slice(0, 180);
+        this.error = firstLine
+          ? `Couldn't check who may use devtunnel ${persistentId} (${firstLine}); trying again.`
+          : `Couldn't check who may use devtunnel ${persistentId}; trying again.`;
         this.emitStatus();
         this.scheduleReconnect('process_error', { error: this.error });
         return this.getStatus();
@@ -1260,7 +1270,11 @@ export class TunnelManager extends EventEmitter {
         if (this.child === child) {
           this.child = null;
           const tail = this.recentOutput.slice(-3).join(' | ');
-          const isAuthFailure = code !== 0 && code !== null && isDevtunnelAuthErrorText(tail);
+          const isAuthFailure =
+            code !== 0 &&
+            code !== null &&
+            !DEVTUNNEL_WRONG_OWNER_REGEX.test(tail) &&
+            isDevtunnelAuthErrorText(tail);
           const isStaleNotFound =
             !isAuthFailure &&
             code !== 0 &&
