@@ -14,10 +14,26 @@ export const IMAGE_MIME_TYPES: Readonly<Record<string, string>> = {
   '.svg': 'image/svg+xml',
 };
 
+export const VIDEO_MIME_TYPES: Readonly<Record<string, string>> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
+};
+
 export const MAX_SERVE_IMAGE_BYTES = 25 * 1024 * 1024;
+export const MAX_SERVE_VIDEO_BYTES = 500 * 1024 * 1024;
 export const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_CHECK_CANDIDATES = 24;
 const MAX_INLINE_IMAGES = 8;
+
+export type MediaType = 'image' | 'video';
+
+export type ByteRangeResult =
+  | { kind: 'none' }
+  | { kind: 'range'; start: number; end: number }
+  | { kind: 'unsatisfiable' };
 
 const UPLOAD_DATA_URL_REGEX =
   /^data:(image\/(?:png|jpeg|jpg|webp|gif|bmp|avif));base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -39,6 +55,7 @@ export interface ExistingImageInfo {
   size: number;
   mtimeMs: number;
   url: string;
+  mediaType?: MediaType;
 }
 
 export interface SavedUploadedImage {
@@ -69,7 +86,16 @@ export function getImageMimeType(filePath: string): string | null {
   return IMAGE_MIME_TYPES[ext] ?? null;
 }
 
-export function resolveImagePath(rawPath: string, cwd?: string): string | null {
+export function getVideoMimeType(filePath: string): string | null {
+  const ext = path.extname(filePath).toLowerCase();
+  return VIDEO_MIME_TYPES[ext] ?? null;
+}
+
+function resolveAllowedPath(
+  rawPath: string,
+  allowedMimes: Readonly<Record<string, string>>,
+  cwd?: string,
+): string | null {
   if (typeof rawPath !== 'string') return null;
 
   let cleaned = rawPath.trim().replace(/^[\s"'`]+|[\s"'`]+$/g, '');
@@ -90,11 +116,74 @@ export function resolveImagePath(rawPath: string, cwd?: string): string | null {
   }
 
   const ext = path.extname(resolved).toLowerCase();
-  if (!(ext in IMAGE_MIME_TYPES)) {
+  if (!(ext in allowedMimes)) {
     return null;
   }
 
   return resolved;
+}
+
+export function resolveImagePath(rawPath: string, cwd?: string): string | null {
+  return resolveAllowedPath(rawPath, IMAGE_MIME_TYPES, cwd);
+}
+
+export function resolveVideoPath(rawPath: string, cwd?: string): string | null {
+  return resolveAllowedPath(rawPath, VIDEO_MIME_TYPES, cwd);
+}
+
+/**
+ * Parses a single-range RFC 9110 `Range: bytes=...` header for streaming video
+ * (required by iOS Safari, which probes with `Range: bytes=0-1`).
+ */
+export function parseByteRange(
+  rangeHeader: string | undefined,
+  totalSize: number,
+): ByteRangeResult {
+  if (!rangeHeader || typeof rangeHeader !== 'string') return { kind: 'none' };
+  const trimmed = rangeHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) return { kind: 'none' };
+
+  const spec = trimmed.slice(6).trim();
+  // Multi-range requests fall back to full 200 response
+  if (!spec || spec.includes(',')) return { kind: 'none' };
+
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) return { kind: 'none' };
+
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return { kind: 'none' };
+
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return { kind: 'unsatisfiable' };
+
+  const totalBig = BigInt(totalSize);
+
+  // Suffix range: bytes=-N (last N bytes; RFC 9110 §14.1.2 clamps N > totalSize to full body)
+  if (!startStr) {
+    const suffixLength = BigInt(endStr);
+    if (suffixLength <= 0n) {
+      return { kind: 'unsatisfiable' };
+    }
+    const start = suffixLength >= totalBig ? 0 : Number(totalBig - suffixLength);
+    return { kind: 'range', start, end: totalSize - 1 };
+  }
+
+  const startBig = BigInt(startStr);
+  if (startBig >= totalBig) {
+    return { kind: 'unsatisfiable' };
+  }
+  const start = Number(startBig);
+
+  if (!endStr) {
+    return { kind: 'range', start, end: totalSize - 1 };
+  }
+
+  const rawEndBig = BigInt(endStr);
+  if (rawEndBig < startBig) {
+    return { kind: 'unsatisfiable' };
+  }
+
+  const end = rawEndBig >= totalBig ? totalSize - 1 : Number(rawEndBig);
+  return { kind: 'range', start, end };
 }
 
 export async function checkExistingImages(
@@ -120,15 +209,21 @@ export async function checkExistingImages(
   const seenResolved = new Set<string>();
 
   for (const raw of uniqueCandidates) {
-    const resolved = resolveImagePath(raw, cwd);
+    const resolvedImage = resolveImagePath(raw, cwd);
+    const resolvedVideo = resolvedImage ? null : resolveVideoPath(raw, cwd);
+    const resolved = resolvedImage ?? resolvedVideo;
     if (!resolved) continue;
+
+    const mediaType: MediaType = resolvedVideo ? 'video' : 'image';
+    const maxBytes = mediaType === 'video' ? MAX_SERVE_VIDEO_BYTES : MAX_SERVE_IMAGE_BYTES;
+    const route = mediaType === 'video' ? '/api/video' : '/api/image';
 
     const dedupeKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     if (seenResolved.has(dedupeKey)) continue;
 
     try {
       const stat = await fs.promises.stat(resolved);
-      if (!stat.isFile() || stat.size > MAX_SERVE_IMAGE_BYTES) {
+      if (!stat.isFile() || stat.size > maxBytes) {
         continue;
       }
       seenResolved.add(dedupeKey);
@@ -139,7 +234,8 @@ export async function checkExistingImages(
         name: path.basename(resolved),
         size: stat.size,
         mtimeMs,
-        url: `/api/image?path=${encodeURIComponent(resolved)}&t=${mtimeMs}`,
+        url: `${route}?path=${encodeURIComponent(resolved)}&t=${mtimeMs}`,
+        mediaType,
       });
     } catch {
       // File does not exist or cannot be accessed

@@ -7,9 +7,11 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Film,
   Folder,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
   Sparkles,
   Terminal,
   TerminalSquare,
@@ -24,7 +26,7 @@ import {
   inferAgentBrandFromText,
   type AgentBrand,
 } from '../utils/format';
-import { formatBytes } from '../utils/images';
+import { formatBytes, videoPreviewSrc } from '../utils/images';
 import { formatModelEffort } from '../utils/agentSettings';
 import { isQuestionAnsweredByPrompt } from '../utils/menuSafety';
 import {
@@ -513,43 +515,81 @@ function InlineImageCard({
   onOpen: (img: DetectedImage) => void;
 }) {
   const [failed, setFailed] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const sizeLabel = formatBytes(image.size);
+  const isVideo = image.mediaType === 'video';
 
   useEffect(() => {
     setFailed(false);
   }, [image.src]);
 
+  const handleOpen = () => {
+    videoRef.current?.pause();
+    onOpen(image);
+  };
+
   return (
     <div className="group overflow-hidden rounded-xl border border-white/[0.1] bg-[#121216]/90 shadow-md shadow-black/35 backdrop-blur-sm transition-colors hover:border-white/20">
-      <button
-        type="button"
-        onClick={() => onOpen(image)}
-        className="relative flex w-full items-center justify-center bg-[#070709] focus:outline-none"
-        title={`View ${image.name}`}
-      >
-        {failed ? (
-          <div className="flex h-32 w-full flex-col items-center justify-center gap-1.5 px-4 text-center text-zinc-500">
-            <ImageIcon className="h-5 w-5 text-zinc-600" />
-            <span className="truncate text-xs text-zinc-400">{image.name}</span>
-          </div>
-        ) : (
-          <img
-            src={image.src}
-            alt={image.name}
-            loading="lazy"
-            onError={() => setFailed(true)}
-            className="max-h-72 w-full object-contain transition-transform duration-200 group-hover:scale-[1.01]"
-          />
-        )}
-      </button>
+      {isVideo ? (
+        <div className="relative flex w-full items-center justify-center bg-[#070709]">
+          {failed ? (
+            <div className="flex h-36 w-full flex-col items-center justify-center gap-1.5 px-4 text-center text-zinc-400">
+              <Film className="h-5 w-5 text-zinc-500" />
+              <span className="truncate text-xs font-medium text-zinc-300">
+                Can&apos;t play this video in your browser
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                Use H.264 (.mp4) for iPhone, or download the file.
+              </span>
+            </div>
+          ) : (
+            <video
+              ref={videoRef}
+              src={videoPreviewSrc(image.src)}
+              controls
+              playsInline
+              preload="metadata"
+              aria-label={image.name}
+              onError={() => setFailed(true)}
+              className="max-h-72 w-full bg-black object-contain"
+            />
+          )}
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={handleOpen}
+          className="relative flex w-full items-center justify-center bg-[#070709] focus:outline-none"
+          title={`View ${image.name}`}
+        >
+          {failed ? (
+            <div className="flex h-32 w-full flex-col items-center justify-center gap-1.5 px-4 text-center text-zinc-500">
+              <ImageIcon className="h-5 w-5 text-zinc-600" />
+              <span className="truncate text-xs text-zinc-400">{image.name}</span>
+            </div>
+          ) : (
+            <img
+              src={image.src}
+              alt={image.name}
+              loading="lazy"
+              onError={() => setFailed(true)}
+              className="max-h-72 w-full object-contain transition-transform duration-200 group-hover:scale-[1.01]"
+            />
+          )}
+        </button>
+      )}
 
       <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5">
         <button
           type="button"
-          onClick={() => onOpen(image)}
+          onClick={handleOpen}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
-          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+          {isVideo ? (
+            <Film className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+          ) : (
+            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+          )}
           <span className="truncate font-mono text-[11px] font-medium text-zinc-200">
             {image.name}
           </span>
@@ -568,22 +608,43 @@ function InlineImageCard({
           ) : null}
         </button>
 
-        <a
-          href={image.src}
-          download={image.name}
-          target={image.kind === 'remote' ? '_blank' : undefined}
-          rel={image.kind === 'remote' ? 'noreferrer' : undefined}
-          onClick={(e) => e.stopPropagation()}
-          title={image.kind === 'remote' ? 'Open image' : 'Download image'}
-          aria-label={image.kind === 'remote' ? `Open ${image.name}` : `Download ${image.name}`}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
-        >
-          {image.kind === 'remote' ? (
-            <ExternalLink className="h-3.5 w-3.5" />
-          ) : (
-            <Download className="h-3.5 w-3.5" />
+        <div className="flex shrink-0 items-center gap-0.5">
+          {isVideo && (
+            <button
+              type="button"
+              onClick={handleOpen}
+              title={`Expand ${image.name}`}
+              aria-label={`Expand ${image.name}`}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
           )}
-        </a>
+          <a
+            href={image.src}
+            download={image.name}
+            target={image.kind === 'remote' ? '_blank' : undefined}
+            rel={image.kind === 'remote' ? 'noreferrer' : undefined}
+            onClick={(e) => e.stopPropagation()}
+            title={
+              image.kind === 'remote'
+                ? isVideo
+                  ? 'Open video'
+                  : 'Open image'
+                : isVideo
+                  ? 'Download video'
+                  : 'Download image'
+            }
+            aria-label={image.kind === 'remote' ? `Open ${image.name}` : `Download ${image.name}`}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+          >
+            {image.kind === 'remote' ? (
+              <ExternalLink className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+          </a>
+        </div>
       </div>
     </div>
   );
@@ -1438,20 +1499,35 @@ export function CleanReaderView({
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#09090b]">
       {/* Slim floating images chip (only shown when images exist) */}
-      {detectedImages.length > 0 && (
-        <div className="pointer-events-none absolute top-[calc(var(--safe-top-effective,0px)+3.35rem)] right-3 z-20 flex justify-end sm:top-[3.6rem]">
-          <button
-            type="button"
-            onClick={() => onOpenImage(detectedImages[detectedImages.length - 1])}
-            className="surface-glass pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-1.5 text-[11.5px] font-medium text-zinc-100 shadow-lg shadow-black/50 transition-all hover:border-white/25 active:scale-95"
-          >
-            <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
-            <span>
-              {detectedImages.length} {detectedImages.length === 1 ? 'image' : 'images'}
-            </span>
-          </button>
-        </div>
-      )}
+      {detectedImages.length > 0 && (() => {
+        const videoCount = detectedImages.filter((item) => item.mediaType === 'video').length;
+        const allVideos = videoCount === detectedImages.length;
+        const chipLabel =
+          videoCount === 0
+            ? `${detectedImages.length} ${detectedImages.length === 1 ? 'image' : 'images'}`
+            : allVideos
+              ? `${detectedImages.length} ${detectedImages.length === 1 ? 'video' : 'videos'}`
+              : `${detectedImages.length} media`;
+        return (
+          <div className="pointer-events-none absolute top-[calc(var(--safe-top-effective,0px)+3.35rem)] right-3 z-20 flex justify-end sm:top-[3.6rem]">
+            <button
+              type="button"
+              onClick={() => {
+                scrollRef.current?.querySelectorAll('video').forEach((v) => v.pause());
+                onOpenImage(detectedImages[detectedImages.length - 1]);
+              }}
+              className="surface-glass pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-1.5 text-[11.5px] font-medium text-zinc-100 shadow-lg shadow-black/50 transition-all hover:border-white/25 active:scale-95"
+            >
+              {allVideos ? (
+                <Film className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              <span>{chipLabel}</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* A saved copy is on screen until the live transcript arrives */}
       {chatIsCached && hasChat && (
@@ -1598,31 +1674,45 @@ export function CleanReaderView({
               );
             })}
 
-            {/* Unmatched / inline terminal images */}
-            {chatTrailingImages.length > 0 && (
-              <div className="rounded-2xl border border-white/[0.08] bg-[#101014]/90 p-3">
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                    <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Generated Images</span>
+            {/* Unmatched / inline terminal media */}
+            {chatTrailingImages.length > 0 && (() => {
+              const trailingVideos = chatTrailingImages.filter((item) => item.mediaType === 'video').length;
+              const allVideos = trailingVideos === chatTrailingImages.length;
+              const title =
+                trailingVideos === 0
+                  ? 'Generated Images'
+                  : allVideos
+                    ? 'Generated Videos'
+                    : 'Generated Media';
+              return (
+                <div className="rounded-2xl border border-white/[0.08] bg-[#101014]/90 p-3">
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                      {allVideos ? (
+                        <Film className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
+                      )}
+                      <span>{title}</span>
+                    </div>
+                    <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {chatTrailingImages.length}
+                    </span>
                   </div>
-                  <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                    {chatTrailingImages.length}
-                  </span>
+                  <div
+                    className={`grid gap-2.5 ${
+                      chatTrailingImages.length > 1
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'max-w-lg grid-cols-1'
+                    }`}
+                  >
+                    {chatTrailingImages.map((img) => (
+                      <InlineImageCard key={img.id} image={img} onOpen={onOpenImage} />
+                    ))}
+                  </div>
                 </div>
-                <div
-                  className={`grid gap-2.5 ${
-                    chatTrailingImages.length > 1
-                      ? 'grid-cols-1 sm:grid-cols-2'
-                      : 'max-w-lg grid-cols-1'
-                  }`}
-                >
-                  {chatTrailingImages.map((img) => (
-                    <InlineImageCard key={img.id} image={img} onOpen={onOpenImage} />
-                  ))}
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Live /command output & interactive TUI menu card (e.g. /model, /status, /help) */}
             {interactivePanel && (
@@ -1937,30 +2027,44 @@ export function CleanReaderView({
               })
             )}
 
-            {trailingImages.length > 0 && (
-              <div className="mt-1 rounded-2xl border border-white/[0.08] bg-[#101014]/90 p-3">
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                    <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Generated Images</span>
+            {trailingImages.length > 0 && (() => {
+              const trailingVideos = trailingImages.filter((item) => item.mediaType === 'video').length;
+              const allVideos = trailingVideos === trailingImages.length;
+              const title =
+                trailingVideos === 0
+                  ? 'Generated Images'
+                  : allVideos
+                    ? 'Generated Videos'
+                    : 'Generated Media';
+              return (
+                <div className="mt-1 rounded-2xl border border-white/[0.08] bg-[#101014]/90 p-3">
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                      {allVideos ? (
+                        <Film className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
+                      )}
+                      <span>{title}</span>
+                    </div>
+                    <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {trailingImages.length}
+                    </span>
                   </div>
-                  <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                    {trailingImages.length}
-                  </span>
+                  <div
+                    className={`grid gap-2.5 ${
+                      trailingImages.length > 1
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'max-w-lg grid-cols-1'
+                    }`}
+                  >
+                    {trailingImages.map((img) => (
+                      <InlineImageCard key={img.id} image={img} onOpen={onOpenImage} />
+                    ))}
+                  </div>
                 </div>
-                <div
-                  className={`grid gap-2.5 ${
-                    trailingImages.length > 1
-                      ? 'grid-cols-1 sm:grid-cols-2'
-                      : 'max-w-lg grid-cols-1'
-                  }`}
-                >
-                  {trailingImages.map((img) => (
-                    <InlineImageCard key={img.id} image={img} onOpen={onOpenImage} />
-                  ))}
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="h-4 shrink-0" />
           </div>

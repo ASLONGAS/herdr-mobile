@@ -1,26 +1,59 @@
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
-const LOCAL_EXT_RE = /\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg)$/i;
-const REMOTE_URL_VALID_RE =
-  /^https:\/\/[^\s"'`<>]+\.(?:png|jpg|jpeg|webp|gif|svg|avif)(?:[?#][^\s"'`<>]*)?$/i;
+const MEDIA_EXT_PART = '(?:png|jpg|jpeg|webp|gif|bmp|avif|svg|mp4|m4v|mov|webm|ogv)';
+const REMOTE_MEDIA_EXT_PART = '(?:png|jpg|jpeg|webp|gif|svg|avif|mp4|m4v|mov|webm|ogv)';
+
+const LOCAL_EXT_RE = new RegExp(`\\.${MEDIA_EXT_PART}$`, 'i');
+const VIDEO_EXT_RE = /\.(?:mp4|m4v|mov|webm|ogv)$/i;
+const REMOTE_URL_VALID_RE = new RegExp(
+  `^https:\\/\\/[^\\s"'\`<>]+\\.${REMOTE_MEDIA_EXT_PART}(?:[?#][^\\s"'\`<>]*)?$`,
+  'i'
+);
 
 const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+(?:\s+[^)"'\r\n]+)*?)(?:\s+["'][^"'\r\n]*["'])?\s*\)/g;
-const HTTPS_IMAGE_URL_RE =
-  /https:\/\/[^\s"'`<>[\]{}]+\.(?:png|jpg|jpeg|webp|gif|svg|avif)(?:\?[^\s"'`<>[\]{}]*)?(?:#[^\s"'`<>[\]{}]*)?/gi;
+const HTTPS_IMAGE_URL_RE = new RegExp(
+  `https:\\/\\/[^\\s"'\`<>\\[\\]{}]+\\.${REMOTE_MEDIA_EXT_PART}(?:\\?[^\\s"'\`<>\\[\\]{}]*)?(?:#[^\\s"'\`<>\\[\\]{}]*)?`,
+  'gi'
+);
 const ANY_HTTP_URL_RE = /https?:\/\/[^\s"'`<>[\]{}]+/gi;
-const FILE_URI_RE =
-  /file:\/\/\/[^\s"'`<>[\]{}]+\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg)/gi;
-const QUOTED_WIN_PATH_RE =
-  /(["'])([A-Za-z]:[\\/][^"'<>|\r\n]+\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg))\1/gi;
-const QUOTED_POSIX_PATH_RE =
-  /(["'])((?:~\/|\.\.?\/|\/|[a-zA-Z0-9_.-]+\/)[^"'<>|\r\n]+\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg))\1/gi;
-const UNQUOTED_WIN_PATH_RE =
-  /(?:^|[\s"'`([{:;,=<>])([A-Za-z]:[\\/][^\s"'`<>|]+\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg))/gi;
-const UNQUOTED_POSIX_PATH_RE =
-  /(?:~\/|\.\.?\/|\/|[a-zA-Z0-9_.-]+\/)[a-zA-Z0-9_./-]+\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg)/gi;
-const STANDALONE_FILE_RE =
-  /(?:^|[\s"'`([{:;,=<>])([a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:png|jpg|jpeg|webp|gif|bmp|avif|svg))(?=$|[\s"'`)\]}.,;:!?<>])/gi;
+const FILE_URI_RE = new RegExp(
+  `file:\\/\\/\\/[^\\s"'\`<>\\[\\]{}]+\\.${MEDIA_EXT_PART}`,
+  'gi'
+);
+const QUOTED_WIN_PATH_RE = new RegExp(
+  `(["'])([A-Za-z]:[\\\\/][^"'<>|\\r\\n]+\\.${MEDIA_EXT_PART})\\1`,
+  'gi'
+);
+const QUOTED_POSIX_PATH_RE = new RegExp(
+  `(["'])((?:~\\/|\\.\\.?\\/|\\/|[a-zA-Z0-9_.-]+\\/)[^"'<>|\\r\\n]+\\.${MEDIA_EXT_PART})\\1`,
+  'gi'
+);
+const UNQUOTED_WIN_PATH_RE = new RegExp(
+  `(?:^|[\\s"'\`([{:;,=<>])([A-Za-z]:[\\\\/][^\\s"'\`<>|]+\\.${MEDIA_EXT_PART})`,
+  'gi'
+);
+const UNQUOTED_POSIX_PATH_RE = new RegExp(
+  `(?:~\\/|\\.\\.?\\/|\\/|[a-zA-Z0-9_.-]+\\/)[a-zA-Z0-9_./-]+\\.${MEDIA_EXT_PART}`,
+  'gi'
+);
+const STANDALONE_FILE_RE = new RegExp(
+  `(?:^|[\\s"'\`([{:;,=<>])([a-zA-Z0-9_][a-zA-Z0-9_.-]*\\.${MEDIA_EXT_PART})(?=$|[\\s"'\`)\\]}.,;:!?<>])`,
+  'gi'
+);
+
+export function isVideoPathOrUrl(value: string): boolean {
+  const pathOnly = value.trim().split(/[?#]/, 1)[0];
+  return VIDEO_EXT_RE.test(pathOnly);
+}
+
+/**
+ * Appends `#t=0.001` so iOS Safari renders the first video frame when `preload="metadata"`
+ * is used instead of showing a blank black rectangle.
+ */
+export function videoPreviewSrc(src: string): string {
+  return src.includes('#') ? src : `${src}#t=0.001`;
+}
 
 function maskSpan(input: string, start: number, length: number): string {
   return input.slice(0, start) + ' '.repeat(length) + input.slice(start + length);

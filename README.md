@@ -106,8 +106,8 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 - **TUI** — opens the session you're on by itself (`herdr terminal session control`, works on Windows too; swipe to scroll). While it's open, herdr sizes that pane for your phone and gives it back when you leave, lock the screen, or go quiet. The whole `herdr` TUI and a new `Shell` are one tap away, over `/ws/pty`.
 - **Mobile IME First**: tapping the terminal on touch devices focuses a native 16px composer (no iOS Safari zoom, full CJK Pinyin / predictive IME support) with **`Cmd` (line)** and **`Live` (real-time keystrokes + Backspace)** modes for interactive CLIs like `vim` or `sudo`.
 
-### 🖼️ Bidirectional Images
-- Automatically detects and renders **Copilot CLI / agent-generated images & charts** inline with a full-screen tap-to-zoom lightbox (supports local paths, HTTPS URLs, and iTerm2 OSC 1337 / Kitty inline images).
+### 🖼️ Bidirectional Images & Local Video Review
+- Automatically detects and renders **agent-generated images, charts, and local videos** (`.mp4`, `.m4v`, `.mov`, `.webm`, `.ogv`, streamed with HTTP `Range` support for iOS Safari scrubbing) inline with a full-screen lightbox (supports local paths, HTTPS URLs, and iTerm2 OSC 1337 / Kitty inline images).
 - Tap **`+`** or paste directly into the composer to **upload iPhone screenshots** into your agent's prompt.
 
 ### 🖥️ Multi-Machine SSH + Self-Healing DevTunnel

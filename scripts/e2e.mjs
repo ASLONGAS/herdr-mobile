@@ -30,6 +30,10 @@ const IPHONE_UA =
 const SAMPLE_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+// Valid 16x16 VP8 WebM (593 bytes) for inline video + Range streaming + lightbox testing
+const SAMPLE_WEBM_BASE64 =
+  'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIhEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggIL7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDBXQYxMYXZmNjEuNy4xMDBEiYhAgsAAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WIIL70dZ1R3cucgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QL68IA4JCwgRC6gRCagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYxLjcuMTAwc3PWY8CLY8WIIL70dZ1R3ctnyKFFo4dFTkNPREVSRIeUTGF2YzYxLjE5LjEwMSBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjYwMDAwMDAwMAAfQ7Z14+eBAKOwgQAAgBACAJ0BKhAAEAAARwiFhYiFhIgCAgAMDmAA/m6///4kp//4kp//4kp/8Q6Ao5WBAMgAsQEAARAQABgAGFgv9AAIAACjlYEBkACxAQABEBAAGAAYWC/0AAgAABxTu2uRu4+zgQC3iveBAfGCAaPwgQM=';
+
 // ---------------------------------------------------------------------------
 // Portable Playwright & Chromium resolution
 // ---------------------------------------------------------------------------
@@ -1566,9 +1570,11 @@ async function runSuite5(browser) {
     const claudeProjectsDir = ensureDir(path.join(tmpDir, 'claude-projects'));
     const cwdDir = ensureDir(path.join(tmpDir, 'repos', 'md-suite'));
 
-    // Write a real synthetic PNG inside cwd
+    // Write a real synthetic PNG and WebM video inside cwd
     const pngName = 'arch-diagram.png';
+    const videoName = 'preview-clip.webm';
     fs.writeFileSync(path.join(cwdDir, pngName), Buffer.from(SAMPLE_PNG_BASE64, 'base64'));
+    fs.writeFileSync(path.join(cwdDir, videoName), Buffer.from(SAMPLE_WEBM_BASE64, 'base64'));
 
     const longBashCmd =
       'curl -sSL https://api.example.com/v2/deployments/canary/status --header "Authorization: Bearer tok_0123456789abcdef0123456789" --retry 5';
@@ -1638,7 +1644,7 @@ async function runSuite5(browser) {
       '  ElkA --> ElkB',
       '```',
       '',
-      `Saved architecture diagram to ${pngName}.`,
+      `Saved architecture diagram to ${pngName} and rendered clip to ${videoName}.`,
     ].join('\n');
 
     const nowIso = new Date().toISOString();
@@ -1794,6 +1800,30 @@ async function runSuite5(browser) {
 
     await page.locator('button[aria-label="Close lightbox"]').click();
     await lightbox.waitFor({ state: 'hidden' });
+
+    // 11b. Inline local video card loads real WebM via /api/video -> expand into Lightbox -> close
+    const inlineVideo = page.locator(`video[aria-label="${videoName}"]`);
+    await inlineVideo.waitFor({ state: 'visible' });
+    assert.equal(await inlineVideo.getAttribute('playsinline'), '');
+    await waitFor(
+      async () =>
+        inlineVideo.evaluate((v) => v.readyState >= 1 && v.videoWidth === 16 && v.videoHeight === 16),
+      { label: 'inline WebM video metadata loaded via /api/video' },
+    );
+
+    await page.locator(`button[aria-label="Expand ${videoName}"]`).click();
+    const videoLightbox = page.locator(`[role="dialog"][aria-label="${videoName}"]`);
+    await videoLightbox.waitFor({ state: 'visible' });
+    await waitFor(
+      async () =>
+        videoLightbox
+          .locator('video')
+          .first()
+          .evaluate((v) => v.readyState >= 1 && v.videoWidth === 16 && v.videoHeight === 16),
+      { label: 'lightbox video metadata loaded' },
+    );
+    await page.locator('button[aria-label="Close lightbox"]').click();
+    await videoLightbox.waitFor({ state: 'hidden' });
 
     // 12. Mermaid: diagrams are drawn (Mermaid loads on demand) with the code a tap away, and their labels are
     //     inert; a block with a syntax error stays code, and one asking for the ELK layout (not shipped) is

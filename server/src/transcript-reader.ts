@@ -915,9 +915,50 @@ function stripClaudeUserNoise(raw: string): string {
   let text = raw;
   // Remove <system-reminder>...</system-reminder> blocks
   text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '');
+  // Remove background task / subagent completion notifications
+  text = text.replace(/<task-notification>[\s\S]*?<\/task-notification>/gi, '');
   // Remove [SYSTEM NOTIFICATION - NOT USER INPUT]... blocks
   text = text.replace(/\[SYSTEM NOTIFICATION - NOT USER INPUT\][\s\S]*?(?=\n{2,}|$)/gi, '');
   return text.trim();
+}
+
+/**
+ * Detects Claude Code subagent, teammate, peer, and background-task user entries injected
+ * into the main session's JSONL (so only the main human ↔ assistant thread is rendered).
+ */
+function isClaudeSubagentOrSystemEntry(entry: Record<string, unknown>): boolean {
+  if (entry.isSidechain === true) return true;
+  if (typeof entry.agentId === 'string' && entry.agentId.trim().length > 0) return true;
+  if (typeof entry.parentToolUseId === 'string' && entry.parentToolUseId.trim().length > 0) return true;
+  if (typeof entry.parent_tool_use_id === 'string' && entry.parent_tool_use_id.trim().length > 0) return true;
+  return false;
+}
+
+function getClaudeOriginKind(entry: Record<string, unknown>): string | null {
+  const origin =
+    entry.origin && typeof entry.origin === 'object' && !Array.isArray(entry.origin)
+      ? (entry.origin as Record<string, unknown>)
+      : null;
+  const kind = typeof origin?.kind === 'string' ? origin.kind.trim().toLowerCase() : '';
+  return kind || null;
+}
+
+function isClaudeNonMainUserEntry(entry: Record<string, unknown>): boolean {
+  if (entry.isMeta === true) return true;
+  const originKind = getClaudeOriginKind(entry);
+  if (originKind && originKind !== 'human') return true;
+  // Real human prompts use promptSource "typed" or "queued"; injected notifications use "system".
+  const promptSource =
+    typeof entry.promptSource === 'string' ? entry.promptSource.trim().toLowerCase() : '';
+  if (promptSource === 'system') return true;
+  return false;
+}
+
+const CLAUDE_SUBAGENT_OR_PEER_TEXT_RE =
+  /^(?:Another Claude session sent a message:\s*)?<(?:teammate-message|cross-session-message|task-notification)\b/i;
+
+function isClaudeSubagentOrPeerMessageText(raw: string): boolean {
+  return CLAUDE_SUBAGENT_OR_PEER_TEXT_RE.test(raw.trim());
 }
 
 function extractClaudeLocalCommandStdout(raw: string): string | null {
@@ -1434,7 +1475,7 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
     return;
   }
 
-  if (entry.isSidechain === true) return;
+  if (isClaudeSubagentOrSystemEntry(entry)) return;
   const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
 
   // Surface top-level Claude API / system errors (e.g., type: 'error' or system subtype: 'api_error')
@@ -1472,6 +1513,8 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
 
   if (type === 'user') {
     const content = messageObj.content;
+    const isNonMainUser = isClaudeNonMainUserEntry(entry);
+    const isHumanOrigin = getClaudeOriginKind(entry) === 'human';
     if (typeof content === 'string') {
       const localStdout = extractClaudeLocalCommandStdout(content);
       if (localStdout) {
@@ -1485,9 +1528,10 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
         });
         return;
       }
-      if (isClaudeSkippedCommandText(content)) return;
+      if (isNonMainUser || isClaudeSkippedCommandText(content)) return;
       const cleaned = stripClaudeUserNoise(content);
       if (!cleaned) return;
+      if (!isHumanOrigin && isClaudeSubagentOrPeerMessageText(cleaned)) return;
       const id = typeof entry.uuid === 'string' ? entry.uuid : `u-${++state.seq}`;
       state.messages.push({
         id,
@@ -1526,11 +1570,11 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
             });
             continue;
           }
-          if (isClaudeSkippedCommandText(rec.text)) continue;
+          if (isNonMainUser || isClaudeSkippedCommandText(rec.text)) continue;
           const cleaned = stripClaudeUserNoise(rec.text);
-          if (cleaned) {
-            textParts.push(cleaned);
-          }
+          if (!cleaned) continue;
+          if (!isHumanOrigin && isClaudeSubagentOrPeerMessageText(cleaned)) continue;
+          textParts.push(cleaned);
         }
       }
       if (textParts.length > 0) {

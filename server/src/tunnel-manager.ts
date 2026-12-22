@@ -109,6 +109,18 @@ export interface DevtunnelJsonResult {
 const DEVTUNNEL_NOT_FOUND_REGEX =
   /\b(?:404|not\s+found|does\s+not\s+exist|could\s+not\s+find|expired|deleted)\b/i;
 
+// Returned when a saved tunnel ID belongs to a different account (e.g. after switching
+// between Microsoft and GitHub devtunnel logins).
+const DEVTUNNEL_INACCESSIBLE_REGEX = /\b(?:403|forbidden|not\s+authorized|access\s+denied)\b/i;
+
+function isStaleOrInaccessibleTunnelError(text: string | null | undefined, notFound = false): boolean {
+  // Never confuse an expired CLI login ("token expired. Run devtunnel user login.") with a missing tunnel.
+  if (text && isDevtunnelAuthErrorText(text)) return false;
+  if (notFound) return true;
+  if (!text) return false;
+  return DEVTUNNEL_NOT_FOUND_REGEX.test(text) || DEVTUNNEL_INACCESSIBLE_REGEX.test(text);
+}
+
 export function parseDevtunnelJsonOutput(output: string): Record<string, unknown> | null {
   const clean = stripAnsi(output).trim();
   if (!clean) return null;
@@ -782,7 +794,7 @@ export class TunnelManager extends EventEmitter {
       return this.configuredTunnelId ?? null;
     }
 
-    const saved = loadPersistedConfig(this.configPath);
+    let saved = loadPersistedConfig(this.configPath);
     const savedKey: 'anonymousTunnelId' | 'privateTunnelId' = anonymous
       ? 'anonymousTunnelId'
       : 'privateTunnelId';
@@ -811,11 +823,15 @@ export class TunnelManager extends EventEmitter {
       const showRes = await this.runJsonFn(binPath, ['show', tunnelId, '--json']);
       if (showRes.data) {
         existingInfo = showRes.data;
-      } else if (showRes.notFound && !this.configuredTunnelId) {
-        // Tunnel explicitly expired or deleted; discover or recreate
+      } else if (
+        !this.configuredTunnelId &&
+        isStaleOrInaccessibleTunnelError(showRes.errorText, showRes.notFound)
+      ) {
+        // Tunnel expired, deleted, or belongs to a previous devtunnel account; discover or recreate
+        saved = this.clearSavedTunnel(anonymous, tunnelId);
         tunnelId = null;
       }
-      // On transient network/timeout errors (notFound === false), keep tunnelId
+      // On transient network/timeout errors, keep tunnelId
     }
 
     // Step B: Discover and reuse existing labeled tunnel
@@ -923,6 +939,26 @@ export class TunnelManager extends EventEmitter {
     if (dirty) savePersistedConfig(this.configPath, saved);
 
     return tunnelId;
+  }
+
+  /** Removes a cached tunnel ID (e.g. expired or owned by a previous devtunnel account). */
+  private clearSavedTunnel(anonymous: boolean, staleId: string | null): PersistedTunnelConfig {
+    const savedKey: 'anonymousTunnelId' | 'privateTunnelId' = anonymous
+      ? 'anonymousTunnelId'
+      : 'privateTunnelId';
+    const portsKey: 'anonymousPorts' | 'privatePorts' = anonymous
+      ? 'anonymousPorts'
+      : 'privatePorts';
+    const saved = loadPersistedConfig(this.configPath);
+    delete saved[savedKey];
+    delete saved[portsKey];
+    if (staleId && saved.originKept && staleId in saved.originKept) {
+      const nextOriginKept = { ...saved.originKept };
+      delete nextOriginKept[staleId];
+      saved.originKept = nextOriginKept;
+    }
+    savePersistedConfig(this.configPath, saved);
+    return saved;
   }
 
   /** Stops trying: the tunnel would let people in that it shouldn't. */
@@ -1053,6 +1089,18 @@ export class TunnelManager extends EventEmitter {
         return this.getStatus();
       }
       if (tunnelLevel.data === null || portLevel.data === null) {
+        const combinedErr = [tunnelLevel.errorText, portLevel.errorText].filter(Boolean).join(' | ');
+        if (
+          !this.configuredTunnelId &&
+          allowStaleRecovery &&
+          isStaleOrInaccessibleTunnelError(combinedErr, tunnelLevel.notFound || portLevel.notFound)
+        ) {
+          // Saved tunnel ID no longer exists or belongs to another account (e.g. switched Microsoft <-> GitHub login):
+          // clear the stale entry and discover/create a tunnel for the active account.
+          this.activeTunnelId = null;
+          this.clearSavedTunnel(anonymous, persistentId);
+          return this.launchHostProcess(anonymous, waitTimeoutMs, false, true, false);
+        }
         this.running = false;
         this.error = `Couldn't check who may use devtunnel ${persistentId}; trying again.`;
         this.emitStatus();
@@ -1223,21 +1271,12 @@ export class TunnelManager extends EventEmitter {
             allowStaleRecovery &&
             this.desiredRunning &&
             !this.restarting &&
-            DEVTUNNEL_NOT_FOUND_REGEX.test(tail);
+            isStaleOrInaccessibleTunnelError(tail);
 
           if (isStaleNotFound) {
             this.clearWatchdogTimers();
             this.activeTunnelId = null;
-            const savedKey: 'anonymousTunnelId' | 'privateTunnelId' = anonymous
-              ? 'anonymousTunnelId'
-              : 'privateTunnelId';
-            const portsKey: 'anonymousPorts' | 'privatePorts' = anonymous
-              ? 'anonymousPorts'
-              : 'privatePorts';
-            const saved = loadPersistedConfig(this.configPath);
-            delete saved[savedKey];
-            delete saved[portsKey];
-            savePersistedConfig(this.configPath, saved);
+            this.clearSavedTunnel(anonymous, persistentId);
             if (!settled) {
               settled = true;
               clearTimeout(timeout);

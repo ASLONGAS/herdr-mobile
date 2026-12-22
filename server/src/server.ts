@@ -14,10 +14,14 @@ import { HerdrClient, HerdrRpcError, formatHerdrConnectionError } from './herdr-
 import {
   ImageUploadError,
   MAX_SERVE_IMAGE_BYTES,
+  MAX_SERVE_VIDEO_BYTES,
   checkExistingImages,
   extractInlineTerminalImages,
   getImageMimeType,
+  getVideoMimeType,
+  parseByteRange,
   resolveImagePath,
+  resolveVideoPath,
   saveUploadedImage,
   type InlineTerminalImage,
 } from './image-utils.js';
@@ -2505,6 +2509,115 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           );
         }
         res.end(data);
+        return;
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/api/video') {
+        const rawPath = url.searchParams.get('path') ?? '';
+        const cwd = url.searchParams.get('cwd') ?? undefined;
+        if (!rawPath.trim()) {
+          sendJson(res, 400, { error: 'path query parameter is required' });
+          return;
+        }
+        const resolved = resolveVideoPath(rawPath, cwd);
+        if (!resolved) {
+          sendJson(res, 403, { error: 'Unsupported or invalid video path' });
+          return;
+        }
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(resolved);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            sendJson(res, 404, { error: 'Video not found' });
+            return;
+          }
+          sendJson(res, 403, { error: 'Unable to access video path' });
+          return;
+        }
+        if (!stat.isFile()) {
+          sendJson(res, 403, { error: 'Path is not a regular file' });
+          return;
+        }
+        if (stat.size > MAX_SERVE_VIDEO_BYTES) {
+          sendJson(res, 413, { error: 'Video exceeds maximum allowed size (500MB)' });
+          return;
+        }
+        const mimeType = getVideoMimeType(resolved);
+        if (!mimeType) {
+          sendJson(res, 403, { error: 'Unsupported video extension' });
+          return;
+        }
+
+        const totalSize = stat.size;
+        const range = parseByteRange(req.headers.range, totalSize);
+
+        if (range.kind === 'unsatisfiable') {
+          res.statusCode = 416;
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          res.setHeader('Content-Length', '0');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.end();
+          return;
+        }
+
+        const isPartial = range.kind === 'range';
+        const start = isPartial ? range.start : 0;
+        const end = isPartial ? range.end : totalSize - 1;
+        const writeMediaHeaders = () => {
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, max-age=15');
+          if (isPartial) {
+            res.statusCode = 206;
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+          } else {
+            res.statusCode = 200;
+            res.setHeader('Content-Length', String(totalSize));
+          }
+        };
+
+        if (method === 'HEAD' || totalSize === 0) {
+          writeMediaHeaders();
+          res.end();
+          return;
+        }
+
+        // Open the stream before writing Content-Length/Content-Range so an open() failure
+        // (e.g. file vanished or EACCES after stat) can send a clean JSON error with no framing mismatch.
+        const stream = fs.createReadStream(resolved, { start, end });
+        const cleanup = () => {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        };
+        res.on('close', cleanup);
+        stream.once('open', () => {
+          if (res.destroyed || res.writableEnded) {
+            cleanup();
+            return;
+          }
+          writeMediaHeaders();
+          stream.pipe(res);
+        });
+        stream.on('error', (err) => {
+          cleanup();
+          if (!res.headersSent) {
+            res.removeHeader('Content-Length');
+            res.removeHeader('Content-Range');
+            res.removeHeader('Accept-Ranges');
+            const code = (err as NodeJS.ErrnoException).code;
+            sendJson(res, code === 'ENOENT' ? 404 : 500, {
+              error: code === 'ENOENT' ? 'Video not found' : 'Failed to read video',
+            });
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
         return;
       }
 

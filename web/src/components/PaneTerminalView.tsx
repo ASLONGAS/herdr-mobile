@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, Image as ImageIcon, X } from 'lucide-react';
+import { ChevronDown, Film, Image as ImageIcon, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -316,6 +316,14 @@ export function PaneTerminalView({
   }, []);
 
   const latestImage = detectedImages.length > 0 ? detectedImages[detectedImages.length - 1] : null;
+  const videoCount = detectedImages.filter((item) => item.mediaType === 'video').length;
+  const imageCount = detectedImages.length - videoCount;
+  const mediaPillLabel =
+    videoCount === 0
+      ? `${detectedImages.length} ${detectedImages.length === 1 ? 'image' : 'images'}`
+      : imageCount === 0
+        ? `${detectedImages.length} ${detectedImages.length === 1 ? 'video' : 'videos'}`
+        : `${detectedImages.length} media`;
   const wideWidthPx = Math.ceil(WIDE_COLS * localFontSize * 0.64) + 24;
 
   return (
@@ -409,16 +417,22 @@ export function PaneTerminalView({
               className="surface-glass pointer-events-auto inline-flex items-center gap-2 rounded-full border border-white/15 py-1 pr-3 pl-1.5 text-xs font-medium text-zinc-100 shadow-lg shadow-black/60 transition-all hover:border-white/25 active:scale-95"
             >
               <span className="relative flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full border border-white/20 bg-zinc-900">
-                <img
-                  src={latestImage.src}
-                  alt={latestImage.name}
-                  className="h-full w-full object-cover"
-                />
+                {latestImage.mediaType === 'video' ? (
+                  <Film className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <img
+                    src={latestImage.src}
+                    alt={latestImage.name}
+                    className="h-full w-full object-cover"
+                  />
+                )}
               </span>
-              <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
-              <span>
-                {detectedImages.length} {detectedImages.length === 1 ? 'image' : 'images'}
-              </span>
+              {videoCount > 0 && imageCount === 0 ? (
+                <Film className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              <span>{mediaPillLabel}</span>
               {detectedImages.length > 1 && (
                 <ChevronDown
                   className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${
@@ -432,7 +446,7 @@ export function PaneTerminalView({
               <div className="surface-glass pointer-events-auto w-full max-w-[min(92vw,420px)] rounded-2xl border border-white/15 p-2 shadow-2xl shadow-black/70">
                 <div className="mb-1.5 flex items-center justify-between px-1">
                   <span className="text-[11px] font-medium text-zinc-400">
-                    Session images ({detectedImages.length})
+                    Session {videoCount === 0 ? 'images' : imageCount === 0 ? 'videos' : 'media'} ({detectedImages.length})
                   </span>
                   <button
                     type="button"
@@ -452,12 +466,16 @@ export function PaneTerminalView({
                       className="group flex w-24 shrink-0 flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0d0d10] text-left transition-all hover:border-emerald-400/50 active:scale-95"
                     >
                       <div className="flex h-16 w-full items-center justify-center overflow-hidden bg-black">
-                        <img
-                          src={img.src}
-                          alt={img.name}
-                          loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-                        />
+                        {img.mediaType === 'video' ? (
+                          <Film className="h-6 w-6 text-emerald-400/80" />
+                        ) : (
+                          <img
+                            src={img.src}
+                            alt={img.name}
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                          />
+                        )}
                       </div>
                       <span className="truncate px-1.5 py-1 font-mono text-[10px] text-zinc-300">
                         {img.name}

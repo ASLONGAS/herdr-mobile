@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { CheckedImage, DetectedImage, InlineImage } from '../types';
-import { extractImageCandidates, imageNameFromUrl } from '../utils/images';
+import { extractImageCandidates, imageNameFromUrl, isVideoPathOrUrl } from '../utils/images';
 
 const MAX_LOCAL_CANDIDATES = 60;
 const DEBOUNCE_MS = 250;
@@ -92,13 +92,19 @@ export function useDetectedImages(
           continue;
         }
         const sep = item.url.includes('?') ? '&' : '?';
-        const src = item.mtimeMs ? `${item.url}${sep}t=${Math.floor(item.mtimeMs)}` : item.url;
+        const src =
+          item.mtimeMs && !/[?&]t=/.test(item.url)
+            ? `${item.url}${sep}t=${Math.floor(item.mtimeMs)}`
+            : item.url;
+        const mediaType =
+          item.mediaType ?? (isVideoPathOrUrl(item.resolved) ? 'video' : 'image');
         const detected: DetectedImage = {
           id: `local:${item.resolved}`,
           src,
           name: item.name,
           subtitle: item.resolved,
           kind: 'local',
+          mediaType,
           raw: item.raw,
           rawMatches: [item.raw],
           resolvedPath: item.resolved,
@@ -110,7 +116,7 @@ export function useDetectedImages(
       }
     }
 
-    // 2. Remote https:// image URLs
+    // 2. Remote https:// media URLs
     for (const url of remoteUrls) {
       result.push({
         id: `remote:${url}`,
@@ -118,6 +124,7 @@ export function useDetectedImages(
         name: imageNameFromUrl(url),
         subtitle: url,
         kind: 'remote',
+        mediaType: isVideoPathOrUrl(url) ? 'video' : 'image',
         raw: url,
         rawMatches: [url],
       });
@@ -132,6 +139,7 @@ export function useDetectedImages(
           name: img.name || `inline-${idx + 1}.png`,
           subtitle: 'Inline terminal image',
           kind: 'inline',
+          mediaType: 'image',
         });
       });
     }

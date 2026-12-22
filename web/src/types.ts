@@ -142,6 +142,8 @@ export interface InlineImage {
   name?: string;
 }
 
+export type MediaType = 'image' | 'video';
+
 export interface CheckedImage {
   raw: string;
   resolved: string;
@@ -149,6 +151,7 @@ export interface CheckedImage {
   name: string;
   size: number;
   mtimeMs: number;
+  mediaType?: MediaType;
 }
 
 export interface CheckImagesResponse {
@@ -169,6 +172,7 @@ export interface DetectedImage {
   name: string;
   subtitle?: string;
   kind: 'local' | 'remote' | 'inline';
+  mediaType?: MediaType;
   raw?: string;
   rawMatches?: string[];
   resolvedPath?: string;

@@ -6,10 +6,11 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Film,
   X,
 } from 'lucide-react';
 import type { DetectedImage } from '../types';
-import { formatBytes } from '../utils/images';
+import { formatBytes, videoPreviewSrc } from '../utils/images';
 
 interface ImageLightboxProps {
   images: DetectedImage[];
@@ -25,9 +26,11 @@ export function ImageLightbox({
   onSelectIndex,
 }: ImageLightboxProps) {
   const [copiedPath, setCopiedPath] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
 
   const isOpen = activeIndex !== null && activeIndex >= 0 && activeIndex < images.length;
   const activeImage = isOpen ? images[activeIndex] : null;
+  const isVideo = activeImage?.mediaType === 'video';
   const hasMultiple = images.length > 1;
 
   const goPrev = useCallback(() => {
@@ -42,7 +45,8 @@ export function ImageLightbox({
 
   useEffect(() => {
     setCopiedPath(false);
-  }, [activeIndex]);
+    setMediaFailed(false);
+  }, [activeIndex, activeImage?.src]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -50,6 +54,9 @@ export function ImageLightbox({
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+      } else if (e.target instanceof HTMLVideoElement) {
+        // Let native video controls scrub with ArrowLeft / ArrowRight
+        return;
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         goPrev();
@@ -143,7 +150,15 @@ export function ImageLightbox({
             target={activeImage.kind === 'remote' ? '_blank' : undefined}
             rel={activeImage.kind === 'remote' ? 'noreferrer' : undefined}
             className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.12] active:scale-95"
-            title={activeImage.kind === 'remote' ? 'Open / Download image' : 'Download image'}
+            title={
+              activeImage.kind === 'remote'
+                ? isVideo
+                  ? 'Open / Download video'
+                  : 'Open / Download image'
+                : isVideo
+                  ? 'Download video'
+                  : 'Download image'
+            }
           >
             {activeImage.kind === 'remote' ? (
               <ExternalLink className="h-3.5 w-3.5 text-zinc-300" />
@@ -182,12 +197,41 @@ export function ImageLightbox({
           </button>
         )}
 
-        <img
-          src={activeImage.src}
-          alt={activeImage.name}
-          onClick={(e) => e.stopPropagation()}
-          className="max-h-[82dvh] max-w-[94vw] rounded-lg object-contain shadow-2xl shadow-black/80 select-none"
-        />
+        {isVideo ? (
+          mediaFailed ? (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-w-sm flex-col items-center gap-2 rounded-2xl border border-white/10 bg-[#121216] px-6 py-8 text-center"
+            >
+              <Film className="h-7 w-7 text-zinc-400" />
+              <p className="text-sm font-medium text-zinc-200">
+                Can&apos;t play this video in your browser
+              </p>
+              <p className="text-xs text-zinc-400">
+                Use H.264 (.mp4) for iPhone playback, or download the file to open it locally.
+              </p>
+            </div>
+          ) : (
+            <video
+              key={activeImage.id}
+              src={videoPreviewSrc(activeImage.src)}
+              controls
+              playsInline
+              preload="metadata"
+              aria-label={activeImage.name}
+              onError={() => setMediaFailed(true)}
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[82dvh] max-w-[94vw] rounded-lg bg-black shadow-2xl shadow-black/80"
+            />
+          )
+        ) : (
+          <img
+            src={activeImage.src}
+            alt={activeImage.name}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[82dvh] max-w-[94vw] rounded-lg object-contain shadow-2xl shadow-black/80 select-none"
+          />
+        )}
 
         {hasMultiple && (
           <button
@@ -225,11 +269,17 @@ export function ImageLightbox({
                       : 'border-white/15 opacity-60 hover:opacity-100'
                   }`}
                 >
-                  <img
-                    src={img.src}
-                    alt={img.name}
-                    className="h-full w-full bg-zinc-950 object-cover"
-                  />
+                  {img.mediaType === 'video' ? (
+                    <span className="flex h-full w-full items-center justify-center bg-zinc-900 text-emerald-400">
+                      <Film className="h-5 w-5" />
+                    </span>
+                  ) : (
+                    <img
+                      src={img.src}
+                      alt={img.name}
+                      className="h-full w-full bg-zinc-950 object-cover"
+                    />
+                  )}
                 </button>
               );
             })}

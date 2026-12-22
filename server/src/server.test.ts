@@ -35,7 +35,11 @@ import {
   prepareHerdrForCli,
   resolveExistingHerdr,
 } from './herdr-installer.js';
-import { extractInlineTerminalImages } from './image-utils.js';
+import {
+  extractInlineTerminalImages,
+  parseByteRange,
+  resolveVideoPath,
+} from './image-utils.js';
 import { MachineManager } from './machine-manager.js';
 import type { PaneStreamEnd, PaneStreamHandle, PaneStreamOptions } from './pane-stream.js';
 import { PtyManager, buildCleanPtyEnv, isPtyAvailable } from './pty-manager.js';
@@ -2184,6 +2188,266 @@ describe('TunnelManager without an access token', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('self-heals when access list fails with 404/403 after switching devtunnel accounts', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-switch-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    // Cached tunnel belonging to a previous account (e.g. Microsoft -> GitHub login switch)
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        privateTunnelId: 'old-acct.usw2',
+        privatePorts: [7681],
+        originKept: { 'old-acct.usw2': [7681] },
+      }) + '\n',
+      'utf8',
+    );
+    const spawnedArgs: string[][] = [];
+    const mockSpawn = ((_bin: string, args: string[]) => {
+      spawnedArgs.push(args);
+      return createFakeChildProcess('https://new-acct-7681.usw2.devtunnels.ms');
+    }) as unknown as typeof spawn;
+
+    const runJsonFn = async (_bin: string, args: string[]): Promise<DevtunnelJsonResult> => {
+      if (args[0] === 'access' && args[1] === 'list' && args[2] === 'old-acct.usw2') {
+        return { data: null, errorText: 'Tunnel not found in usw2: old-acct', notFound: true };
+      }
+      if (args[0] === 'list') {
+        return { data: { tunnels: [] }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'create') {
+        return {
+          data: { tunnel: { tunnelId: 'new-acct', clusterId: 'usw2', ports: [] } },
+          errorText: null,
+          notFound: false,
+        };
+      }
+      if (args[0] === 'port' && args[1] === 'create') {
+        return { data: { port: { portNumber: 7681 } }, errorText: null, notFound: false };
+      }
+      if (args[0] === 'access' && args[1] === 'list' && args[2] === 'new-acct.usw2') {
+        return { data: { accessControlEntries: [] }, errorText: null, notFound: false };
+      }
+      return { data: null, errorText: `unexpected: ${args.join(' ')}`, notFound: false };
+    };
+
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      watchdogIntervalMs: 0,
+      hasAccessToken: () => false,
+      spawnFn: mockSpawn,
+      runJsonFn,
+    });
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, true);
+      assert.equal(status.tunnelId, 'new-acct.usw2');
+      assert.deepEqual(spawnedArgs, [['host', 'new-acct.usw2', '--origin-header', 'unchanged']]);
+      const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.equal(persisted.privateTunnelId, 'new-acct.usw2');
+      assert.equal(persisted.originKept?.['old-acct.usw2'], undefined);
+      assert.deepEqual(persisted.originKept?.['new-acct.usw2'], [7681]);
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves tunnel.json when access list fails due to expired CLI login (not a missing tunnel)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-tunnel-auth-exp-'));
+    const configPath = path.join(tmp, 'tunnel.json');
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        privateTunnelId: 'keep-me.usw2',
+        privatePorts: [7681],
+        originKept: { 'keep-me.usw2': [7681] },
+      }) + '\n',
+      'utf8',
+    );
+    let createCalled = false;
+    const manager = new TunnelManager({
+      port: 7681,
+      persistent: true,
+      configPath,
+      reconnectBaseDelayMs: 60_000,
+      hasAccessToken: () => false,
+      spawnFn: (() => createFakeChildProcess('https://should-not-spawn.usw2.devtunnels.ms')) as unknown as typeof spawn,
+      runJsonFn: async (_bin, args) => {
+        if (args[0] === 'create') createCalled = true;
+        // Contains "expired" (which sets notFound: true in runDevtunnelJsonResult) AND login prompt
+        return {
+          data: null,
+          errorText: 'Unauthorized: token expired. Run devtunnel user login.',
+          notFound: true,
+        };
+      },
+    });
+    try {
+      const status = await manager.start(false, 2000);
+      assert.equal(status.running, false);
+      assert.equal(createCalled, false);
+      const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.equal(persisted.privateTunnelId, 'keep-me.usw2');
+    } finally {
+      await manager.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Claude transcript: main thread only (filters subagent, teammate, task-notification, and meta noise)', () => {
+  it('drops subagent/teammate/task-notification/isMeta entries while keeping main conversation and tool results', () => {
+    const jsonl = [
+      // Real human prompt (Claude Code sets origin.kind="human" and promptSource="typed"|"queued")
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-main-1',
+        isSidechain: false,
+        origin: { kind: 'human' },
+        promptSource: 'typed',
+        message: { role: 'user', content: 'Review my diff please' },
+      }),
+      // Main assistant spawns a subagent tool call
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-main-1',
+        message: {
+          id: 'msg_main_1',
+          model: 'claude-opus-5-5',
+          content: [
+            { type: 'text', text: 'Spawning reviewer.' },
+            { type: 'tool_use', id: 'tool-agent-1', name: 'Agent', input: { description: 'Review diff' } },
+          ],
+        },
+      }),
+      // Tool result arrives (must still update tool status!)
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-tool-1',
+        isSidechain: false,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tool-agent-1', content: 'Spawned' }],
+        },
+      }),
+      // Subagent sidechain / agentId / parentToolUseId entries must be ignored
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-sub-1',
+        isSidechain: true,
+        message: { id: 'msg_sub_1', content: [{ type: 'text', text: 'Subagent sidechain chatter' }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-sub-2',
+        agentId: 'agent-abc',
+        message: { id: 'msg_sub_2', content: [{ type: 'text', text: 'Subagent agentId chatter' }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-sub-3',
+        parentToolUseId: 'tool-agent-1',
+        message: { id: 'msg_sub_3', content: [{ type: 'text', text: 'Subagent parentToolUseId chatter' }] },
+      }),
+      // Teammate/subagent message injected as type: 'user' (with or without leading <system-reminder>)
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-teammate-1',
+        isSidechain: false,
+        message: {
+          role: 'user',
+          content:
+            'Another Claude session sent a message:\n<teammate-message teammate_id="reviewer" color="pink">\n{"type":"idle_notification"}\n</teammate-message>\nThis came from another Claude session.',
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-teammate-2',
+        isSidechain: false,
+        message: {
+          role: 'user',
+          content:
+            '<system-reminder>note</system-reminder>\n<teammate-message teammate_id="reviewer">hidden</teammate-message>',
+        },
+      }),
+      // Background task notification injected as type: 'user'
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-task-1',
+        isSidechain: false,
+        origin: { kind: 'task-notification', producer: 'session-task' },
+        promptSource: 'system',
+        message: {
+          role: 'user',
+          content: '<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>',
+        },
+      }),
+      // Cross-session peer message (isMeta + origin.kind === peer)
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-peer-1',
+        isMeta: true,
+        origin: { kind: 'peer' },
+        message: {
+          role: 'user',
+          content: 'Another Claude session sent a message:\n<cross-session-message from="peer">hi</cross-session-message>',
+        },
+      }),
+      // Skill expansion / empty-turn nudge (isMeta: true)
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-meta-1',
+        isMeta: true,
+        message: {
+          role: 'user',
+          content: '[Your previous response had no visible output. Please continue and produce a user-visible response.]',
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-meta-2',
+        isMeta: true,
+        message: { role: 'user', content: '# Update Config Skill\nInternal skill instructions' },
+      }),
+      // Real human follow-up that happens to mention <teammate-message> literally (must be KEPT!)
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-main-2',
+        origin: { kind: 'human' },
+        promptSource: 'queued',
+        message: { role: 'user', content: '<teammate-message> why did this show up?' },
+      }),
+      // Local /model stdout must still be kept and update settings
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-cmd-1',
+        message: { role: 'user', content: '<local-command-stdout>Set model to `claude-sonnet-5-5`</local-command-stdout>' },
+      }),
+      // Final main assistant reply
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-main-2',
+        message: { id: 'msg_main_2', content: [{ type: 'text', text: 'All clear!' }] },
+      }),
+    ].join('\n');
+
+    const { transcript } = parseClaudeJsonlContent(jsonl, 'sess-main', Date.now());
+    assert.deepEqual(
+      transcript.messages.map((m) => [m.role, m.text]),
+      [
+        ['user', 'Review my diff please'],
+        ['assistant', 'Spawning reviewer.'],
+        ['user', '<teammate-message> why did this show up?'],
+        ['assistant', 'Set model to `claude-sonnet-5-5`'],
+        ['assistant', 'All clear!'],
+      ],
+    );
+    assert.equal(transcript.messages[1].tools?.[0]?.status, 'done');
+    assert.equal(transcript.settings?.model, 'claude-sonnet-5-5');
+  });
 });
 
 describe('herdr-web /ws/pty real ConPTY echo test', () => {
@@ -2689,6 +2953,189 @@ describe('image upload, path verification, safe serving, and inline terminal ima
       if (uploadedPath) {
         await fs.promises.rm(uploadedPath, { force: true }).catch(() => {});
       }
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('verifies local videos via /api/images/check and streams /api/video with RFC 9110 Range + HEAD', async () => {
+    // Unit checks on byte-range parsing (including iOS Safari bytes=0-1 probe & edge cases)
+    assert.deepEqual(parseByteRange(undefined, 100), { kind: 'none' });
+    assert.deepEqual(parseByteRange('bytes=0-1', 100), { kind: 'range', start: 0, end: 1 });
+    assert.deepEqual(parseByteRange('bytes=10-', 100), { kind: 'range', start: 10, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=50-999', 100), { kind: 'range', start: 50, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=0-18446744073709551615', 100), { kind: 'range', start: 0, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=-20', 100), { kind: 'range', start: 80, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=-500', 100), { kind: 'range', start: 0, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=-18446744073709551615', 100), { kind: 'range', start: 0, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=100-', 100), { kind: 'unsatisfiable' });
+    assert.deepEqual(parseByteRange('bytes=50-40', 100), { kind: 'unsatisfiable' });
+    assert.deepEqual(parseByteRange('bytes=-0', 100), { kind: 'unsatisfiable' });
+    assert.deepEqual(parseByteRange('bytes=0-0', 0), { kind: 'unsatisfiable' });
+    assert.deepEqual(parseByteRange('bytes=0-0', Number.NaN), { kind: 'unsatisfiable' });
+    assert.deepEqual(parseByteRange('bytes=0-1, 2-3', 100), { kind: 'none' });
+    assert.deepEqual(parseByteRange('items=0-1', 100), { kind: 'none' });
+    assert.equal(resolveVideoPath('notes.txt', '/tmp'), null);
+    assert.equal(resolveVideoPath('shot.png', '/tmp'), null);
+
+    // Web helper must not misclassify image URLs that mention a video extension in query/fragment
+    const { isVideoPathOrUrl } = await import('../../web/src/utils/images.js');
+    assert.equal(isVideoPathOrUrl('https://example.com/thumb.png?source=clip.mp4'), false);
+    assert.equal(isVideoPathOrUrl('https://example.com/thumb.png#clip.mp4'), false);
+    assert.equal(isVideoPathOrUrl('https://example.com/demo.mp4?token=abc'), true);
+    assert.equal(isVideoPathOrUrl('output/render.mov'), true);
+
+    const mock = new MockHerdrClient();
+    const app = createTestAppServer({
+      port: 0,
+      herdrClient: mock,
+      autoConnectHerdr: false,
+    });
+    const { port } = await app.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-video-test-'));
+
+    try {
+      const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+      const mp4File = path.join(tmpDir, 'demo-render.mp4');
+      const emptyFile = path.join(tmpDir, 'empty.webm');
+      const pngFile = path.join(tmpDir, 'thumb.png');
+      const txtFile = path.join(tmpDir, 'secret.txt');
+      fs.writeFileSync(mp4File, payload);
+      fs.writeFileSync(emptyFile, Buffer.alloc(0));
+      fs.writeFileSync(pngFile, Buffer.from(TINY_PNG_BASE64, 'base64'));
+      fs.writeFileSync(txtFile, 'not a video');
+
+      // 1. POST /api/images/check finds both image & video, sets mediaType + /api/video URL
+      const checkRes = await fetch(`${baseUrl}/api/images/check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          candidates: ['demo-render.mp4', 'thumb.png', 'secret.txt', 'missing.mp4'],
+          cwd: tmpDir,
+        }),
+      });
+      assert.equal(checkRes.status, 200);
+      const checkBody = (await checkRes.json()) as {
+        existing: Array<{
+          raw: string;
+          resolved: string;
+          name: string;
+          size: number;
+          url: string;
+          mediaType?: string;
+        }>;
+      };
+      assert.equal(checkBody.existing.length, 2);
+      const vidItem = checkBody.existing.find((item) => item.name === 'demo-render.mp4');
+      const imgItem = checkBody.existing.find((item) => item.name === 'thumb.png');
+      assert.ok(vidItem);
+      assert.equal(vidItem.mediaType, 'video');
+      assert.ok(vidItem.url.startsWith('/api/video?path='));
+      assert.equal(vidItem.size, payload.length);
+      assert.ok(imgItem);
+      assert.equal(imgItem.mediaType, 'image');
+      assert.ok(imgItem.url.startsWith('/api/image?path='));
+
+      // 2. HEAD /api/video returns metadata + Accept-Ranges with empty body
+      const headRes = await fetch(`${baseUrl}${vidItem.url}`, { method: 'HEAD' });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get('content-type'), 'video/mp4');
+      assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(headRes.headers.get('content-length'), String(payload.length));
+      assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+      // 3. GET /api/video without Range returns full 200 payload
+      const fullRes = await fetch(`${baseUrl}${vidItem.url}`);
+      assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(fullRes.headers.get('content-length'), String(payload.length));
+      assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), payload);
+
+      // 4. GET /api/video with iOS Safari probe `Range: bytes=0-1` returns 206 Partial Content
+      const probeRes = await fetch(`${baseUrl}${vidItem.url}`, {
+        headers: { Range: 'bytes=0-1' },
+      });
+      assert.equal(probeRes.status, 206);
+      assert.equal(probeRes.headers.get('content-type'), 'video/mp4');
+      assert.equal(probeRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(probeRes.headers.get('content-range'), `bytes 0-1/${payload.length}`);
+      assert.equal(probeRes.headers.get('content-length'), '2');
+      assert.deepEqual(Buffer.from(await probeRes.arrayBuffer()), payload.subarray(0, 2));
+
+      // 5. Open-ended & suffix ranges
+      const tailRes = await fetch(`${baseUrl}${vidItem.url}`, {
+        headers: { Range: 'bytes=50-' },
+      });
+      assert.equal(tailRes.status, 206);
+      assert.equal(tailRes.headers.get('content-range'), `bytes 50-${payload.length - 1}/${payload.length}`);
+      assert.deepEqual(Buffer.from(await tailRes.arrayBuffer()), payload.subarray(50));
+
+      const suffixRes = await fetch(`${baseUrl}${vidItem.url}`, {
+        headers: { Range: 'bytes=-6' },
+      });
+      assert.equal(suffixRes.status, 206);
+      assert.deepEqual(Buffer.from(await suffixRes.arrayBuffer()), payload.subarray(payload.length - 6));
+
+      // 6. Unsatisfiable range returns 416 with Content-Range: bytes */<total>
+      const badRangeRes = await fetch(`${baseUrl}${vidItem.url}`, {
+        headers: { Range: 'bytes=99999-' },
+      });
+      assert.equal(badRangeRes.status, 416);
+      assert.equal(badRangeRes.headers.get('content-range'), `bytes */${payload.length}`);
+
+      // 7. Empty file: 200 without Range, 416 with Range
+      const emptyOk = await fetch(`${baseUrl}/api/video?path=${encodeURIComponent(emptyFile)}`);
+      assert.equal(emptyOk.status, 200);
+      assert.equal(emptyOk.headers.get('content-type'), 'video/webm');
+      assert.equal((await emptyOk.arrayBuffer()).byteLength, 0);
+      const emptyRange = await fetch(`${baseUrl}/api/video?path=${encodeURIComponent(emptyFile)}`, {
+        headers: { Range: 'bytes=0-0' },
+      });
+      assert.equal(emptyRange.status, 416);
+      assert.equal(emptyRange.headers.get('content-range'), 'bytes */0');
+
+      // 8. Strict extension isolation: /api/video rejects images/text/missing; /api/image rejects videos
+      assert.equal((await fetch(`${baseUrl}/api/video?path=${encodeURIComponent(pngFile)}`)).status, 403);
+      assert.equal((await fetch(`${baseUrl}/api/video?path=${encodeURIComponent(txtFile)}`)).status, 403);
+      assert.equal((await fetch(`${baseUrl}/api/image?path=${encodeURIComponent(mp4File)}`)).status, 403);
+      assert.equal(
+        (await fetch(`${baseUrl}/api/video?path=${encodeURIComponent(path.join(tmpDir, 'nope.mp4'))}`)).status,
+        404,
+      );
+
+      // 9. Cross-site Sec-Fetch-Site blocked with 403 on GET & HEAD /api/video
+      assert.equal(
+        (await fetch(`${baseUrl}${vidItem.url}`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(`${baseUrl}${vidItem.url}`, { method: 'HEAD', headers: { 'Sec-Fetch-Site': 'cross-site' } }))
+          .status,
+        403,
+      );
+
+      // 10. Token-protected server refuses unauthorized GET & HEAD /api/video with 401
+      const authApp = createTestAppServer({
+        port: 0,
+        token: 'video-secret-token-123456',
+        herdrClient: new MockHerdrClient(),
+        autoConnectHerdr: false,
+      });
+      const authPort = (await authApp.start()).port;
+      try {
+        const authUrl = `http://127.0.0.1:${authPort}${vidItem.url}`;
+        assert.equal((await fetch(authUrl)).status, 401);
+        assert.equal((await fetch(authUrl, { method: 'HEAD' })).status, 401);
+        assert.equal(
+          (await fetch(authUrl, { headers: { Authorization: 'Bearer video-secret-token-123456' } })).status,
+          200,
+        );
+      } finally {
+        await authApp.close();
+      }
+    } finally {
+      await app.close();
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
