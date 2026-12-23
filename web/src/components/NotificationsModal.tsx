@@ -276,6 +276,8 @@ export function NotificationsModal({ open, onClose, push }: NotificationsModalPr
             </div>
           </div>
 
+          <QuietHours push={push} />
+
           {/* Send Test Notification */}
           {push.isActive && push.subscribed && (
             <div className="space-y-2">
@@ -322,5 +324,33 @@ export function NotificationsModal({ open, onClose, push }: NotificationsModalPr
         </div>
       </div>
     </div>
+  );
+}
+
+function QuietHours({ push }: { push: UsePushNotificationsResult }) {
+  const schedule = push.prefs.quietHours;
+  const [start, setStart] = useState(schedule?.start ?? '22:00');
+  const [end, setEnd] = useState(schedule?.end ?? '08:00');
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return (
+    <section className="space-y-2 rounded-xl border border-white/10 p-4">
+      <h3 className="font-medium">Quiet hours</h3>
+      <p className="text-xs text-zinc-400">
+        {schedule ? `${schedule.start} – ${schedule.end} · ${schedule.timeZone}` : 'Off'}.
+        {' '}Updates remain in the attention inbox and timeline.
+      </p>
+      <div className="flex flex-wrap gap-3 text-xs">
+        <label>From <input type="time" className="rounded bg-zinc-800 p-1" value={start} onChange={(e) => setStart(e.target.value)} /></label>
+        <label>To <input type="time" className="rounded bg-zinc-800 p-1" value={end} onChange={(e) => setEnd(e.target.value)} /></label>
+      </div>
+      <div className="flex flex-wrap gap-2 text-xs">
+        <button disabled={push.busy || !start || !end || start === end}
+          className="rounded-lg bg-violet-500/20 px-3 py-2 text-violet-200 disabled:opacity-50"
+          onClick={() => void push.updatePrefs({ quietHours: { start, end, timeZone } })}>
+          Save quiet hours ({timeZone})
+        </button>
+        {schedule && <button disabled={push.busy} onClick={() => void push.updatePrefs({ quietHours: null })}>Turn off quiet hours</button>}
+      </div>
+    </section>
   );
 }

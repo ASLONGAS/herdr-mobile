@@ -1,3 +1,9 @@
+/** Provider-reported values for the available transcript, not billing estimates. */
+export interface ChatUsage {
+  totalTokens?: number;
+  costUsd?: number;
+}
+
 export interface HerdrWorkspace {
   workspace_id?: string;
   id?: string;

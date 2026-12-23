@@ -116,7 +116,9 @@ export interface TunnelStatus {
   cliSource?: 'env' | 'path' | 'managed' | null;
 }
 
-export interface PushPreferences {
+import type { AlertSchedule } from '../../server/src/alert-schedule';
+
+export interface PushPreferences extends AlertSchedule {
   enabled: boolean;
   notifyBlocked: boolean;
   notifyDone: boolean;
@@ -209,6 +211,11 @@ export interface ChatSettings {
   effort?: string;
 }
 
+export interface ChatUsage {
+  totalTokens?: number;
+  costUsd?: number;
+}
+
 export interface ChatTranscript {
   source: string;
   sessionId: string;
@@ -216,6 +223,7 @@ export interface ChatTranscript {
   lastPreview: string;
   updatedAt: number;
   settings?: ChatSettings;
+  usage?: ChatUsage;
 }
 
 export interface FolderEntry {

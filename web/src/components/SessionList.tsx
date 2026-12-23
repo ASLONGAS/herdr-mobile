@@ -9,6 +9,7 @@ import {
   Clock,
   Folder,
   Globe,
+  Inbox,
   Laptop,
   Layers,
   Loader2,
@@ -65,6 +66,7 @@ interface SessionListProps {
   onOpenTunnel: () => void;
   onOpenNewModal: (workspaceId?: string) => void;
   onOpenNotifications: () => void;
+  onOpenInbox: () => void;
   onOpenRawTui?: () => void;
   /** A finger has rested on a session's card: start fetching its transcript before the tap lands. */
   onPrefetchPane?: (paneId: string) => void;
@@ -99,6 +101,7 @@ export function SessionList({
   onOpenTunnel,
   onOpenNewModal,
   onOpenNotifications,
+  onOpenInbox,
   onOpenRawTui,
   onPrefetchPane,
 }: SessionListProps) {
@@ -741,6 +744,11 @@ export function SessionList({
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
+              <button type="button" onClick={onOpenInbox} aria-label="Attention inbox"
+                title="Attention inbox, timeline and usage"
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-violet-400/30 bg-violet-500/10 text-violet-300 active:scale-95">
+                <Inbox className="h-4 w-4" />
+              </button>
               <button
                 type="button"
                 onClick={handleToggleSearch}

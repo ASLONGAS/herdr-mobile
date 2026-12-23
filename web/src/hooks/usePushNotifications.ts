@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { parseSchedule } from '../../../server/src/alert-schedule';
 import type { PushPreferences, PushSubscriptionPayload } from '../types';
 
 const STORAGE_KEY = 'herdr_push_prefs';
@@ -24,6 +25,7 @@ function loadStoredPrefs(): { prefs: PushPreferences; hasStored: boolean } {
       hasStored: true,
       prefs: {
         enabled: Boolean(parsed.enabled),
+        ...parseSchedule(parsed),
         notifyBlocked:
           typeof parsed.notifyBlocked === 'boolean' ? parsed.notifyBlocked : DEFAULT_PREFS.notifyBlocked,
         notifyDone:

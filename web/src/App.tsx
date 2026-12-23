@@ -18,6 +18,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './api';
+import { alertsPaused } from '../../server/src/alert-schedule';
+import { AttentionInbox } from './components/AttentionInbox';
+import { useUsageHistory } from './components/UsageDashboard';
 import type {
   AgentStatus,
   ChatTranscript,
@@ -180,6 +183,7 @@ export function App() {
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalWorkspaceId, setNewModalWorkspaceId] = useState<string | null>(null);
   const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -395,12 +399,13 @@ export function App() {
     if (!lastAutoRestored || lastAutoRestored.paneIds.length === 0) return;
     const panes = snapshotRef.current?.panes ?? [];
     const tabs = tabsByIdRef.current;
-    const ids = lastAutoRestored.paneIds;
     // Auto-restore events arrive for the machine that is active right now.
     const originMachineId = activeMachineIdRef.current;
     // A server auto-restore is newer than any pending archive intent for those panes:
     // drop the intent so it neither hides the restore nor reconciles/rolls back later.
-    for (const id of ids) retireArchiveIntent(JSON.stringify([originMachineId, id]));
+    for (const id of lastAutoRestored.paneIds) retireArchiveIntent(JSON.stringify([originMachineId, id]));
+    const ids = lastAutoRestored.paneIds.filter((id) => !alertsPaused(push.prefs, originMachineId, id));
+    if (!ids.length) return;
     if (ids.length === 1) {
       const paneId = ids[0];
       const pane = panes.find((p) => p.pane_id === paneId);
@@ -463,6 +468,7 @@ export function App() {
   const activeTab = activePane ? tabsById.get(activePane.tab_id) : undefined;
   const activeOutput = activePane ? paneOutputs[activePane.pane_id] : undefined;
   const activeChat = activeOutput?.chat ?? null;
+  useUsageHistory(activeMachineId, activePane, activeChat);
   const activeCleanText = activePane
     ? (activeOutput?.clean ?? previews[activePane.pane_id] ?? '')
     : '';
@@ -644,7 +650,8 @@ export function App() {
           (nextStatus === 'blocked' && push.prefs.notifyBlocked) ||
           (nextStatus === 'done' && push.prefs.notifyDone);
 
-        if (prevStatus !== undefined && prevStatus !== nextStatus && wantsStatus && document.hidden) {
+        if (prevStatus !== undefined && prevStatus !== nextStatus && wantsStatus && document.hidden
+          && !alertsPaused(push.prefs, activeMachineId, pane.pane_id)) {
           const paneTab = tabsById.get(pane.tab_id);
           const title = getPaneTitle(pane, paneTab);
           const agent = getAgentMeta(pane, paneTab).label;
@@ -656,13 +663,11 @@ export function App() {
             const notif = new Notification(`Herdr · ${nextStatus === 'blocked' ? 'Input needed' : 'Done'}`, {
               body,
               icon: '/icon.svg',
-              tag: `herdr-${pane.pane_id}`,
+              tag: `herdr-${activeMachineId}-${pane.pane_id}`,
             });
             notif.onclick = () => {
               window.focus();
-              setSelectedPaneId(pane.pane_id);
-              setMobileScreen('session');
-              setViewMode((cur) => (cur === 'tui' ? 'clean' : cur));
+              navigateToPaneRef.current(activeMachineId, pane.pane_id);
               notif.close();
             };
           } catch {
@@ -682,8 +687,8 @@ export function App() {
     push.subscribed,
     push.isActive,
     push.notificationSupported,
-    push.prefs.notifyBlocked,
-    push.prefs.notifyDone,
+    push.prefs,
+    activeMachineId,
     tabsById,
   ]);
 
@@ -698,6 +703,7 @@ export function App() {
       setMenuOpen(false);
       setNewModalOpen(false);
       setNotificationsModalOpen(false);
+      setInboxOpen(false);
       setSwitcherOpen(false);
       setTunnelModalOpen(false);
       setLightboxIndex(null);
@@ -1235,6 +1241,7 @@ export function App() {
           onOpenTunnel={() => setTunnelModalOpen(true)}
           onOpenNewModal={handleOpenNewModal}
           onOpenNotifications={() => setNotificationsModalOpen(true)}
+          onOpenInbox={() => setInboxOpen(true)}
           onOpenRawTui={handleOpenRawTui}
           onPrefetchPane={handlePrefetchPane}
         />
@@ -1544,6 +1551,7 @@ export function App() {
           ) : activePane ? (
             viewMode === 'clean' ? (
               <CleanReaderView
+                machineId={activeMachineId}
                 clean={activeCleanText}
                 chat={displayedChat}
                 chatIsCached={!activeChat && Boolean(cachedChat)}
@@ -1654,6 +1662,7 @@ export function App() {
       </main>
 
       {/* Modals */}
+      {inboxOpen && <AttentionInbox machines={machines} push={push} onOpen={navigateToPane} onClose={() => setInboxOpen(false)} />}
       <NotificationsModal
         open={notificationsModalOpen}
         onClose={() => setNotificationsModalOpen(false)}

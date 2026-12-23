@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { discoverMachineAgents, isSafeAgentKind } from './agent-catalog.js';
 import { ArchiveManager } from './archive-manager.js';
+import { parseSchedule } from './alert-schedule.js';
 import { AuthManager } from './auth.js';
 import { discoverAgentCommands } from './command-catalog.js';
 import { HerdrClient, HerdrRpcError, formatHerdrConnectionError } from './herdr-client.js';
@@ -198,6 +199,7 @@ class AgentNotReadyError extends Error {
 }
 
 interface MachineRuntimeState {
+  activity: { paneId: string; title: string; status: string; at: number }[];
   cachedSnapshot: HerdrSnapshot | null;
   cachedPreviews: Record<string, string>;
   paneActivity: Record<string, number>;
@@ -546,7 +548,7 @@ function parsePushPreferencesPatch(raw: unknown): Partial<PushPreferences> {
     return {};
   }
   const obj = raw as Record<string, unknown>;
-  const patch: Partial<PushPreferences> = {};
+  const patch: Partial<PushPreferences> = parseSchedule(raw);
   if (typeof obj.enabled === 'boolean') patch.enabled = obj.enabled;
   if (typeof obj.notifyBlocked === 'boolean') patch.notifyBlocked = obj.notifyBlocked;
   if (typeof obj.notifyDone === 'boolean') patch.notifyDone = obj.notifyDone;
@@ -724,6 +726,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     let state = machineStates.get(machineId);
     if (!state) {
       state = {
+        activity: [],
         cachedSnapshot: null,
         cachedPreviews: {},
         paneActivity: {},
@@ -1018,11 +1021,17 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       const prevStatus = lastKnownPaneStatus.get(key);
       lastKnownPaneStatus.set(key, status);
 
-      if (isInitialized && prevStatus !== undefined && prevStatus !== status) {
-        touchPaneActivity(machineId, paneId, Date.now());
+      if (isInitialized && prevStatus !== status && status) {
+        const at = Date.now();
+        if (prevStatus !== undefined) touchPaneActivity(machineId, paneId, at);
+        const history = getMachineState(machineId).activity;
+        history.unshift({ paneId, title: resolvePaneNotificationTitle(pane, snapshot), status, at });
+        if (history.length > 100) history.pop();
       }
 
-      if (isInitialized && prevStatus !== status && (status === 'blocked' || status === 'done')) {
+      if (prevStatus !== status) pushManager.clearDeferred(machineId, paneId);
+      if (isInitialized && (prevStatus !== status || pushManager.hasDeferred(machineId, paneId))
+        && (status === 'blocked' || status === 'done')) {
         const title = resolvePaneNotificationTitle(pane, snapshot);
         const preview =
           previews[paneId] ||
@@ -1041,7 +1050,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             status,
             preview,
           },
-          { skipEndpoints: getForegroundPushEndpoints() },
+          { skipEndpoints: getForegroundPushEndpoints(), deferredOnly: prevStatus === status },
         );
       }
     }
@@ -1049,6 +1058,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const prefix = `${machineId}\0`;
     for (const key of lastKnownPaneStatus.keys()) {
       if (key.startsWith(prefix) && !activeKeys.has(key)) {
+        pushManager.clearDeferred(machineId, key.slice(prefix.length));
         lastKnownPaneStatus.delete(key);
       }
     }
@@ -2342,6 +2352,35 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           void machineManager.refreshMachines();
         }
         sendJson(res, 200, { machines: machineManager.listMachines() });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/attention') {
+        const machine = await resolveMachineEntry(extractRequestedMachineId(url));
+        const state = getMachineState(machine.id);
+        // The inbox needs status and labels only, never terminal previews or transcript reads.
+        const snapshot = await resolveMachineClient(machine.id)
+          .then(({ client }) => client.getSnapshot())
+          .catch(() => null);
+        if (!snapshot) {
+          sendJson(res, 200, { sessions: null, activity: state.activity });
+          return;
+        }
+        checkPushTransitions(machine.id, snapshot, {});
+        const archived = new Set(archiveManager.getArchived(machine.id));
+        const sessions = snapshot.panes.flatMap((pane) => {
+          const paneId = pane.pane_id ?? pane.id;
+          if (!paneId) return [];
+          const agent = snapshot.agents.find((a) => a.pane_id === paneId);
+          return [{
+            paneId,
+            title: resolvePaneNotificationTitle(pane, snapshot),
+            status: (pane.agent_status ?? agent?.agent_status ?? agent?.status ?? 'unknown').toLowerCase(),
+            agent: pane.display_agent ?? pane.agent ?? agent?.kind,
+            archived: archived.has(paneId),
+          }];
+        });
+        sendJson(res, 200, { sessions, activity: state.activity });
         return;
       }
 

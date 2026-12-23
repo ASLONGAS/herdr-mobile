@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveSshBinary } from './pty-manager.js';
-import type { HerdrPane } from './types.js';
+import type { ChatUsage, HerdrPane } from './types.js';
 
 export interface ChatToolCall {
   id: string;
@@ -45,6 +45,7 @@ export interface ChatTranscript {
   lastPreview: string;
   updatedAt: number;
   settings?: ChatSettings;
+  usage?: ChatUsage;
 }
 
 export interface TranscriptAdapter {
@@ -147,6 +148,7 @@ interface RemoteTranscriptCacheEntry {
 }
 
 interface ClaudeParseState {
+  usage: UsageAccumulator;
   messages: ChatMessage[];
   toolCallsById: Map<string, ChatToolCall>;
   assistantByMessageId: Map<string, ChatMessage>;
@@ -175,6 +177,7 @@ interface CodexExecRow {
 }
 
 interface CodexParseState {
+  usage: UsageAccumulator;
   messages: ChatMessage[];
   toolCallsById: Map<string, ChatToolCall>;
   currentAssistant: ChatMessage | null;
@@ -191,6 +194,7 @@ interface CodexParseState {
 }
 
 interface CopilotParseState {
+  usage: UsageAccumulator;
   messages: ChatMessage[];
   toolCallsById: Map<string, ChatToolCall>;
   currentAssistant: ChatMessage | null;
@@ -1431,8 +1435,45 @@ async function readIncrementalAppendChunk(
   return { fromSize, linesToApply, appliedText, nextReadOffset, anchorBytes };
 }
 
+function tokenSum(...counts: unknown[]): number | undefined {
+  let sum = 0;
+  for (const count of counts) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return;
+    sum += count;
+  }
+  return Number.isSafeInteger(sum) ? sum : undefined;
+}
+
+// Streaming snapshots replace the same reply. Codex already reports a session total,
+// so all its snapshots share one key. Never add a cached/reasoning subset to a total.
+class UsageAccumulator {
+  private snapshots = new Map<string, ChatUsage>();
+  private totals: ChatUsage = {};
+
+  record(id: string, tokens: unknown, costUsd?: unknown): void {
+    const totalTokens = tokenSum(tokens);
+    const knownCost = typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0;
+    if (totalTokens === undefined && !knownCost) return;
+    const previous = this.snapshots.get(id) ?? {};
+    if (totalTokens !== undefined) {
+      this.totals.totalTokens = (this.totals.totalTokens ?? 0) - (previous.totalTokens ?? 0) + totalTokens;
+      previous.totalTokens = totalTokens;
+    }
+    if (knownCost) {
+      this.totals.costUsd = (this.totals.costUsd ?? 0) - (previous.costUsd ?? 0) + costUsd;
+      previous.costUsd = costUsd;
+    }
+    this.snapshots.set(id, previous);
+  }
+
+  fields(): { usage?: ChatUsage } {
+    return this.snapshots.size ? { usage: { ...this.totals } } : {};
+  }
+}
+
 function createClaudeParseState(): ClaudeParseState {
   return {
+    usage: new UsageAccumulator(),
     messages: [],
     toolCallsById: new Map<string, ChatToolCall>(),
     assistantByMessageId: new Map<string, ChatMessage>(),
@@ -1593,6 +1634,14 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
   if (type === 'assistant') {
     const msgId = typeof messageObj.id === 'string' && messageObj.id ? messageObj.id : '';
     const model = typeof messageObj.model === 'string' ? messageObj.model : undefined;
+    const usage = asRecord(messageObj.usage);
+    const usageId = msgId || nonEmptyString(entry.requestId) || nonEmptyString(entry.uuid);
+    if (usage && usageId && model !== '<synthetic>') {
+      // Anthropic's input count excludes cache creation and reads.
+      state.usage.record(usageId, usage.total_tokens ?? tokenSum(
+        usage.input_tokens, usage.output_tokens, usage.cache_creation_input_tokens ?? 0, usage.cache_read_input_tokens ?? 0,
+      ), usage.cost_usd ?? entry.costUSD);
+    }
     // Claude Code records the effort level each reply used on the line itself.
     const effort = nonEmptyString(entry.effort);
     const content = messageObj.content;
@@ -1693,6 +1742,7 @@ function finalizeClaudeTranscript(
   return {
     transcript: {
       source: 'claude',
+      ...state.usage.fields(),
       sessionId,
       messages: outputMessages,
       lastPreview,
@@ -1717,6 +1767,7 @@ export function parseClaudeJsonlContent(
 
 function createCodexParseState(): CodexParseState {
   return {
+    usage: new UsageAccumulator(),
     messages: [],
     toolCallsById: new Map<string, ChatToolCall>(),
     currentAssistant: null,
@@ -1775,6 +1826,7 @@ export function shouldFastSkipCodexJsonlLine(line: string): boolean {
   const payloadType = /"payload"\s*:\s*\{\s*"type"\s*:\s*"([A-Za-z_]+)"/.exec(head)?.[1];
   if (!payloadType) return false;
   if (top === 'event_msg') {
+    if (payloadType === 'token_count') return !line.includes('"total_token_usage"');
     if (!CODEX_HANDLED_EVENT_TYPES.has(payloadType.toLowerCase())) return true;
     if (payloadType === 'item_completed') {
       const itemType = /"item"\s*:\s*\{\s*"type"\s*:\s*"([A-Za-z_]+)"/.exec(head)?.[1];
@@ -2255,6 +2307,11 @@ function applyCodexJsonlLine(state: CodexParseState, rawLine: string): void {
   if (entryType === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
     const evPayload = entry.payload as Record<string, unknown>;
     const evType = typeof evPayload.type === 'string' ? evPayload.type.trim().toLowerCase() : '';
+    if (evType === 'token_count') {
+      const total = asRecord(asRecord(evPayload.info)?.total_token_usage);
+      if (total) state.usage.record('session', total.total_tokens ?? tokenSum(total.input_tokens, total.output_tokens));
+      return;
+    }
     if (evType === 'item_completed') {
       const item = asRecord(evPayload.item);
       if (item) applyCodexCompletedItem(state, item, timestamp);
@@ -2530,6 +2587,7 @@ function finalizeLinearTranscript(
   return {
     source,
     sessionId,
+    ...state.usage.fields(),
     messages: outputMessages,
     lastPreview,
     updatedAt: lastActivityAt,
@@ -2551,6 +2609,7 @@ export function parseCodexJsonlContent(
 
 function createCopilotParseState(): CopilotParseState {
   return {
+    usage: new UsageAccumulator(),
     messages: [],
     toolCallsById: new Map<string, ChatToolCall>(),
     currentAssistant: null,
@@ -2616,6 +2675,12 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
       ? (entry.data as Record<string, unknown>)
       : null;
   if (data) applyCopilotSettingsEvent(state, type, data);
+  if (type === 'session.usage_record' && data) {
+    const usage = asRecord(data.usage);
+    const id = nonEmptyString(usage?.requestId) ?? nonEmptyString(entry.id);
+    // Copilot's premium request count / credits are not USD.
+    if (id && usage) state.usage.record(id, usage.totalTokens ?? tokenSum(usage.inputTokens, usage.outputTokens), usage.costUsd);
+  }
 
   if (type === 'user.message') {
     if (!data) return;
@@ -4314,6 +4379,7 @@ export function parseGeminiSessionJson(
   const messages: ChatMessage[] = [];
   let seq = 0;
 
+  const usage = new UsageAccumulator();
   for (const rawMsg of data.messages) {
     if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue;
     const rec = rawMsg as Record<string, unknown>;
@@ -4341,6 +4407,7 @@ export function parseGeminiSessionJson(
       typeof rec.id === 'string' && rec.id.trim()
         ? rec.id.trim()
         : `${role === 'user' ? 'u' : 'a'}-${++seq}`;
+    if (role === 'assistant' && !isErrorMsg) usage.record(id, asRecord(rec.tokens)?.total);
     const timestamp =
       typeof rec.timestamp === 'string' && rec.timestamp.trim() ? rec.timestamp.trim() : undefined;
     const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : undefined;
@@ -4446,6 +4513,7 @@ export function parseGeminiSessionJson(
 
   return {
     source: 'gemini',
+    ...usage.fields(),
     sessionId,
     messages: capped,
     lastPreview,
@@ -4837,6 +4905,7 @@ export function parsePiJsonlContent(
 
   const messages: ChatMessage[] = [];
   const toolIndex = new Map<string, ChatToolCall>();
+  const usage = new UsageAccumulator();
   let msgSeq = 0;
   // What the session is set to use: the latest model and thinking level on the branch, as Pi itself reads them.
   let currentModel: string | undefined;
@@ -4926,6 +4995,12 @@ export function parsePiJsonlContent(
     }
 
     if (role === 'assistant') {
+      const report = asRecord(m.usage);
+      if (report) {
+        usage.record(id, report.totalTokens ?? tokenSum(
+          report.input, report.output, report.cacheRead ?? 0, report.cacheWrite ?? 0,
+        ), asRecord(report.cost)?.total);
+      }
       const textParts: string[] = [];
       const thinkingParts: string[] = [];
       const tools: ChatToolCall[] = [];
@@ -5052,6 +5127,7 @@ export function parsePiJsonlContent(
 
   return {
     source: 'pi',
+    ...usage.fields(),
     sessionId,
     messages: capped,
     lastPreview,
@@ -5606,6 +5682,7 @@ function buildOpenCodeToolRow(part: Record<string, unknown>, fallbackId: string)
 function finishOpenCodeTranscript(
   sessionId: string,
   messages: ChatMessage[],
+  usage: UsageAccumulator,
   settings: ChatSettings | null,
   context: OpenCodeSessionContext,
   fallbackUpdatedAt: number,
@@ -5628,6 +5705,7 @@ function finishOpenCodeTranscript(
   const current = settings ?? openCodeModelOf(context.sessionModel);
   return {
     source: 'opencode',
+    ...usage.fields(),
     sessionId,
     messages: capped,
     lastPreview: computeLastPreview(capped),
@@ -5647,6 +5725,7 @@ export function parseOpenCodeSessionRows(
   if (messageRows.length === 0) return null;
 
   const partsByMessage = new Map<string, OpenCodePartRow[]>();
+  const usage = new UsageAccumulator();
   for (const part of partRows) {
     const arr = partsByMessage.get(part.message_id);
     if (arr) {
@@ -5672,6 +5751,7 @@ export function parseOpenCodeSessionRows(
 
     const role = asString(meta.role).trim().toLowerCase();
     if (role !== 'user' && role !== 'assistant') continue;
+    if (role === 'assistant') usage.record(row.id, asRecord(meta.tokens)?.total, meta.cost);
     // A prompt records the model picked for it; a reply the model and variant that wrote it.
     const rowModel =
       role === 'assistant'
@@ -5754,7 +5834,7 @@ export function parseOpenCodeSessionRows(
     });
   }
 
-  return finishOpenCodeTranscript(sessionId, messages, settings, context, fallbackUpdatedAt, keepRunning);
+  return finishOpenCodeTranscript(sessionId, messages, usage, settings, context, fallbackUpdatedAt, keepRunning);
 }
 
 /**
@@ -5773,6 +5853,7 @@ export function parseOpenCodeV2SessionRows(
   if (messageRows.length === 0) return null;
 
   const partsByMessage = new Map<string, OpenCodeV2PartRow[]>();
+  const usage = new UsageAccumulator();
   for (const part of partRows) {
     const arr = partsByMessage.get(part.message_id);
     if (arr) {
@@ -5809,6 +5890,7 @@ export function parseOpenCodeV2SessionRows(
         break;
       }
       case 'assistant': {
+        usage.record(row.id, asRecord(data.tokens)?.total, data.cost);
         const content: Record<string, unknown>[] = [];
         for (const partRow of partsByMessage.get(row.id) ?? []) {
           const part = parseOpenCodeJson(partRow.data);
@@ -5957,7 +6039,7 @@ export function parseOpenCodeV2SessionRows(
     }
   }
 
-  return finishOpenCodeTranscript(sessionId, messages, settings, context, fallbackUpdatedAt, keepRunning);
+  return finishOpenCodeTranscript(sessionId, messages, usage, settings, context, fallbackUpdatedAt, keepRunning);
 }
 
 interface NodeSqliteModule {

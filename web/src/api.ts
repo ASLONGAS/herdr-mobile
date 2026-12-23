@@ -79,7 +79,14 @@ function withMachine(path: string, machine?: string): string {
   return `${path}${sep}machine=${encodeURIComponent(machine)}`;
 }
 
+export interface AttentionData {
+  sessions: { paneId: string; title: string; status: string; agent?: string; archived: boolean }[] | null;
+  activity: { paneId: string; title: string; status: string; at: number }[];
+}
+
 export const api = {
+  attention: (machine: string, signal: AbortSignal) =>
+    request<AttentionData>(withMachine('/api/attention', machine), { signal }),
   health: () => request<HealthResponse>('/api/health'),
   getMachines: () => request<MachinesResponse>('/api/machines'),
   snapshot: (machine?: string) => request<SnapshotResponse>(withMachine('/api/snapshot', machine)),
