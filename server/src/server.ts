@@ -1030,6 +1030,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
 
       if (prevStatus !== status) pushManager.clearDeferred(machineId, paneId);
+      if (status === 'blocked' && (prevStatus === status || !isInitialized)) {
+        pushManager.rememberSnoozedBlock(machineId, paneId);
+      }
       if (isInitialized && (prevStatus !== status || pushManager.hasDeferred(machineId, paneId))
         && (status === 'blocked' || status === 'done')) {
         const title = resolvePaneNotificationTitle(pane, snapshot);

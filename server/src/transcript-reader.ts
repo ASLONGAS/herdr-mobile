@@ -1448,26 +1448,27 @@ function tokenSum(...counts: unknown[]): number | undefined {
 // so all its snapshots share one key. Never add a cached/reasoning subset to a total.
 class UsageAccumulator {
   private snapshots = new Map<string, ChatUsage>();
-  private totals: ChatUsage = {};
 
   record(id: string, tokens: unknown, costUsd?: unknown): void {
     const totalTokens = tokenSum(tokens);
     const knownCost = typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0;
     if (totalTokens === undefined && !knownCost) return;
-    const previous = this.snapshots.get(id) ?? {};
-    if (totalTokens !== undefined) {
-      this.totals.totalTokens = (this.totals.totalTokens ?? 0) - (previous.totalTokens ?? 0) + totalTokens;
-      previous.totalTokens = totalTokens;
-    }
-    if (knownCost) {
-      this.totals.costUsd = (this.totals.costUsd ?? 0) - (previous.costUsd ?? 0) + costUsd;
-      previous.costUsd = costUsd;
-    }
-    this.snapshots.set(id, previous);
+    const snapshot = this.snapshots.get(id) ?? {};
+    if (totalTokens !== undefined) snapshot.totalTokens = totalTokens;
+    if (knownCost) snapshot.costUsd = costUsd;
+    this.snapshots.set(id, snapshot);
+    // Incremental readers can outlive many full transcript windows.
+    if (this.snapshots.size > 4000) this.snapshots.delete(this.snapshots.keys().next().value!);
   }
 
   fields(): { usage?: ChatUsage } {
-    return this.snapshots.size ? { usage: { ...this.totals } } : {};
+    if (!this.snapshots.size) return {};
+    const usage: ChatUsage = {};
+    for (const { totalTokens, costUsd } of this.snapshots.values()) {
+      if (totalTokens !== undefined) usage.totalTokens = (usage.totalTokens ?? 0) + totalTokens;
+      if (costUsd !== undefined) usage.costUsd = (usage.costUsd ?? 0) + costUsd;
+    }
+    return { usage };
   }
 }
 
@@ -1638,9 +1639,10 @@ function applyClaudeJsonlLine(state: ClaudeParseState, rawLine: string): void {
     const usageId = msgId || nonEmptyString(entry.requestId) || nonEmptyString(entry.uuid);
     if (usage && usageId && model !== '<synthetic>') {
       // Anthropic's input count excludes cache creation and reads.
-      state.usage.record(usageId, usage.total_tokens ?? tokenSum(
+      const tokens = usage.total_tokens ?? tokenSum(
         usage.input_tokens, usage.output_tokens, usage.cache_creation_input_tokens ?? 0, usage.cache_read_input_tokens ?? 0,
-      ), usage.cost_usd ?? entry.costUSD);
+      );
+      state.usage.record(usageId, tokens, usage.cost_usd ?? entry.costUSD);
     }
     // Claude Code records the effort level each reply used on the line itself.
     const effort = nonEmptyString(entry.effort);
@@ -2679,7 +2681,9 @@ function applyCopilotJsonlLine(state: CopilotParseState, rawLine: string): void 
     const usage = asRecord(data.usage);
     const id = nonEmptyString(usage?.requestId) ?? nonEmptyString(entry.id);
     // Copilot's premium request count / credits are not USD.
-    if (id && usage) state.usage.record(id, usage.totalTokens ?? tokenSum(usage.inputTokens, usage.outputTokens), usage.costUsd);
+    if (id && usage) {
+      state.usage.record(id, usage.totalTokens ?? tokenSum(usage.inputTokens, usage.outputTokens), usage.costUsd);
+    }
   }
 
   if (type === 'user.message') {
@@ -4997,9 +5001,8 @@ export function parsePiJsonlContent(
     if (role === 'assistant') {
       const report = asRecord(m.usage);
       if (report) {
-        usage.record(id, report.totalTokens ?? tokenSum(
-          report.input, report.output, report.cacheRead ?? 0, report.cacheWrite ?? 0,
-        ), asRecord(report.cost)?.total);
+        const tokens = report.totalTokens ?? tokenSum(report.input, report.output, report.cacheRead ?? 0, report.cacheWrite ?? 0);
+        usage.record(id, tokens, asRecord(report.cost)?.total);
       }
       const textParts: string[] = [];
       const thinkingParts: string[] = [];

@@ -25,6 +25,16 @@ function subscribe(listener: () => void) {
 
 export function useUsageHistory(machineId: string, pane: PaneInfo | null | undefined, chat: ChatTranscript | null | undefined) {
   useEffect(() => {
+    function refresh(event: StorageEvent) {
+      if (event.key !== key && event.key !== null) return;
+      history = undefined;
+      listeners.forEach((listener) => listener());
+    }
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, []);
+
+  useEffect(() => {
     if (!pane || !chat?.usage) return;
     const previous = readHistory();
     const next = recordUsage(previous, machineId, pane.cwd, chat);
@@ -112,8 +122,8 @@ export function UsageDashboard() {
       )}
       <p className="text-xs leading-relaxed text-zinc-400">
         Up to {historyLimit} sessions with usage opened in this browser, grouped by working folder.
-        Only reported values count. Missing values (—), truncated transcripts and unvisited sessions
-        can leave totals incomplete. Not a billing statement.
+        Only reported values count, up to 4,000 records per transcript. Missing values (—), truncated
+        transcripts and unvisited sessions can leave totals incomplete. Not a billing statement.
       </p>
     </div>
   );

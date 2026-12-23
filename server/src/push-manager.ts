@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as webpush from 'web-push';
-import { alertsPaused, parseSchedule, type AlertSchedule } from './alert-schedule.js';
+import { alertsPaused, parseSchedule, snoozedUntil, type AlertSchedule } from './alert-schedule.js';
 
 export interface PushPreferences extends AlertSchedule {
   enabled: boolean;
@@ -382,6 +382,18 @@ export class PushManager {
 
   hasDeferred(machineId: string, paneId: string): boolean {
     return this.deferred.has(JSON.stringify([machineId, paneId]));
+  }
+
+  // A user can snooze an already blocked session, after its initial push was sent.
+  rememberSnoozedBlock(machineId: string, paneId: string): void {
+    const now = Date.now();
+    for (const { endpoint, prefs } of this.subscriptions.values()) {
+      if (!prefs.enabled || !prefs.notifyBlocked || snoozedUntil(prefs, machineId, paneId) <= now) continue;
+      const key = JSON.stringify([machineId, paneId]);
+      const endpoints = this.deferred.get(key) ?? new Set<string>();
+      endpoints.add(endpoint);
+      this.deferred.set(key, endpoints);
+    }
   }
 
   async notifyAgentTransition(
