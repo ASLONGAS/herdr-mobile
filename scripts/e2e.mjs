@@ -2119,6 +2119,7 @@ async function runSuite6(browser) {
         },
       },
       // The next turn runs at a higher reasoning effort.
+      { type: 'event_msg', timestamp: nowIso, payload: { type: 'token_count', info: { total_token_usage: { total_tokens: 1234 } } } },
       { type: 'turn_context', timestamp: nowIso, payload: { model: 'gpt-5-codex', effort: 'high' } },
       {
         type: 'response_item',
@@ -2291,10 +2292,34 @@ async function runSuite6(browser) {
     const back = main.getByRole('button', { name: 'Back to sessions' });
 
     // Check Claude
+    await page.evaluate(() => {
+      window.SpeechRecognition = class {
+        start() {
+          this.onresult({ results: [{ 0: { transcript: 'Review my changes' }, isFinal: true }] });
+          this.onend();
+        }
+        abort() {}
+      };
+    });
     await page.locator('aside [role="button"]', { hasText: 'Claude Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Claude' }).waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Claude$/ }).first().waitFor({ state: 'visible' });
     assert.ok((await main.textContent())?.includes('Structured Claude transcript verified.'));
+    await main.getByRole('button', { name: 'Bookmark message' }).first().click();
+    await main.getByRole('button', { name: 'Show bookmarks' }).click();
+    await main.getByRole('button', { name: /Jump to bookmark:/ }).first().click();
+    await main.getByRole('button', { name: 'Start dictation' }).click();
+    const prompt = main.locator('textarea');
+    assert.equal(await prompt.inputValue(), 'Review my changes');
+    await main.getByRole('button', { name: 'Prompt templates' }).click();
+    await main.getByRole('button', { name: 'Save draft as template' }).click();
+    await page.keyboard.press('Escape');
+    await prompt.fill('');
+    await main.getByRole('button', { name: 'Prompt templates' }).click();
+    await main.getByRole('button', { name: 'Insert template: Review my changes' }).click();
+    assert.equal(await prompt.inputValue(), 'Review my changes');
+    assert.ok(!client.calls.some((c) => c.method === 'promptAgent' && c.args[1] === 'Review my changes'));
+    await prompt.fill('');
     // An answered question shows its options, but a tap must not send one as a new prompt.
     const askCard = main.getByTestId('structured-question-card').filter({ hasText: 'Which check first?' });
     await askCard.waitFor({ state: 'visible' });
@@ -2455,6 +2480,11 @@ async function runSuite6(browser) {
 
     // Check Copilot (events.jsonl with memory skip + tool pill)
     await back.click();
+    await page.getByRole('button', { name: 'Attention inbox' }).click();
+    const dashboard = page.getByRole('dialog', { name: 'Attention inbox' });
+    await dashboard.getByRole('button', { name: 'Usage' }).click();
+    await dashboard.getByText('1,234 tokens').first().waitFor();
+    await dashboard.getByRole('button', { name: 'Close inbox' }).click();
     await page.locator('aside [role="button"]', { hasText: 'Copilot Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Copilot' }).waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Copilot$/ }).waitFor({ state: 'visible' });
@@ -2829,6 +2859,12 @@ async function runSuite8(browser) {
     await page.locator('button[aria-label="Notifications"]').click();
     const switches = page.locator('[role="switch"]');
     assert.equal(await switches.count(), 3, 'Expected 3 switches in NotificationsModal');
+    await page.getByRole('button', { name: /Save quiet hours/ }).click();
+    await page.getByRole('button', { name: 'Turn off quiet hours' }).waitFor();
+    const readHours = () => page.evaluate(() => JSON.parse(localStorage.getItem('herdr_push_prefs')).quietHours);
+    assert.equal((await readHours()).start, '22:00');
+    await page.getByRole('button', { name: 'Turn off quiet hours' }).click();
+    assert.equal(await readHours(), null);
 
     const doneSwitch = page.locator('[role="switch"][aria-label="Notify when task finishes"]');
     const before = await doneSwitch.getAttribute('aria-checked');
@@ -3153,6 +3189,31 @@ async function runSuite10(browser) {
     await page.locator('main', { hasText: 'LOCAL_API_LIVE_OUTPUT' }).waitFor({ state: 'visible' });
     const composer = page.locator('main textarea');
     await composer.fill('local draft');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('main header h2', { hasText: 'Local API' }).waitFor();
+    assert.equal(await composer.inputValue(), 'local draft');
+
+    localClient.snapshot.panes[0].agent_status = 'blocked';
+    gpuClient.snapshot.panes[0].agent_status = 'blocked';
+    await page.getByRole('button', { name: 'Attention inbox' }).click();
+    const inbox = page.getByRole('dialog', { name: 'Attention inbox' });
+    await inbox.getByRole('button', { name: 'Inbox (2)' }).waitFor();
+    await inbox.getByLabel('Snooze GPU Trainer').selectOption('15');
+    await inbox.getByRole('button', { name: 'Inbox (1)' }).waitFor();
+    await inbox.getByText('Snoozed on this device').waitFor();
+    await inbox.getByLabel('Snooze GPU Trainer').selectOption('off');
+    await inbox.getByRole('button', { name: 'Timeline' }).click();
+    await inbox.getByText('blocked · Local API').first().waitFor();
+    await inbox.getByRole('button', { name: 'Usage' }).click();
+    await inbox.getByText('Reported usage').waitFor();
+    await inbox.getByRole('button', { name: 'Inbox (2)' }).click();
+    await inbox.getByRole('button', { name: /GPU Trainer/ }).click();
+    await page.locator('main header h2', { hasText: 'GPU Trainer' }).waitFor();
+    assert.equal(await composer.inputValue(), '');
+    localClient.snapshot.panes[0].agent_status = 'idle';
+    gpuClient.snapshot.panes[0].agent_status = 'working';
+    await page.getByRole('tab', { name: /Local/ }).click();
+    await page.locator('main header h2', { hasText: 'Local API' }).waitFor();
 
     // Switch machine pill to gpu-box (identical pane_id 'w1:p1')
     const machineTabs = page.locator('[role="tablist"][aria-label="Machines"] [role="tab"]');

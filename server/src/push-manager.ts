@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as webpush from 'web-push';
+import { alertsPaused, parseSchedule, snoozedUntil, type AlertSchedule } from './alert-schedule.js';
 
-export interface PushPreferences {
+export interface PushPreferences extends AlertSchedule {
   enabled: boolean;
   notifyBlocked: boolean;
   notifyDone: boolean;
@@ -103,6 +104,8 @@ function normalizePreferences(
     notifyBlocked:
       typeof patch?.notifyBlocked === 'boolean' ? patch.notifyBlocked : base.notifyBlocked,
     notifyDone: typeof patch?.notifyDone === 'boolean' ? patch.notifyDone : base.notifyDone,
+    ...parseSchedule(base),
+    ...parseSchedule(patch),
   };
 }
 
@@ -147,6 +150,7 @@ export class PushManager {
   private readonly vapidKeys: { publicKey: string; privateKey: string };
   private readonly subscriptions = new Map<string, StoredPushSubscription>();
   private readonly recentNotifications = new Map<string, number>();
+  private readonly deferred = new Map<string, Set<string>>();
   private persisted = false;
 
   constructor(options: PushManagerOptions = {}) {
@@ -327,6 +331,7 @@ export class PushManager {
     if (!trimmed) return false;
     const deleted = this.subscriptions.delete(trimmed);
     if (deleted) {
+      for (const endpoints of this.deferred.values()) endpoints.delete(trimmed);
       this.persist();
     }
     return deleted;
@@ -371,28 +376,58 @@ export class PushManager {
     }
   }
 
+  clearDeferred(machineId: string, paneId: string): void {
+    this.deferred.delete(JSON.stringify([machineId, paneId]));
+  }
+
+  hasDeferred(machineId: string, paneId: string): boolean {
+    return this.deferred.has(JSON.stringify([machineId, paneId]));
+  }
+
+  // A user can snooze an already blocked session, after its initial push was sent.
+  rememberSnoozedBlock(machineId: string, paneId: string): void {
+    const now = Date.now();
+    for (const { endpoint, prefs } of this.subscriptions.values()) {
+      if (!prefs.enabled || !prefs.notifyBlocked || snoozedUntil(prefs, machineId, paneId) <= now) continue;
+      const key = JSON.stringify([machineId, paneId]);
+      const endpoints = this.deferred.get(key) ?? new Set<string>();
+      endpoints.add(endpoint);
+      this.deferred.set(key, endpoints);
+    }
+  }
+
   async notifyAgentTransition(
     event: AgentTransitionEvent,
-    options?: { skipEndpoints?: ReadonlySet<string> },
+    options?: { skipEndpoints?: ReadonlySet<string>; deferredOnly?: boolean },
   ): Promise<number> {
     const skipEndpoints = options?.skipEndpoints;
     const targets: StoredPushSubscription[] = [];
+    const key = JSON.stringify([event.machineId, event.paneId]);
+    const pending = this.deferred.get(key);
+    const paused = new Set<string>();
+    const now = Date.now();
     for (const sub of this.subscriptions.values()) {
+      if (options?.deferredOnly && !pending?.has(sub.endpoint)) continue;
       if (!sub.prefs.enabled) continue;
       if (event.status === 'blocked' && !sub.prefs.notifyBlocked) continue;
       if (event.status === 'done' && !sub.prefs.notifyDone) continue;
+      if (alertsPaused(sub.prefs, event.machineId, event.paneId, now)) {
+        paused.add(sub.endpoint);
+        continue;
+      }
       if (skipEndpoints?.has(sub.endpoint)) continue;
       targets.push(sub);
     }
+    if (paused.size) this.deferred.set(key, paused);
+    else this.deferred.delete(key);
 
     if (targets.length === 0) {
       return 0;
     }
 
-    const now = Date.now();
     const dedupKey = `${event.machineId}\0${event.paneId}\0${event.status}`;
     const prevAt = this.recentNotifications.get(dedupKey);
-    if (prevAt !== undefined && now - prevAt < DEDUP_WINDOW_MS) {
+    if (!options?.deferredOnly && prevAt !== undefined && now - prevAt < DEDUP_WINDOW_MS) {
       return 0;
     }
     this.recentNotifications.set(dedupKey, now);

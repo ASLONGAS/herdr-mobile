@@ -15,10 +15,14 @@ import {
   CornerDownLeft,
   Cpu,
   Keyboard,
+  LayoutTemplate,
   Loader2,
+  Mic,
   Plus,
   Slash,
   Sparkles,
+  Square,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -70,7 +74,7 @@ interface Draft {
   attachments: UploadedAttachment[];
   uploadingCount: number;
   uploadError: string | null;
-  sending: boolean;
+  sending: symbol | null;
 }
 
 type DraftUpdate = (fn: (d: Draft) => Draft, onlyIfPresent?: boolean) => void;
@@ -80,7 +84,7 @@ const EMPTY_DRAFT: Draft = {
   attachments: [],
   uploadingCount: 0,
   uploadError: null,
-  sending: false,
+  sending: null,
 };
 
 /** Raw TUI drafts use `paneId === null` (one per machine). */
@@ -88,9 +92,246 @@ function draftKeyOf(machine: string, paneId: string | null, terminalId?: string 
   return JSON.stringify([machine, paneId, paneId === null ? null : (terminalId ?? null)]);
 }
 
+const DRAFT_STORAGE = 'herdr:composer-drafts:v1';
+const TEMPLATE_STORAGE = 'herdr:prompt-templates:v1';
+
+function restoreDrafts(): Map<string, Draft> {
+  const drafts = new Map<string, Draft>();
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DRAFT_STORAGE) ?? '{}');
+    for (const [key, text] of Object.entries(saved)) {
+      if (typeof text !== 'string' || !text) continue;
+      try {
+        const scope = JSON.parse(key);
+        if (
+          Array.isArray(scope) &&
+          scope.length === 3 &&
+          typeof scope[0] === 'string' &&
+          scope.slice(1).every((id) => id === null || typeof id === 'string')
+        ) {
+          drafts.set(key, { ...EMPTY_DRAFT, text });
+        }
+      } catch {
+        // Ignore a corrupt key without losing other panes.
+      }
+    }
+  } catch {
+    // Storage may be disabled.
+  }
+  return drafts;
+}
+
+function readTemplates(): string[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TEMPLATE_STORAGE) ?? '[]');
+    if (Array.isArray(saved)) {
+      return [...new Set(saved.filter((s): s is string => typeof s === 'string' && !!s.trim()))];
+    }
+  } catch {
+    // Invalid or unavailable storage.
+  }
+  return [];
+}
+
 function isEmptyDraft(d: Draft): boolean {
   return (
     !d.text && d.attachments.length === 0 && d.uploadingCount === 0 && !d.uploadError && !d.sending
+  );
+}
+
+function TemplatePicker({ text, onInsert }: { text: string; onInsert: (value: string) => void }) {
+  const [templates, setTemplates] = useState<string[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const open = templates !== null;
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (!container.current?.contains(event.target as Node)) setTemplates(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setTemplates(null);
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [open]);
+
+  function save(next: string[]) {
+    try {
+      localStorage.setItem(TEMPLATE_STORAGE, JSON.stringify(next));
+      setTemplates(next);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  return (
+    <div ref={container}>
+      <button
+        type="button"
+        aria-label="Prompt templates"
+        title="Prompt templates"
+        aria-expanded={open}
+        onClick={() => {
+          setFailed(false);
+          setTemplates(open ? null : readTemplates());
+        }}
+        className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 aria-expanded:text-emerald-300"
+      >
+        <LayoutTemplate className="h-4 w-4" />
+      </button>
+      {templates && (
+        <div className="absolute inset-x-0 bottom-full z-20 mb-2 max-h-[32dvh] overflow-y-auto rounded-2xl border border-white/10 bg-[#141419] p-2 text-xs shadow-xl">
+          <div className="flex items-center justify-between gap-2 px-2 text-zinc-400">
+            Saved in this browser
+            <button
+              type="button"
+              disabled={!text.trim() || templates.includes(text)}
+              onClick={() => save([text, ...templates])}
+              className="py-2 font-medium text-emerald-300 disabled:opacity-50"
+            >
+              Save draft as template
+            </button>
+          </div>
+          {failed && <p role="alert" className="p-2 text-rose-300">Could not save templates.</p>}
+          {templates.map((value) => (
+            <div key={value} className="flex items-center border-t border-white/10">
+              <button
+                type="button"
+                aria-label={`Insert template: ${value}`}
+                title={value}
+                className="min-w-0 flex-1 truncate rounded-lg p-2 text-left text-zinc-200 hover:bg-white/10"
+                onClick={() => {
+                  setTemplates(null);
+                  onInsert(value);
+                }}
+              >
+                {value}
+              </button>
+              <button
+                type="button"
+                aria-label={`Delete template: ${value}`}
+                className="p-2 text-zinc-400 hover:text-rose-300"
+                onClick={() => save(templates.filter((item) => item !== value))}
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface Dictation {
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onresult: (event: { resultIndex: number; results: SpeechRecognitionResultList }) => void;
+  onerror: (event: { error: string }) => void;
+  onend: () => void;
+}
+
+function DictationButton({ onText, disabled }: { onText: (value: string) => void; disabled: boolean }) {
+  const browser = window as Window & {
+    SpeechRecognition?: new () => Dictation;
+    webkitSpeechRecognition?: new () => Dictation;
+  };
+  const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
+  const active = useRef<Dictation | null>(null);
+  const [listening, setListening] = useState(false);
+  const [error, setError] = useState('');
+
+  // Ignore late results after sending, switching panes or leaving the app.
+  useLayoutEffect(() => {
+    if (disabled) {
+      setListening(false);
+      setError('');
+      return;
+    }
+    const cancel = () => {
+      const current = active.current;
+      active.current = null;
+      current?.abort();
+    };
+    const hide = () => {
+      if (!document.hidden) return;
+      cancel();
+      setListening(false);
+    };
+    document.addEventListener('visibilitychange', hide);
+    return () => {
+      document.removeEventListener('visibilitychange', hide);
+      cancel();
+    };
+  }, [disabled]);
+
+  const label = listening ? 'Stop dictation' : 'Start dictation';
+  if (typeof Recognition !== 'function') return null;
+  const toggle = () => {
+    setError('');
+    try {
+      if (active.current) {
+        active.current.stop();
+        return;
+      }
+      const recognition = new Recognition();
+      active.current = recognition;
+      recognition.onresult = ({ results, resultIndex }) => {
+        if (active.current !== recognition) return;
+        for (let i = resultIndex ?? 0; i < results.length; i++) {
+          const value = results[i][0]?.transcript.trim();
+          if (results[i].isFinal && value) onText(value);
+        }
+      };
+      recognition.onend = () => {
+        if (active.current !== recognition) return;
+        active.current = null;
+        setListening(false);
+      };
+      recognition.onerror = ({ error }) => {
+        if (active.current !== recognition) return;
+        setError(error === 'not-allowed' ? 'Microphone access denied' : 'Dictation failed');
+        recognition.onend();
+      };
+      setListening(true);
+      recognition.start();
+    } catch {
+      active.current = null;
+      setListening(false);
+      setError('Dictation unavailable');
+    }
+  };
+  return (
+    <>
+      <button
+        type="button"
+        onClick={toggle}
+        disabled={disabled}
+        aria-label={label}
+        title={label}
+        aria-pressed={listening}
+        className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-rose-500/20 aria-pressed:text-rose-300"
+      >
+        {listening ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+      </button>
+      {error && (
+        <button
+          type="button"
+          onClick={() => setError('')}
+          className="absolute bottom-full left-0 z-10 mb-2 flex items-center gap-2 rounded-xl bg-zinc-900 p-2 text-xs text-rose-300"
+        >
+          <span role="alert">{error}</span> <X className="h-4 w-4" />
+        </button>
+      )}
+    </>
   );
 }
 
@@ -215,10 +456,24 @@ const LIVE_KEY_TO_ANSI: Record<'Backspace' | 'Enter' | 'Tab' | 'Escape', string>
 export const MobileComposer = forwardRef<MobileComposerHandle, MobileComposerProps>(
   function MobileComposer(props, ref) {
     const { pane, panes, machineId, viewMode } = props;
-    const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
+    const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(restoreDrafts);
     const machine = machineId ?? 'local';
     const paneId = viewMode === 'tui' ? null : (pane?.pane_id ?? null);
     const draftKey = draftKeyOf(machine, paneId, pane?.terminal_id);
+
+    // Persist only text, including pending sends until their acknowledgement.
+    useLayoutEffect(() => {
+      const texts: Record<string, string> = {};
+      for (const [key, draft] of drafts) {
+        if (draft.text) texts[key] = draft.text;
+      }
+      try {
+        if (Object.keys(texts).length) sessionStorage.setItem(DRAFT_STORAGE, JSON.stringify(texts));
+        else sessionStorage.removeItem(DRAFT_STORAGE);
+      } catch {
+        // Continue with in-memory drafts when storage is unavailable or full.
+      }
+    }, [drafts]);
 
     // An empty snapshot may be transient, so only prune against a non-empty one.
     useEffect(() => {
@@ -642,13 +897,14 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
         const sentText = text;
         const sentError = uploadError;
         const sentIds = new Set(sentAttachments.map((a) => a.id));
-        updateDraft((d) => ({ ...d, sending: true }));
+        const request = Symbol();
+        updateDraft((d) => ({ ...d, sending: request }));
         try {
           await onSendPrompt(prompt);
           updateDraft(
-            (d) => ({
+            (d) => d.sending !== request ? d : ({
               ...d,
-              sending: false,
+              sending: null,
               text: d.text === sentText ? '' : d.text,
               attachments: d.attachments.filter((a) => !sentIds.has(a.id)),
               uploadError: d.uploadError === sentError ? null : d.uploadError,
@@ -657,7 +913,7 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
           );
           flashFeedback(label);
         } catch {
-          updateDraft((d) => ({ ...d, sending: false }), true);
+          updateDraft((d) => d.sending === request ? { ...d, sending: null } : d, true);
           flashFeedback('Send failed');
         }
       },
@@ -1345,7 +1601,7 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
 
                 {/* Row 2: Compact toolbar (+ / Cmd-Live / ⚡ / ⌨ on left, Send ↑ on right) */}
                 <div className="mt-0.5 flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-0.5">
+                  <div className="flex min-w-0 items-center gap-0.5">
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
@@ -1360,6 +1616,30 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
                         <Plus className="h-4 w-4" />
                       )}
                     </button>
+
+                    {isAgentChatContext && (
+                      <>
+                        <TemplatePicker
+                          text={text}
+                          onInsert={(value) => {
+                            const next = text && !text.endsWith('\n') ? `${text}\n${value}` : text + value;
+                            setText(next);
+                            setHintDismissed(true);
+                            placeCaret(next, next.length, true);
+                          }}
+                        />
+                        <DictationButton
+                          disabled={Boolean(sending)}
+                          onText={(value) => {
+                            setHintDismissed(true);
+                            updateDraft((d) => ({
+                              ...d,
+                              text: d.text && !/\s$/.test(d.text) ? `${d.text} ${value}` : d.text + value,
+                            }));
+                          }}
+                        />
+                      </>
+                    )}
 
                     {isAgentChatContext && (
                       <button
@@ -1420,10 +1700,10 @@ const ComposerBody = forwardRef<Pick<MobileComposerHandle, 'focusInput'>, Compos
                     </button>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex min-w-8 items-center gap-1.5">
                     {sentFeedback && !isBlocked && (
                       <span
-                        className={`pointer-events-none shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${feedbackBadgeClass}`}
+                        className={`pointer-events-none truncate rounded-full px-2 py-0.5 text-[10px] font-semibold ${feedbackBadgeClass}`}
                       >
                         {sentFeedback}
                       </span>

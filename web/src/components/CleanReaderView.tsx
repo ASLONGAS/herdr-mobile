@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   AlertCircle,
   ArrowDown,
+  Bookmark,
   Check,
   ChevronRight,
   Copy,
@@ -39,6 +40,7 @@ import { MarkdownContent } from './MarkdownContent';
 export type { ActiveSlashCommand };
 
 interface CleanReaderViewProps {
+  machineId: string;
   clean: string;
   chat?: ChatTranscript | null;
   pane: PaneInfo;
@@ -1136,7 +1138,104 @@ function ToolCallPill({ tool }: { tool: ChatToolCall }) {
   );
 }
 
+function readBookmarks(key: string) {
+  const ids = new Set<string>();
+  if (!key) return { key, ids };
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+    if (Array.isArray(stored)) {
+      for (const id of stored) {
+        if (typeof id === 'string' && id) ids.add(id);
+      }
+    }
+  } catch {
+    // Storage may be blocked or contain invalid JSON.
+  }
+  return { key, ids };
+}
+
+function BookmarkMenu({
+  ids,
+  messages,
+  onJump,
+  onRemove,
+}: {
+  ids: Set<string>;
+  messages: ChatMessage[];
+  onJump: (index: number) => void;
+  onRemove: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const indices = useMemo(() => open ? new Map(messages.map((msg, index) => [msg.id, index])) : null, [open, messages]);
+  return (
+    <div
+      className="pointer-events-none absolute inset-3 z-30 flex items-end"
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') {
+          event.stopPropagation();
+          setOpen(false);
+          trigger.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        aria-label="Show bookmarks"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="surface-glass pointer-events-auto relative z-10 flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-2 text-xs text-zinc-100 shadow-lg"
+      >
+        <Bookmark className="h-4 w-4 text-amber-300" />
+        {ids.size}
+      </button>
+      {open && (
+        <>
+          <div className="pointer-events-auto absolute -inset-3" onClick={() => setOpen(false)} />
+          <div className="pointer-events-auto absolute bottom-11 max-h-[60%] w-72 max-w-full overflow-y-auto overscroll-contain rounded-xl border border-white/15 bg-zinc-900 p-2 text-sm text-zinc-100 shadow-xl">
+            <h3 className="px-2 py-1 text-xs font-semibold text-zinc-400">Bookmarks</h3>
+            {Array.from(ids, (id) => {
+              const index = indices?.get(id);
+              const msg = index === undefined ? undefined : messages[index];
+              const preview = msg
+                ? msg.text.trim().slice(0, 100) || msg.tools?.[0]?.name || 'Assistant reply'
+                : 'Message not loaded';
+              return (
+                <div key={id} className="flex items-center">
+                  <button
+                    type="button"
+                    disabled={!msg}
+                    aria-label={`Jump to bookmark: ${preview}`}
+                    className="min-w-0 flex-1 truncate rounded-lg px-2 py-2 text-left hover:bg-white/10 disabled:text-zinc-500"
+                    onClick={() => {
+                      setOpen(false);
+                      if (index !== undefined) onJump(index);
+                    }}
+                  >
+                    {msg && <span className="text-zinc-400">{msg.role === 'user' ? 'You' : 'Agent'} · </span>}
+                    {preview}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove bookmark: ${preview}`}
+                    className="shrink-0 rounded-lg p-2 text-zinc-400 hover:text-zinc-100"
+                    onClick={() => onRemove(id)}
+                  >
+                    <XCircle className="h-4 w-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function CleanReaderView({
+  machineId,
   clean,
   chat,
   pane,
@@ -1155,9 +1254,38 @@ export function CleanReaderView({
 }: CleanReaderViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  const lastPinnedTop = useRef<number | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [copiedBlockIndex, setCopiedBlockIndex] = useState<number | null>(null);
   const [dismissedAutoSig, setDismissedAutoSig] = useState<string | null>(null);
+  const bookmarkKey = chat?.sessionId
+    ? `herdr:bookmarks:${JSON.stringify([machineId, chat.source, chat.sessionId])}`
+    : '';
+  const [bookmarks, setBookmarks] = useState(() => readBookmarks(bookmarkKey));
+  if (bookmarks.key !== bookmarkKey) setBookmarks(readBookmarks(bookmarkKey));
+
+  function toggleBookmark(id: string) {
+    const ids = new Set(bookmarks.ids);
+    if (!ids.delete(id)) ids.add(id);
+    setBookmarks({ key: bookmarkKey, ids });
+    try {
+      if (ids.size) localStorage.setItem(bookmarkKey, JSON.stringify([...ids]));
+      else localStorage.removeItem(bookmarkKey);
+    } catch {
+      // Keep bookmarks usable in memory when storage is unavailable.
+    }
+  }
+
+  function jumpToBookmark(index: number) {
+    const container = scrollRef.current;
+    const target = container?.querySelector<HTMLElement>(`[data-message-index="${index}"]`);
+    if (!container || !target) return;
+    pinnedRef.current = false;
+    const inset = parseFloat(getComputedStyle(target.parentElement!).paddingTop);
+    container.scrollTop += target.getBoundingClientRect().top - container.getBoundingClientRect().top - inset;
+    target.focus({ preventScroll: true });
+    handleScroll();
+  }
 
   const agentMeta = getAgentMeta(pane, tabLabel ? { label: tabLabel } : undefined);
   const inferredTabBrand: AgentBrand | null = useMemo(
@@ -1301,15 +1429,20 @@ export function CleanReaderView({
       top: el.scrollHeight,
       behavior: smooth ? 'smooth' : 'auto',
     });
+    lastPinnedTop.current = smooth ? null : el.scrollTop;
   }, []);
+
+  const followLatest = useCallback(() => {
+    if (pinnedRef.current) scrollToBottom(false);
+  }, [scrollToBottom]);
 
   // Re-pin when switching panes
   useEffect(() => {
     pinnedRef.current = true;
     setShowJumpButton(false);
-    const id = requestAnimationFrame(() => scrollToBottom(false));
+    const id = requestAnimationFrame(followLatest);
     return () => cancelAnimationFrame(id);
-  }, [pane.pane_id, scrollToBottom]);
+  }, [machineId, pane.pane_id, followLatest]);
 
   // Stick to bottom on new output while pinned
   const chatSignature = chat
@@ -1317,7 +1450,7 @@ export function CleanReaderView({
     : '';
   useEffect(() => {
     if (pinnedRef.current) {
-      const id = requestAnimationFrame(() => scrollToBottom(false));
+      const id = requestAnimationFrame(followLatest);
       return () => cancelAnimationFrame(id);
     }
   }, [
@@ -1326,7 +1459,7 @@ export function CleanReaderView({
     detectedImages.length,
     pane.agent_status,
     activeSlashCommand?.sentAt,
-    scrollToBottom,
+    followLatest,
   ]);
 
   // Content can grow after it arrived (a diagram drawn once Mermaid loads, an image loading): stay at the bottom
@@ -1338,18 +1471,23 @@ export function CleanReaderView({
     const observer = new ResizeObserver(() => {
       if (!pinnedRef.current) return;
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => scrollToBottom(false));
+      frame = requestAnimationFrame(followLatest);
     });
     observer.observe(content);
+    if (scrollRef.current) observer.observe(scrollRef.current);
     return () => {
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [hasChat, pane.pane_id, scrollToBottom]);
+  }, [hasChat, pane.pane_id, followLatest]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // A queued scroll event may arrive after a diagram grew but before ResizeObserver
+    // re-pins. Only a move away from our last position (including a bookmark) unpins.
+    if (pinnedRef.current && el.scrollTop === lastPinnedTop.current) return;
+    lastPinnedTop.current = null;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const isNearBottom = distanceFromBottom <= 80;
     pinnedRef.current = isNearBottom;
@@ -1556,12 +1694,27 @@ export function CleanReaderView({
               const tsMs = parseTimestampMs(msg.timestamp);
               const relTime = tsMs ? formatRelativeTime(tsMs) : '';
               const hasLaterUserMsg = chat.messages.slice(msgIdx + 1).some((m) => m.role === 'user');
+              const saved = bookmarks.ids.has(msg.id);
+              const bookmarkButton = bookmarkKey && msg.id && (
+                <button
+                  type="button"
+                  aria-label={saved ? 'Remove bookmark' : 'Bookmark message'}
+                  aria-pressed={saved}
+                  onClick={() => toggleBookmark(msg.id)}
+                  className={`-my-1.5 shrink-0 rounded-lg p-2 hover:bg-white/10 ${saved ? 'text-amber-300' : 'text-zinc-500 hover:text-zinc-200'}`}
+                >
+                  <Bookmark className="h-4 w-4" fill={saved ? 'currentColor' : 'none'} />
+                </button>
+              );
 
               if (msg.role === 'user') {
                 return (
-                  <div key={msg.id} className="flex flex-col items-end">
-                    <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-white/[0.08] bg-[#222228] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-zinc-100 break-words [overflow-wrap:anywhere]">
-                      {msg.text}
+                  <div key={msg.id} data-message-index={msgIdx} tabIndex={-1} className="flex flex-col items-end rounded-xl focus-visible:outline-amber-300/60">
+                    <div className="flex w-full items-center justify-end gap-1">
+                      {bookmarkButton}
+                      <div className="min-w-0 max-w-[85%] rounded-2xl rounded-br-sm border border-white/[0.08] bg-[#222228] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-zinc-100 break-words [overflow-wrap:anywhere]">
+                        {msg.text}
+                      </div>
                     </div>
                     {attachedImages && (
                       <div className="w-full max-w-[85%]">
@@ -1573,7 +1726,7 @@ export function CleanReaderView({
               }
 
               return (
-                <div key={msg.id} className="min-w-0 space-y-2">
+                <div key={msg.id} data-message-index={msgIdx} tabIndex={-1} className="min-w-0 space-y-2 rounded-xl focus-visible:outline-amber-300/60">
                   {/* Subtle Agent Header */}
                   <div className="flex items-center gap-2">
                     <span
@@ -1597,6 +1750,7 @@ export function CleanReaderView({
                         · {modelChanges.get(msg.id)}
                       </span>
                     )}
+                    {bookmarkButton}
                   </div>
 
                   {/* Collapsible Thinking */}
@@ -2070,6 +2224,16 @@ export function CleanReaderView({
           </div>
         )}
       </div>
+
+      {hasChat && chat && bookmarkKey && bookmarks.ids.size > 0 && (
+        <BookmarkMenu
+          key={bookmarkKey}
+          ids={bookmarks.ids}
+          messages={chat.messages}
+          onJump={jumpToBookmark}
+          onRemove={toggleBookmark}
+        />
+      )}
 
       {/* Floating Jump to Latest Pill */}
       {showJumpButton && (

@@ -93,10 +93,15 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 </p>
 
 ### 🗂️ Built for Managing 10+ Concurrent Sessions
+- **Attention inbox** (tray icon beside Search): check all configured machines for blocked agents, including archived ones. Opening the inbox can connect to remote machines. It refreshes every 10 seconds while visible; unavailable machines are marked separately. Tap a session to open it, or enable **Show all sessions** to snooze a working agent too.
+- **Snooze** on this device for 15 minutes, 1 hour or until 9 AM tomorrow. Set daily **Quiet hours** under Notifications in your device’s time zone. These settings mute automatic alerts, not test pushes. The running bridge rechecks deferred Web Push updates and only sends them if still relevant and the app isn't in front.
+- **Timeline** shows the last 100 status changes observed per machine since bridge startup. **Usage** groups reported token counts and USD costs by agent and working folder for up to 200 visited sessions in this browser. Missing or truncated records can make totals incomplete; these are not billing estimates.
+- **Draft recovery** restores unsent text after a reload in the same tab, not attachments. In agent chat, save a draft under **Prompt templates** and tap a template to insert it. Tap the microphone in supported browsers to dictate; the browser may send audio to its speech provider. Neither action sends the prompt automatically.
+- **Bookmarks**: tap the bookmark beside a structured chat message, then open the bookmark list to jump back. Templates, bookmark IDs and usage summaries are stored in this browser, not synced between devices. Avoid saving sensitive prompts on shared devices.
 - **Recent-First Ranking** (default) sorted by each session's **last real message**, with relative timestamps (`1m ago`, `2h ago`) and a 1-tap `Recent` / `Grouped` toggle.
 - **Two-Tier Filtering**: prominent **Workspace tabs** (with live `blocked` / `working` status dots) + vivid status filters (`All`, `Needs Input`, `Active`, `Done`, `Archived`).
 - **Long-Press Action Sheet** (mobile long-press / desktop right-click or `...`):
-  - **Archive / Restore** — declutters your feed without killing the terminal, with a 4s **Undo** toast and **automatic restore** if an archived agent becomes `blocked`.
+  - **Archive / Restore** — declutters your feed without killing the terminal, with a 4s **Undo** toast and **automatic restore** if an archived agent becomes `blocked`. If you archive an already blocked agent, it stays archived across bridge restarts until the bridge sees it leave and re-enter `blocked`.
   - **Rename** — calls Herdr's native `tab.rename` / `pane.rename` live.
   - **Focus on Desktop** & **2-Tap Confirmed Close**.
 
@@ -218,7 +223,7 @@ npm run start:tunnel
 **Persisted local state** (stored locally in `~/.herdr-web/`):
 - `tunnel.json` — persistent DevTunnel ID
 - `push.json` — generated VAPID keys & per-device push preferences
-- `archived.json` — per-machine archived pane IDs
+- `archived.json` — per-machine archived pane IDs and which were already blocked
 
 </details>
 
