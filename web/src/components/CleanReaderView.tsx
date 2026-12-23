@@ -1254,6 +1254,7 @@ export function CleanReaderView({
 }: CleanReaderViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  const lastPinnedTop = useRef<number | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [copiedBlockIndex, setCopiedBlockIndex] = useState<number | null>(null);
   const [dismissedAutoSig, setDismissedAutoSig] = useState<string | null>(null);
@@ -1428,6 +1429,7 @@ export function CleanReaderView({
       top: el.scrollHeight,
       behavior: smooth ? 'smooth' : 'auto',
     });
+    lastPinnedTop.current = smooth ? null : el.scrollTop;
   }, []);
 
   const followLatest = useCallback(() => {
@@ -1472,6 +1474,7 @@ export function CleanReaderView({
       frame = requestAnimationFrame(followLatest);
     });
     observer.observe(content);
+    if (scrollRef.current) observer.observe(scrollRef.current);
     return () => {
       observer.disconnect();
       cancelAnimationFrame(frame);
@@ -1481,6 +1484,10 @@ export function CleanReaderView({
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // A queued scroll event may arrive after a diagram grew but before ResizeObserver
+    // re-pins. Only a move away from our last position (including a bookmark) unpins.
+    if (pinnedRef.current && el.scrollTop === lastPinnedTop.current) return;
+    lastPinnedTop.current = null;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const isNearBottom = distanceFromBottom <= 80;
     pinnedRef.current = isNearBottom;
