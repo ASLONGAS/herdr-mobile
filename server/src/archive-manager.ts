@@ -9,6 +9,7 @@ export interface ArchiveManagerOptions {
 
 interface PersistedArchiveConfig {
   archived: Record<string, string[]>;
+  archivedWhileBlocked: Record<string, string[]>;
 }
 
 export class ArchiveManager {
@@ -34,6 +35,7 @@ export class ArchiveManager {
       const raw = fs.readFileSync(this.configPath, 'utf8');
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const archived = parsed?.archived;
+      const blocked = parsed?.archivedWhileBlocked;
       if (!archived || typeof archived !== 'object' || Array.isArray(archived)) {
         return;
       }
@@ -53,6 +55,14 @@ export class ArchiveManager {
         }
         if (uniquePaneIds.length > 0) {
           this.archivedByMachine.set(machineId, uniquePaneIds);
+          const ids = blocked && typeof blocked === 'object'
+            ? (blocked as Record<string, unknown>)[rawMachineId]
+            : undefined;
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              if (seen.has(id)) this.lastStatusByPane.set(this.paneKey(machineId, id), 'blocked');
+            }
+          }
         }
       }
     } catch {
@@ -63,13 +73,18 @@ export class ArchiveManager {
   private persist(): void {
     const dir = path.dirname(this.configPath);
     fs.mkdirSync(dir, { recursive: true });
-    const archived: Record<string, string[]> = {};
+    const archived: Record<string, string[]> = Object.create(null);
+    const archivedWhileBlocked: Record<string, string[]> = Object.create(null);
     for (const [machineId, paneIds] of this.archivedByMachine.entries()) {
       if (paneIds.length > 0) {
         archived[machineId] = [...paneIds];
+        const blocked = paneIds.filter(
+          (id) => this.lastStatusByPane.get(this.paneKey(machineId, id)) === 'blocked',
+        );
+        if (blocked.length) archivedWhileBlocked[machineId] = blocked;
       }
     }
-    const data: PersistedArchiveConfig = { archived };
+    const data: PersistedArchiveConfig = { archived, archivedWhileBlocked };
     fs.writeFileSync(this.configPath, JSON.stringify(data, null, 2) + '\n', {
       encoding: 'utf8',
       mode: 0o600,
@@ -95,7 +110,7 @@ export class ArchiveManager {
       return { changed: false, archivedPaneIds: this.getArchived(mid) };
     }
 
-    if (typeof currentStatus === 'string') {
+    if (currentStatus?.trim()) {
       this.lastStatusByPane.set(this.paneKey(mid, pid), currentStatus.trim().toLowerCase());
     }
 
@@ -157,11 +172,15 @@ export class ArchiveManager {
         agent?.agent_status ??
         agent?.status ??
         ''
-      ).toLowerCase();
+      ).trim().toLowerCase();
       const key = this.paneKey(mid, paneId);
       prevPaneStatus.set(paneId, this.lastStatusByPane.get(key));
-      this.lastStatusByPane.set(key, status);
+      if (status) this.lastStatusByPane.set(key, status);
       livePaneStatus.set(paneId, status);
+    }
+
+    if (!livePaneStatus.size) {
+      return { changed: false, autoRestoredPaneIds: [], archivedPaneIds: this.getArchived(mid) };
     }
 
     // Prune status cache entries for closed panes on this machine
@@ -184,6 +203,7 @@ export class ArchiveManager {
     const nextArchived: string[] = [];
     const autoRestoredPaneIds: string[] = [];
     let changed = false;
+    let leftBlocked = false;
 
     for (const paneId of current) {
       if (!livePaneStatus.has(paneId)) {
@@ -197,6 +217,9 @@ export class ArchiveManager {
           autoRestoredPaneIds.push(paneId);
           changed = true;
         } else {
+          if (nextStatus && nextStatus !== 'blocked' && prevStatus === 'blocked') {
+            leftBlocked = true;
+          }
           nextArchived.push(paneId);
         }
       }
@@ -208,8 +231,8 @@ export class ArchiveManager {
       } else {
         this.archivedByMachine.delete(mid);
       }
-      this.persist();
     }
+    if (changed || leftBlocked) this.persist();
 
     return {
       changed,

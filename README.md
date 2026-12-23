@@ -96,7 +96,7 @@ You kick off 5 coding agents across your Windows workstation and remote Linux GP
 - **Recent-First Ranking** (default) sorted by each session's **last real message**, with relative timestamps (`1m ago`, `2h ago`) and a 1-tap `Recent` / `Grouped` toggle.
 - **Two-Tier Filtering**: prominent **Workspace tabs** (with live `blocked` / `working` status dots) + vivid status filters (`All`, `Needs Input`, `Active`, `Done`, `Archived`).
 - **Long-Press Action Sheet** (mobile long-press / desktop right-click or `...`):
-  - **Archive / Restore** — declutters your feed without killing the terminal, with a 4s **Undo** toast and **automatic restore** if an archived agent becomes `blocked`.
+  - **Archive / Restore** — declutters your feed without killing the terminal, with a 4s **Undo** toast and **automatic restore** if an archived agent becomes `blocked`. If you archive an already blocked agent, it stays archived across bridge restarts until the bridge sees it leave and re-enter `blocked`.
   - **Rename** — calls Herdr's native `tab.rename` / `pane.rename` live.
   - **Focus on Desktop** & **2-Tap Confirmed Close**.
 
@@ -218,7 +218,7 @@ npm run start:tunnel
 **Persisted local state** (stored locally in `~/.herdr-web/`):
 - `tunnel.json` — persistent DevTunnel ID
 - `push.json` — generated VAPID keys & per-device push preferences
-- `archived.json` — per-machine archived pane IDs
+- `archived.json` — per-machine archived pane IDs and which were already blocked
 
 </details>
 
