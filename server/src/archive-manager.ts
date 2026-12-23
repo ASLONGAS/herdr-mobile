@@ -70,8 +70,6 @@ export class ArchiveManager {
     if (next.length) pending.set(mid, next);
     else pending.delete(mid);
 
-    const dir = path.dirname(this.configPath);
-    fs.mkdirSync(dir, { recursive: true });
     const archived = Object.fromEntries(pending);
     const archivedWhileBlocked: Record<string, string[]> = Object.create(null);
     for (const [machineId, paneIds] of pending) {
@@ -83,11 +81,18 @@ export class ArchiveManager {
     // Publish only after replacement succeeds, so a failed transition can be retried.
     const temp = `${this.configPath}.${randomUUID()}.tmp`;
     try {
+      fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
       fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       fs.renameSync(temp, this.configPath);
     } catch (error) {
-      fs.rmSync(temp, { force: true });
-      throw error;
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        // Cleanup must not mask the original write failure.
+      }
+      throw new Error('Could not save session archives. Check disk space and permissions.', {
+        cause: error,
+      });
     }
     this.archivedByMachine = pending;
   }
@@ -119,10 +124,11 @@ export class ArchiveManager {
     if (status === 'blocked') blocked.add(pid);
     else if (status) blocked.delete(pid);
 
-    if (changed || (archived && wasBlocked !== blocked.has(pid))) {
-      const next = !archived ? current.filter((id) => id !== pid)
-        : changed ? [...current, pid] : current;
+    if (changed) {
+      const next = archived ? [...current, pid] : current.filter((id) => id !== pid);
       this.persist(mid, next, blocked);
+    } else if (archived && wasBlocked !== blocked.has(pid)) {
+      this.persist(mid, current, blocked);
     }
     this.blockedByMachine.set(mid, blocked);
 

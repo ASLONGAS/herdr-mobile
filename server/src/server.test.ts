@@ -6682,7 +6682,9 @@ describe('session archive, auto-restore on blocked, and rename APIs', () => {
     };
     try {
       fs.mkdirSync(configPath);
-      assert.throws(() => manager.setArchived('local', 'p', true, 'idle'));
+      assert.throws(() => manager.setArchived('local', 'p', true, 'idle'), {
+        message: 'Could not save session archives. Check disk space and permissions.',
+      });
       assert.deepEqual(manager.getArchived('local'), []);
       assert.deepEqual(fs.readdirSync(dir), ['archived.json']);
       fs.rmdirSync(configPath);
