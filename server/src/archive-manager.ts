@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,17 +15,13 @@ interface PersistedArchiveConfig {
 
 export class ArchiveManager {
   private readonly configPath: string;
-  private readonly archivedByMachine = new Map<string, string[]>();
-  private readonly lastStatusByPane = new Map<string, string>();
+  private archivedByMachine = new Map<string, string[]>();
+  private readonly blockedByMachine = new Map<string, Set<string>>();
 
   constructor(options: ArchiveManagerOptions = {}) {
     this.configPath =
       options.configPath ?? path.join(os.homedir(), '.herdr-web', 'archived.json');
     this.loadFromDisk();
-  }
-
-  private paneKey(machineId: string, paneId: string): string {
-    return `${machineId}\0${paneId}`;
   }
 
   private loadFromDisk(): void {
@@ -59,9 +56,7 @@ export class ArchiveManager {
             ? (blocked as Record<string, unknown>)[rawMachineId]
             : undefined;
           if (Array.isArray(ids)) {
-            for (const id of ids) {
-              if (seen.has(id)) this.lastStatusByPane.set(this.paneKey(machineId, id), 'blocked');
-            }
+            this.blockedByMachine.set(machineId, new Set(ids.filter((id) => seen.has(id))));
           }
         }
       }
@@ -70,25 +65,31 @@ export class ArchiveManager {
     }
   }
 
-  private persist(): void {
+  private persist(mid: string, next: string[], nextBlocked: Set<string>): void {
+    const pending = new Map(this.archivedByMachine);
+    if (next.length) pending.set(mid, next);
+    else pending.delete(mid);
+
     const dir = path.dirname(this.configPath);
     fs.mkdirSync(dir, { recursive: true });
-    const archived: Record<string, string[]> = Object.create(null);
+    const archived = Object.fromEntries(pending);
     const archivedWhileBlocked: Record<string, string[]> = Object.create(null);
-    for (const [machineId, paneIds] of this.archivedByMachine.entries()) {
-      if (paneIds.length > 0) {
-        archived[machineId] = [...paneIds];
-        const blocked = paneIds.filter(
-          (id) => this.lastStatusByPane.get(this.paneKey(machineId, id)) === 'blocked',
-        );
-        if (blocked.length) archivedWhileBlocked[machineId] = blocked;
-      }
+    for (const [machineId, paneIds] of pending) {
+      const blocked = machineId === mid ? nextBlocked : this.blockedByMachine.get(machineId);
+      const ids = paneIds.filter((id) => blocked?.has(id));
+      if (ids.length) archivedWhileBlocked[machineId] = ids;
     }
     const data: PersistedArchiveConfig = { archived, archivedWhileBlocked };
-    fs.writeFileSync(this.configPath, JSON.stringify(data, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    // Publish only after replacement succeeds, so a failed transition can be retried.
+    const temp = `${this.configPath}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      fs.renameSync(temp, this.configPath);
+    } catch (error) {
+      fs.rmSync(temp, { force: true });
+      throw error;
+    }
+    this.archivedByMachine = pending;
   }
 
   getArchived(machineId: string): string[] {
@@ -110,32 +111,20 @@ export class ArchiveManager {
       return { changed: false, archivedPaneIds: this.getArchived(mid) };
     }
 
-    if (currentStatus?.trim()) {
-      this.lastStatusByPane.set(this.paneKey(mid, pid), currentStatus.trim().toLowerCase());
-    }
-
     const current = this.archivedByMachine.get(mid) ?? [];
-    const idx = current.indexOf(pid);
-    let changed = false;
+    const changed = current.includes(pid) !== archived;
+    const blocked = new Set(this.blockedByMachine.get(mid));
+    const wasBlocked = blocked.has(pid);
+    const status = currentStatus?.trim().toLowerCase();
+    if (status === 'blocked') blocked.add(pid);
+    else if (status) blocked.delete(pid);
 
-    if (archived) {
-      if (idx === -1) {
-        this.archivedByMachine.set(mid, [...current, pid]);
-        changed = true;
-      }
-    } else if (idx !== -1) {
-      const next = current.filter((id) => id !== pid);
-      if (next.length > 0) {
-        this.archivedByMachine.set(mid, next);
-      } else {
-        this.archivedByMachine.delete(mid);
-      }
-      changed = true;
+    if (changed || (archived && wasBlocked !== blocked.has(pid))) {
+      const next = !archived ? current.filter((id) => id !== pid)
+        : changed ? [...current, pid] : current;
+      this.persist(mid, next, blocked);
     }
-
-    if (changed) {
-      this.persist();
-    }
+    this.blockedByMachine.set(mid, blocked);
 
     return { changed, archivedPaneIds: this.getArchived(mid) };
   }
@@ -161,8 +150,9 @@ export class ArchiveManager {
       }
     }
 
-    const livePaneStatus = new Map<string, string>();
-    const prevPaneStatus = new Map<string, string | undefined>();
+    const live = new Set<string>();
+    const previous = this.blockedByMachine.get(mid);
+    const blocked = new Set<string>();
     for (const pane of snapshot.panes) {
       const paneId = pane.pane_id ?? pane.id;
       if (!paneId) continue;
@@ -173,66 +163,32 @@ export class ArchiveManager {
         agent?.status ??
         ''
       ).trim().toLowerCase();
-      const key = this.paneKey(mid, paneId);
-      prevPaneStatus.set(paneId, this.lastStatusByPane.get(key));
-      if (status) this.lastStatusByPane.set(key, status);
-      livePaneStatus.set(paneId, status);
+      live.add(paneId);
+      if (status === 'blocked' || (!status && previous?.has(paneId))) blocked.add(paneId);
     }
 
-    if (!livePaneStatus.size) {
+    if (!live.size) {
       return { changed: false, autoRestoredPaneIds: [], archivedPaneIds: this.getArchived(mid) };
     }
 
-    // Prune status cache entries for closed panes on this machine
-    const keyPrefix = `${mid}\0`;
-    for (const key of this.lastStatusByPane.keys()) {
-      if (key.startsWith(keyPrefix) && !livePaneStatus.has(key.slice(keyPrefix.length))) {
-        this.lastStatusByPane.delete(key);
-      }
-    }
-
-    const current = this.archivedByMachine.get(mid);
-    if (!current || current.length === 0) {
-      return {
-        changed: false,
-        autoRestoredPaneIds: [],
-        archivedPaneIds: [],
-      };
-    }
-
+    const current = this.archivedByMachine.get(mid) ?? [];
     const nextArchived: string[] = [];
     const autoRestoredPaneIds: string[] = [];
-    let changed = false;
     let leftBlocked = false;
 
     for (const paneId of current) {
-      if (!livePaneStatus.has(paneId)) {
-        changed = true;
+      if (!live.has(paneId)) continue;
+      if (blocked.has(paneId) && !previous?.has(paneId)) {
+        autoRestoredPaneIds.push(paneId);
       } else {
-        const nextStatus = livePaneStatus.get(paneId) ?? '';
-        const prevStatus = prevPaneStatus.get(paneId);
-        // Auto-restore only when an archived pane genuinely transitions INTO 'blocked'
-        // (so deliberately archiving an already-blocked pane keeps it archived until a new block occurs).
-        if (nextStatus === 'blocked' && prevStatus !== 'blocked') {
-          autoRestoredPaneIds.push(paneId);
-          changed = true;
-        } else {
-          if (nextStatus && nextStatus !== 'blocked' && prevStatus === 'blocked') {
-            leftBlocked = true;
-          }
-          nextArchived.push(paneId);
-        }
+        if (!blocked.has(paneId) && previous?.has(paneId)) leftBlocked = true;
+        nextArchived.push(paneId);
       }
     }
 
-    if (changed) {
-      if (nextArchived.length > 0) {
-        this.archivedByMachine.set(mid, nextArchived);
-      } else {
-        this.archivedByMachine.delete(mid);
-      }
-    }
-    if (changed || leftBlocked) this.persist();
+    const changed = nextArchived.length !== current.length;
+    if (changed || leftBlocked) this.persist(mid, nextArchived, blocked);
+    this.blockedByMachine.set(mid, blocked);
 
     return {
       changed,

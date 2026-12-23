@@ -6673,6 +6673,34 @@ describe('Web Push (VAPID) notifications & user preferences', () => {
 });
 
 describe('session archive, auto-restore on blocked, and rename APIs', () => {
+  it('retries failed archive and auto-restore writes without leaking temporary files', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-archive-write-'));
+    const configPath = path.join(dir, 'archived.json');
+    const manager = new ArchiveManager({ configPath });
+    const snapshot = {
+      panes: [{ pane_id: 'p', agent_status: 'blocked' }], agents: [], workspaces: [], tabs: [],
+    };
+    try {
+      fs.mkdirSync(configPath);
+      assert.throws(() => manager.setArchived('local', 'p', true, 'idle'));
+      assert.deepEqual(manager.getArchived('local'), []);
+      assert.deepEqual(fs.readdirSync(dir), ['archived.json']);
+      fs.rmdirSync(configPath);
+      assert.equal(manager.setArchived('local', 'p', true, 'idle').changed, true);
+
+      fs.unlinkSync(configPath);
+      fs.mkdirSync(configPath);
+      assert.throws(() => manager.reconcileSnapshot('local', snapshot));
+      assert.deepEqual(manager.getArchived('local'), ['p']);
+      assert.deepEqual(fs.readdirSync(dir), ['archived.json']);
+      fs.rmdirSync(configPath);
+      assert.deepEqual(manager.reconcileSnapshot('local', snapshot).autoRestoredPaneIds, ['p']);
+      assert.deepEqual(new ArchiveManager({ configPath }).getArchived('local'), []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('remembers an acknowledged block across restarts until a known non-blocked status', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-archive-reload-'));
     const configPath = path.join(dir, 'archived.json');
