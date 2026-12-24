@@ -677,6 +677,28 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   const archiveManager =
     options.archiveManager ?? new ArchiveManager({ configPath: options.archiveConfigPath });
 
+  // Snapshot reconciliation runs inside background timers and WebSocket handlers where an
+  // uncaught disk/EPERM error would crash the server; keep serving and retry on the next tick.
+  function safeReconcileArchive(
+    machineId: string,
+    snapshot: HerdrSnapshot | null,
+  ): { changed: boolean; autoRestoredPaneIds: string[]; archivedPaneIds: string[] } {
+    try {
+      return archiveManager.reconcileSnapshot(machineId, snapshot);
+    } catch (err) {
+      console.warn(
+        `[herdr-mobile] Failed to persist archive reconciliation for ${machineId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return {
+        changed: false,
+        autoRestoredPaneIds: [],
+        archivedPaneIds: archiveManager.getArchived(machineId),
+      };
+    }
+  }
+
   const staticDir = options.staticDir ?? path.resolve(__dirname, '../../web/dist');
   // Fingerprint the built frontend index.html so standalone iOS PWAs (which have no browser
   // refresh button) detect a new deployment on WS reconnect and auto-reload cleanly.
@@ -1106,7 +1128,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       client,
       forcePreviews,
     );
-    const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+    const { autoRestoredPaneIds, archivedPaneIds } = safeReconcileArchive(
       machineId,
       snapshot,
     );
@@ -1594,7 +1616,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         ? { snapshot: mState.cachedSnapshot, previews: mState.cachedPreviews }
         : await fetchSnapshotAndPreviews(localMachine, localMachine.client, false);
       if (meta.machineId !== 'local' || ws.readyState !== WebSocket.OPEN) return;
-      const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+      const { autoRestoredPaneIds, archivedPaneIds } = safeReconcileArchive(
         'local',
         snapshot,
       );
@@ -1738,7 +1760,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               false,
             );
             if (superseded()) return { status: 'superseded' };
-            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+            const { autoRestoredPaneIds, archivedPaneIds } = safeReconcileArchive(
               targetMachine.id,
               snapshot,
             );
@@ -1866,7 +1888,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
               true,
             );
             if (stale() || meta.machineId !== machine.id || ws.readyState !== WebSocket.OPEN) return;
-            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+            const { autoRestoredPaneIds, archivedPaneIds } = safeReconcileArchive(
               machine.id,
               snapshot,
             );
@@ -2351,7 +2373,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         getMachineState(machine.id).cachedSnapshot = snapshot;
         const previews = await refreshPreviews(machine, client, snapshot, false);
         checkPushTransitions(machine.id, snapshot, previews);
-        const { archivedPaneIds, autoRestoredPaneIds } = archiveManager.reconcileSnapshot(
+        const { archivedPaneIds, autoRestoredPaneIds } = safeReconcileArchive(
           machine.id,
           snapshot,
         );
@@ -3345,7 +3367,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         if (!machine || !client || client.isConnected()) continue;
         void fetchSnapshotAndPreviews(machine, client, false).then(({ snapshot, previews }) => {
           if (snapshot) {
-            const { autoRestoredPaneIds, archivedPaneIds } = archiveManager.reconcileSnapshot(
+            const { autoRestoredPaneIds, archivedPaneIds } = safeReconcileArchive(
               machineId,
               snapshot,
             );
@@ -3381,7 +3403,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         if (!machine || !client) continue;
         void fetchSnapshotAndPreviews(machine, client, false).then(({ snapshot }) => {
           const { changed, autoRestoredPaneIds, archivedPaneIds } =
-            archiveManager.reconcileSnapshot(machineId, snapshot);
+            safeReconcileArchive(machineId, snapshot);
           if (changed) {
             broadcastToMachine(machineId, {
               type: 'archived_changed',
