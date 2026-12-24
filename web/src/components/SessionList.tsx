@@ -7,17 +7,20 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Eye,
   Folder,
   Globe,
   Laptop,
   Layers,
   Loader2,
+  Moon,
   MoreHorizontal,
   Plus,
   RefreshCw,
   Search,
   Server,
   Sparkles,
+  SunMedium,
   Terminal,
   X,
 } from 'lucide-react';
@@ -41,6 +44,7 @@ import {
   paneMatchesQuery,
 } from '../utils/format';
 import { SessionActionSheet } from './SessionActionSheet';
+import { getThemeOption, type AppTheme } from '../utils/theme';
 
 interface SessionListProps {
   snapshot: HerdrSnapshot | null;
@@ -56,6 +60,8 @@ interface SessionListProps {
   machineError: string | null;
   tunnelActive: boolean;
   notificationsEnabled: boolean;
+  theme: AppTheme;
+  onCycleTheme: () => void;
   onSelectMachine: (machineId: string) => void;
   onSelectPane: (paneId: string) => void;
   onArchivePane: (pane: PaneInfo, archived: boolean) => Promise<void>;
@@ -90,6 +96,8 @@ export function SessionList({
   machineError,
   tunnelActive,
   notificationsEnabled,
+  theme,
+  onCycleTheme,
   onSelectMachine,
   onSelectPane,
   onArchivePane,
@@ -747,13 +755,33 @@ export function SessionList({
                 title={isSearchActive ? 'Close search' : 'Search sessions'}
                 aria-label="Search sessions"
                 aria-pressed={isSearchActive}
-                className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 md:h-8 md:w-8 ${
                   isSearchActive
                     ? 'border-violet-400/45 bg-violet-500/18 text-violet-200 shadow-[0_0_12px_rgba(139,92,246,0.18)]'
                     : 'border-white/[0.08] bg-[#111114]/80 text-zinc-400 hover:border-white/15 hover:text-zinc-200'
                 }`}
               >
                 <Search className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onCycleTheme}
+                title={`Theme: ${getThemeOption(theme).label} (tap to switch)`}
+                aria-label={`Switch theme (${getThemeOption(theme).label})`}
+                className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 md:h-8 md:w-8 ${
+                  theme !== 'dark'
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.18)]'
+                    : 'border-white/[0.08] bg-[#111114]/80 text-zinc-400 hover:border-white/15 hover:text-zinc-200'
+                }`}
+              >
+                {theme === 'eyecare' ? (
+                  <Eye className="h-4 w-4" />
+                ) : theme === 'warm-dark' ? (
+                  <SunMedium className="h-4 w-4" />
+                ) : (
+                  <Moon className="h-4 w-4" />
+                )}
               </button>
 
               <button
@@ -765,7 +793,7 @@ export function SessionList({
                     : 'Configure push notifications'
                 }
                 aria-label="Notifications"
-                className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 md:h-8 md:w-8 ${
                   notificationsEnabled
                     ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.18)]'
                     : 'border-white/[0.08] bg-[#111114]/80 text-zinc-400 hover:border-white/15 hover:text-zinc-200'
@@ -782,7 +810,7 @@ export function SessionList({
                 onClick={onOpenTunnel}
                 title="Remote Access (DevTunnel)"
                 aria-label="Remote Tunnel"
-                className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                className={`relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all active:scale-95 md:h-8 md:w-8 ${
                   tunnelActive
                     ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.18)]'
                     : 'border-white/[0.08] bg-[#111114]/80 text-zinc-400 hover:border-white/15 hover:text-zinc-200'
@@ -798,7 +826,7 @@ export function SessionList({
                 type="button"
                 onClick={() => onOpenNewModal(defaultNewWorkspaceId)}
                 aria-label="New Session"
-                className="flex h-9 items-center gap-1 rounded-xl bg-zinc-100 px-2.5 text-xs font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-95 sm:gap-1.5 sm:px-3"
+                className="flex h-9 items-center gap-1 rounded-xl bg-zinc-100 px-2.5 text-xs font-semibold text-zinc-950 shadow-sm transition-all hover:bg-white active:scale-95 md:h-8 sm:gap-1.5 sm:px-2.5"
               >
                 <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
                 <span>New</span>
