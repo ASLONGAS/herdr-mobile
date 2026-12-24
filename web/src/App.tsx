@@ -18,6 +18,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './api';
+import {
+  APP_THEMES,
+  applyTheme,
+  loadStoredTheme,
+  nextTheme,
+  saveTheme,
+  type AppTheme,
+} from './utils/theme';
 import type {
   AgentStatus,
   ChatTranscript,
@@ -175,6 +183,11 @@ export function App() {
     const parsed = saved ? Number(saved) : 13;
     return Number.isFinite(parsed) && parsed >= 10 && parsed <= 18 ? parsed : 13;
   });
+  const [theme, setTheme] = useState<AppTheme>(loadStoredTheme);
+  useEffect(() => {
+    applyTheme(theme);
+    saveTheme(theme);
+  }, [theme]);
 
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
@@ -1226,6 +1239,8 @@ export function App() {
           machineError={machineError}
           tunnelActive={tunnelActive}
           notificationsEnabled={push.isActive}
+          theme={theme}
+          onCycleTheme={() => setTheme((cur) => nextTheme(cur))}
           onSelectMachine={handleSelectMachine}
           onSelectPane={handleSelectPane}
           onArchivePane={handleArchivePane}
@@ -1397,6 +1412,28 @@ export function App() {
                         >
                           <Plus className="h-3.5 w-3.5" />
                         </button>
+                      </div>
+                    </div>
+
+                    {/* Theme Selector Row */}
+                    <div className="space-y-1.5 rounded-xl px-2.5 py-2 text-xs text-zinc-300">
+                      <span>Theme</span>
+                      <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.08] bg-[#0d0d10] p-0.5">
+                        {APP_THEMES.map((option) => (
+                          <button
+                            key={option.id}
+                            type="button"
+                            aria-pressed={theme === option.id}
+                            onClick={() => setTheme(option.id)}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                              theme === option.id
+                                ? 'bg-zinc-100 text-zinc-950 shadow-sm'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
 

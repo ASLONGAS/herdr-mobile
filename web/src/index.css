@@ -252,3 +252,546 @@
   accent-color: #10b981;
   border-radius: 0.25rem;
 }
+
+/* --------------------------------------------------------------------------
+ * Eye-Care Theme ("eyecare" — Soft Sage Green reading palette)
+ * Keeps default dark mode untouched; tunes all 15 accent families + zinc scale
+ * for crisp WCAG AA contrast on long mobile reading while preserving dark
+ * surfaces for code blocks, tables/diffs, xterm terminals, Mermaid, & lightbox.
+ * Uses exact escaped Tailwind class selectors so hover:/opacity variants never
+ * collide with base surface rules.
+ * -------------------------------------------------------------------------- */
+html[data-theme="eyecare"] {
+  color-scheme: light;
+  --color-zinc-50: #142016;
+  --color-zinc-100: #1c2c1f;
+  --color-zinc-200: #263929;
+  --color-zinc-300: #334a36;
+  --color-zinc-400: #49624c;
+  --color-zinc-500: #5a735d;
+  --color-zinc-600: #6e8671;
+  --color-zinc-700: #b8cca0;
+  --color-zinc-800: #cfe0b6;
+  --color-zinc-900: #edf4de;
+  --color-zinc-950: #f4f9ea;
+
+  --color-emerald-50: #0a2e1a;
+  --color-emerald-100: #114225;
+  --color-emerald-200: #14532d;
+  --color-emerald-300: #166534;
+  --color-emerald-400: #15803d;
+  --color-emerald-500: #16803c;
+
+  --color-amber-50: #451a03;
+  --color-amber-100: #662908;
+  --color-amber-200: #78350f;
+  --color-amber-300: #92400e;
+  --color-amber-400: #b45309;
+
+  --color-rose-50: #4c0519;
+  --color-rose-100: #70102d;
+  --color-rose-200: #881337;
+  --color-rose-300: #9f1239;
+  --color-rose-400: #be123c;
+
+  --color-sky-50: #082f49;
+  --color-sky-100: #0c4a6e;
+  --color-sky-200: #0c4a6e;
+  --color-sky-300: #075985;
+  --color-sky-400: #0369a1;
+
+  --color-violet-50: #2e1065;
+  --color-violet-100: #4c1d95;
+  --color-violet-200: #4c1d95;
+  --color-violet-300: #5b21b6;
+  --color-violet-400: #6d28d9;
+
+  --color-cyan-50: #083344;
+  --color-cyan-100: #164e63;
+  --color-cyan-200: #155e75;
+  --color-cyan-300: #155e75;
+  --color-cyan-400: #0e7490;
+
+  --color-blue-100: #1e3a8a;
+  --color-blue-300: #1d4ed8;
+  --color-blue-400: #2563eb;
+
+  --color-indigo-100: #312e81;
+  --color-indigo-300: #4338ca;
+  --color-indigo-400: #4f46e5;
+
+  --color-purple-100: #581c87;
+  --color-purple-300: #7e22ce;
+  --color-purple-400: #9333ea;
+
+  --color-fuchsia-100: #701a75;
+  --color-fuchsia-300: #a21caf;
+  --color-fuchsia-400: #c026d3;
+
+  --color-pink-100: #831843;
+  --color-pink-300: #be185d;
+  --color-pink-400: #db2777;
+
+  --color-teal-100: #134e4a;
+  --color-teal-300: #0f766e;
+  --color-teal-400: #0d9488;
+
+  --color-lime-100: #365314;
+  --color-lime-300: #3f6212;
+  --color-lime-400: #4d7c0f;
+
+  --color-orange-100: #7c2d12;
+  --color-orange-300: #c2410c;
+  --color-orange-400: #ea580c;
+
+  --color-yellow-100: #713f12;
+  --color-yellow-300: #854d0e;
+  --color-yellow-400: #a16207;
+}
+
+html[data-theme="eyecare"],
+html[data-theme="eyecare"] body,
+html[data-theme="eyecare"] #root {
+  background-color: #e3edcd;
+  color: #1c2c1f;
+}
+
+html[data-theme="eyecare"] .surface-card {
+  background-color: #eef5e0;
+  border-color: rgba(24, 48, 28, 0.13);
+}
+
+html[data-theme="eyecare"] .surface-glass {
+  background-color: rgba(238, 245, 224, 0.92);
+}
+
+html[data-theme="eyecare"] .ios-glass-header {
+  background-color: rgba(227, 237, 205, 0.92);
+}
+
+html[data-theme="eyecare"] * {
+  scrollbar-color: rgba(24, 48, 28, 0.24) transparent;
+}
+html[data-theme="eyecare"] *::-webkit-scrollbar-thumb {
+  background-color: rgba(24, 48, 28, 0.22);
+}
+
+/* Primary canvas tier */
+html[data-theme="eyecare"] :is(
+  .bg-\[\#09090b\],
+  .bg-\[\#0b0b0e\],
+  .bg-\[\#0c0c10\],
+  .bg-\[\#0d0d10\],
+  .bg-\[\#0d0d11\],
+  .bg-\[\#0d0d12\],
+  .bg-\[\#0e0e12\]
+) {
+  background-color: #e3edcd;
+}
+
+/* Frosted sticky bars & canvas overlays */
+html[data-theme="eyecare"] :is(
+  .bg-\[\#09090b\]\/95,
+  .bg-\[\#0d0d11\]\/95
+) {
+  background-color: rgba(227, 237, 205, 0.94);
+}
+html[data-theme="eyecare"] .bg-\[\#0e1016\]\/95 {
+  background-color: rgba(232, 242, 214, 0.96);
+}
+
+/* Elevated card, modal, & popover tier */
+html[data-theme="eyecare"] :is(
+  .bg-\[\#101218\],
+  .bg-\[\#111114\],
+  .bg-\[\#111115\],
+  .bg-\[\#111116\],
+  .bg-\[\#121110\],
+  .bg-\[\#121216\],
+  .bg-\[\#121217\],
+  .bg-\[\#131318\],
+  .bg-\[\#16161b\]
+) {
+  background-color: #eef5e0;
+}
+html[data-theme="eyecare"] :is(
+  .bg-\[\#101014\]\/90,
+  .bg-\[\#121216\]\/90,
+  .bg-\[\#121217\]\/90,
+  .bg-\[\#121218\]\/98
+) {
+  background-color: rgba(238, 245, 224, 0.96);
+}
+html[data-theme="eyecare"] :is(
+  .bg-\[\#111114\]\/80,
+  .bg-\[\#111114\]\/60
+) {
+  background-color: rgba(238, 245, 224, 0.85);
+}
+
+/* Interactive controls, pills, & user chat bubbles tier */
+html[data-theme="eyecare"] :is(
+  .bg-\[\#141418\],
+  .bg-\[\#141419\],
+  .bg-\[\#14141a\],
+  .bg-\[\#151821\],
+  .bg-\[\#171820\],
+  .bg-\[\#222228\]
+) {
+  background-color: #d9e7c3;
+}
+
+/* Hover states for dark-hex controls & cards (scoped to :hover only) */
+html[data-theme="eyecare"] :is(
+  .hover\:bg-\[\#131319\]:hover,
+  .hover\:bg-\[\#14141a\]:hover,
+  .hover\:bg-\[\#15151a\]:hover,
+  .hover\:bg-\[\#16161c\]:hover,
+  .hover\:bg-\[\#16161d\]:hover,
+  .hover\:bg-\[\#18181f\]:hover
+) {
+  background-color: #e4efd2;
+}
+html[data-theme="eyecare"] :is(
+  .hover\:bg-\[\#1c1c22\]:hover,
+  .hover\:bg-\[\#1e1e25\]:hover,
+  .hover\:bg-\[\#1f202a\]:hover
+) {
+  background-color: #cde0b3;
+}
+
+/* Subtle dark-mode white borders & fills -> organic forest-sage alpha */
+html[data-theme="eyecare"] :is(
+  .border-white\/\[0\.06\],
+  .border-white\/\[0\.07\],
+  .border-white\/\[0\.08\],
+  .border-white\/\[0\.09\],
+  .border-white\/\[0\.1\],
+  .border-white\/10
+) {
+  border-color: rgba(24, 48, 28, 0.13);
+}
+html[data-theme="eyecare"] :is(
+  .border-white\/\[0\.11\],
+  .border-white\/12,
+  .border-white\/15,
+  .border-white\/20,
+  .border-white\/25
+) {
+  border-color: rgba(24, 48, 28, 0.20);
+}
+html[data-theme="eyecare"] :is(
+  .hover\:border-white\/15:hover,
+  .hover\:border-white\/18:hover,
+  .hover\:border-white\/20:hover,
+  .hover\:border-white\/25:hover,
+  .focus\:border-white\/25:focus
+) {
+  border-color: rgba(24, 48, 28, 0.30);
+}
+html[data-theme="eyecare"] :is(.divide-white\/\[0\.06\], .divide-white\/\[0\.07\]) > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(24, 48, 28, 0.12);
+}
+
+/* Rest translucent fills (never matches hover:bg-white/*) */
+html[data-theme="eyecare"] :is(
+  .bg-white\/\[0\.02\],
+  .bg-white\/\[0\.025\],
+  .bg-white\/\[0\.03\],
+  .bg-white\/\[0\.035\],
+  .bg-white\/\[0\.04\]
+) {
+  background-color: rgba(24, 48, 28, 0.045);
+}
+html[data-theme="eyecare"] :is(
+  .bg-white\/\[0\.05\],
+  .bg-white\/5,
+  .bg-white\/\[0\.06\],
+  .bg-white\/\[0\.07\],
+  .bg-white\/\[0\.08\],
+  .bg-white\/\[0\.09\],
+  .bg-white\/10,
+  .bg-white\/\[0\.12\],
+  .bg-white\/12,
+  .bg-white\/15,
+  .bg-white\/20
+) {
+  background-color: rgba(24, 48, 28, 0.08);
+}
+
+/* Hover translucent fills (scoped to :hover only) */
+html[data-theme="eyecare"] :is(
+  .hover\:bg-white\/\[0\.02\]:hover,
+  .hover\:bg-white\/\[0\.03\]:hover,
+  .hover\:bg-white\/\[0\.04\]:hover,
+  .hover\:bg-white\/\[0\.05\]:hover,
+  .hover\:bg-white\/\[0\.06\]:hover,
+  .hover\:bg-white\/\[0\.07\]:hover,
+  .hover\:bg-white\/\[0\.08\]:hover,
+  .hover\:bg-white\/\[0\.1\]:hover,
+  .hover\:bg-white\/10:hover,
+  .hover\:bg-white\/\[0\.12\]:hover,
+  .hover\:bg-white\/\[0\.15\]:hover,
+  .hover\:bg-white\/15:hover
+) {
+  background-color: rgba(24, 48, 28, 0.11);
+}
+
+/* Subtle inline code / diff / command wells inside cards */
+html[data-theme="eyecare"] :is(.bg-black\/25, .bg-black\/30, .bg-black\/35) {
+  background-color: rgba(24, 48, 28, 0.075);
+}
+html[data-theme="eyecare"] .hover\:bg-black\/40:hover {
+  background-color: rgba(24, 48, 28, 0.13);
+}
+
+/* Soften dark-mode heavy black drop shadows for airy light-mode elevation */
+html[data-theme="eyecare"] :is(
+  .shadow-black\/35,
+  .shadow-black\/40,
+  .shadow-black\/50,
+  .shadow-black\/60,
+  .shadow-black\/70,
+  .shadow-black\/80
+) {
+  --tw-shadow-color: rgba(20, 40, 22, 0.16);
+}
+html[data-theme="eyecare"] .shadow-\[0_16px_48px_rgba\(0\,0\,0\,0\.75\)\] {
+  box-shadow: 0 14px 36px rgba(20, 40, 22, 0.16), 0 2px 8px rgba(20, 40, 22, 0.08);
+}
+
+/* Pure white text & primary CTA button hover */
+html[data-theme="eyecare"] .text-white,
+html[data-theme="eyecare"] .hover\:text-white:hover {
+  color: #142016;
+}
+html[data-theme="eyecare"] .bg-zinc-100.hover\:bg-white:hover {
+  background-color: #263929;
+}
+
+/* Preserve crisp dark surfaces & light ink for code blocks, tables/diffs, xterm terminals, and lightbox */
+html[data-theme="eyecare"] :is(
+  pre,
+  .xterm,
+  [role="dialog"].bg-black\/92,
+  [data-testid="mermaid-diagram"],
+  .bg-\[\#0e0e13\],
+  .bg-\[\#070709\]
+) {
+  --color-zinc-50: #fafafa;
+  --color-zinc-100: #f4f4f5;
+  --color-zinc-200: #e4e4e7;
+  --color-zinc-300: #d4d4d8;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-500: #71717a;
+  --color-zinc-600: #52525b;
+  --color-zinc-700: #3f3f46;
+  --color-zinc-800: #27272a;
+  --color-zinc-900: #18181b;
+  --color-zinc-950: #09090b;
+  --color-emerald-50: #ecfdf5;
+  --color-emerald-100: #d1fae5;
+  --color-emerald-200: #a7f3d0;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-emerald-500: #10b981;
+  --color-amber-50: #fffbeb;
+  --color-amber-100: #fef3c7;
+  --color-amber-200: #fde68a;
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-sky-50: #f0f9ff;
+  --color-sky-100: #e0f2fe;
+  --color-sky-200: #bae6fd;
+  --color-sky-300: #7dd3fc;
+  --color-sky-400: #38bdf8;
+  --color-rose-50: #fff1f2;
+  --color-rose-100: #ffe4e6;
+  --color-rose-200: #fecdd3;
+  --color-rose-300: #fda4af;
+  --color-rose-400: #fb7185;
+  --color-violet-50: #f5f3ff;
+  --color-violet-100: #ede9fe;
+  --color-violet-200: #ddd6fe;
+  --color-violet-300: #c4b5fd;
+  --color-violet-400: #a78bfa;
+  --color-cyan-50: #ecfeff;
+  --color-cyan-100: #cffafe;
+  --color-cyan-200: #a5f3fc;
+  --color-cyan-300: #67e8f9;
+  --color-cyan-400: #22d3ee;
+}
+html[data-theme="eyecare"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\], pre.bg-black\/35) {
+  background-color: #17201a;
+  color: #e6eee5;
+}
+html[data-theme="eyecare"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\], [role="dialog"].bg-black\/92) :is(.text-white, .hover\:text-white:hover) {
+  color: #ffffff;
+}
+html[data-theme="eyecare"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\], [role="dialog"].bg-black\/92) :is(
+  .border-white\/\[0\.06\],
+  .border-white\/\[0\.07\],
+  .border-white\/\[0\.08\],
+  .border-white\/10,
+  .border-white\/15
+) {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+html[data-theme="eyecare"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\], [role="dialog"].bg-black\/92) :is(
+  .bg-white\/\[0\.03\],
+  .bg-white\/\[0\.04\],
+  .bg-white\/\[0\.05\],
+  .bg-white\/\[0\.06\],
+  .bg-white\/10
+) {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+html[data-theme="eyecare"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\], [role="dialog"].bg-black\/92) :is(
+  .hover\:bg-white\/10:hover,
+  .hover\:bg-white\/15:hover
+) {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+/* --------------------------------------------------------------------------
+ * Warm Night Eye-Care Theme ("warm-dark" — low-blue-light dark palette)
+ * Uses warm obsidian surfaces and softened amber-tinted neutrals for night reading.
+ * -------------------------------------------------------------------------- */
+html[data-theme="warm-dark"] {
+  color-scheme: dark;
+  --color-zinc-50: #f7f1e7;
+  --color-zinc-100: #eee5d6;
+  --color-zinc-200: #ded2bf;
+  --color-zinc-300: #c4b7a3;
+  --color-zinc-400: #9d907c;
+  --color-zinc-500: #7f7361;
+  --color-zinc-600: #665b4c;
+  --color-zinc-700: #463e33;
+  --color-zinc-800: #302a22;
+  --color-zinc-900: #221e19;
+  --color-zinc-950: #151310;
+}
+
+html[data-theme="warm-dark"],
+html[data-theme="warm-dark"] body,
+html[data-theme="warm-dark"] #root {
+  background-color: #151310;
+  color: #eee5d6;
+}
+
+html[data-theme="warm-dark"] .surface-card {
+  background-color: #1f1b16;
+  border-color: rgba(255, 238, 210, 0.09);
+}
+
+html[data-theme="warm-dark"] .surface-glass {
+  background-color: rgba(31, 27, 22, 0.90);
+}
+
+html[data-theme="warm-dark"] .ios-glass-header {
+  background-color: rgba(21, 19, 16, 0.92);
+}
+
+html[data-theme="warm-dark"] .xterm-viewport {
+  background-color: #151310 !important;
+}
+
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#09090b\],
+  .bg-\[\#0b0b0e\],
+  .bg-\[\#0c0c10\],
+  .bg-\[\#0d0d10\],
+  .bg-\[\#0d0d11\],
+  .bg-\[\#0d0d12\],
+  .bg-\[\#0e0e12\]
+) {
+  background-color: #151310;
+}
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#09090b\]\/95,
+  .bg-\[\#0d0d11\]\/95,
+  .bg-\[\#0e1016\]\/95
+) {
+  background-color: rgba(21, 19, 16, 0.95);
+}
+
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#101218\],
+  .bg-\[\#111114\],
+  .bg-\[\#111115\],
+  .bg-\[\#111116\],
+  .bg-\[\#121110\],
+  .bg-\[\#121216\],
+  .bg-\[\#121217\],
+  .bg-\[\#131318\],
+  .bg-\[\#16161b\]
+) {
+  background-color: #1f1b16;
+}
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#101014\]\/90,
+  .bg-\[\#121216\]\/90,
+  .bg-\[\#121217\]\/90,
+  .bg-\[\#121218\]\/98
+) {
+  background-color: rgba(31, 27, 22, 0.95);
+}
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#111114\]\/80,
+  .bg-\[\#111114\]\/60
+) {
+  background-color: rgba(31, 27, 22, 0.80);
+}
+
+html[data-theme="warm-dark"] :is(
+  .bg-\[\#141418\],
+  .bg-\[\#141419\],
+  .bg-\[\#14141a\],
+  .bg-\[\#151821\],
+  .bg-\[\#171820\],
+  .bg-\[\#222228\]
+) {
+  background-color: #29241d;
+}
+html[data-theme="warm-dark"] :is(.bg-\[\#0e0e13\], .bg-\[\#070709\]) {
+  background-color: #191612;
+}
+
+html[data-theme="warm-dark"] :is(
+  .hover\:bg-\[\#131319\]:hover,
+  .hover\:bg-\[\#14141a\]:hover,
+  .hover\:bg-\[\#15151a\]:hover,
+  .hover\:bg-\[\#16161c\]:hover,
+  .hover\:bg-\[\#16161d\]:hover,
+  .hover\:bg-\[\#18181f\]:hover
+) {
+  background-color: #27221b;
+}
+html[data-theme="warm-dark"] :is(
+  .hover\:bg-\[\#1c1c22\]:hover,
+  .hover\:bg-\[\#1e1e25\]:hover,
+  .hover\:bg-\[\#1f202a\]:hover
+) {
+  background-color: #342d24;
+}
+
+html[data-theme="warm-dark"] :is(
+  .border-white\/\[0\.06\],
+  .border-white\/\[0\.07\],
+  .border-white\/\[0\.08\],
+  .border-white\/\[0\.09\],
+  .border-white\/\[0\.1\],
+  .border-white\/10
+) {
+  border-color: rgba(255, 238, 210, 0.09);
+}
+html[data-theme="warm-dark"] :is(
+  .border-white\/\[0\.11\],
+  .border-white\/12,
+  .border-white\/15,
+  .border-white\/20,
+  .border-white\/25
+) {
+  border-color: rgba(255, 238, 210, 0.14);
+}
+

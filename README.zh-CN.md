@@ -95,8 +95,9 @@ npx herdr-mobile@latest --tunnel
 ### 🗂️ 专为同时管理 10+ 并发会话设计
 - **默认按最近消息排序（Recent-First）**：依据每个会话**最后一条真实消息时间**置顶排序，附带相对时间（`1m ago`、`2h ago`），并固定提供 `Recent` / `Grouped` 一键切换。
 - **双层筛选**：顶部 **Workspace 工作区标签**（带实时 `blocked` / `working` 状态红黄点）+ 鲜明状态筛选（`All`、`Needs Input`、`Active`、`Done`、`Archived`）。
+- **护眼主题切换**：一键切换 **Dark（默认深色）**、**Eye Care（柔和豆沙绿护眼，代码块和终端保持深色高对比）** 和 **Warm（低蓝光暖夜护眼）**，保存在本浏览器。
 - **长按 / 右键快捷操作单**：
-  - **归档 / 恢复（Archive / Restore）**：只隐藏不杀终端，附带 4 秒撤销 Toast；若已归档的 Agent 变为 `blocked` 等你审批会自动恢复提醒。
+  - **归档 / 恢复（Archive / Restore）**：只隐藏不杀终端，附带 4 秒撤销 Toast；若已归档的 Agent 变为 `blocked` 等你审批会自动恢复提醒。若归档时已处于 `blocked`，即使桥接服务重启也会保持归档，直到服务检测到它退出并再次进入 `blocked`。
   - **重命名（Rename）**：直接调用 Herdr 原生 `tab.rename` / `pane.rename` 实时同步。
   - **桌面聚焦（Focus on Desktop）** 与 **二次确认关闭**。
 
@@ -218,7 +219,7 @@ npm run start:tunnel
 **本地持久化状态目录**（全部存在本机 `~/.herdr-web/`）：
 - `tunnel.json` — 持久化 DevTunnel ID 与已就绪端口
 - `push.json` — 自动生成的 VAPID 密钥与各设备推送偏好
-- `archived.json` — 按机器保存的已归档会话 ID
+- `archived.json` — 按机器保存的已归档会话 ID 及其中已处于 `blocked` 状态的会话 ID
 
 </details>
 

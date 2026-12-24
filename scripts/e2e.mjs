@@ -2455,6 +2455,20 @@ async function runSuite6(browser) {
 
     // Check Copilot (events.jsonl with memory skip + tool pill)
     await back.click();
+
+    // Verify Eye-Care theme switching + meta theme-color + no mobile overflow
+    await page.getByRole('button', { name: /Switch theme/ }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'eyecare');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('meta[name="theme-color"]')?.getAttribute('content')),
+      '#dce8c6',
+    );
+    await assertNoHorizontalOverflow(page, MOBILE_VIEWPORT.width);
+    await page.getByRole('button', { name: /Switch theme/ }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'warm-dark');
+    await page.getByRole('button', { name: /Switch theme/ }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme ?? 'dark'), 'dark');
+
     await page.locator('aside [role="button"]', { hasText: 'Copilot Task' }).click();
     await main.locator('.md-content strong', { hasText: 'Copilot' }).waitFor({ state: 'visible' });
     await main.locator('span', { hasText: /^Copilot$/ }).waitFor({ state: 'visible' });
