@@ -45,12 +45,12 @@ import {
   type PushSubscriptionInput,
 } from './push-manager.js';
 import {
-  isCodexSessionPickerScreen,
-  isFreshCodexScreen,
-  isFreshOpenCodeScreen,
-  isFreshPiScreen,
-  isPiAgentName,
+  findTranscriptAdapterForPane,
+  isFreshPaneScreen,
+  isPaneSessionPickerScreen,
   normalizeFsPath,
+  paneAgentName,
+  paneNeedsVisibleText,
   readPaneTranscript,
   readRemotePaneTranscript,
   type ChatTranscript,
@@ -205,7 +205,7 @@ interface MachineRuntimeState {
   previewRefreshPromise: Promise<Record<string, string>> | null;
   snapshotDebounceTimer: NodeJS.Timeout | null;
   /** Last chat resolved per live Codex pane, kept while a /resume or /fork picker hides it. */
-  codexPaneChats: Map<string, { identity: string; chat: ChatTranscript }>;
+  overlayPaneChats: Map<string, { identity: string; chat: ChatTranscript }>;
 }
 
 interface PanePollState {
@@ -360,27 +360,11 @@ function extractPreviewLine(text: string): string {
   return '';
 }
 
-function paneAgentName(pane: HerdrPane): string {
-  return (
-    (typeof pane.agent_session?.agent === 'string' && pane.agent_session.agent) ||
-    (typeof pane.agent === 'string' && pane.agent) ||
-    (typeof pane.display_agent === 'string' && pane.display_agent) ||
-    ''
-  )
-    .trim()
-    .toLowerCase();
-}
-
-function codexPaneAgentName(pane: HerdrPane): string | null {
-  const agentName = paneAgentName(pane);
-  return agentName.includes('codex') ? agentName : null;
-}
-
 // Anything that changes when the pane hosts a different terminal/agent/session invalidates
-// a remembered Codex chat.
-function codexPaneIdentity(pane: HerdrPane, agentName: string): string {
+// a remembered pane chat across transient session-picker overlays.
+function paneChatIdentity(pane: HerdrPane, adapterId: string): string {
   return JSON.stringify([
-    agentName,
+    adapterId,
     pane.pid ?? null,
     typeof pane.terminal_id === 'string' || typeof pane.terminal_id === 'number'
       ? pane.terminal_id
@@ -391,48 +375,14 @@ function codexPaneIdentity(pane: HerdrPane, agentName: string): string {
 }
 
 /**
- * Terminal fallback preview; Codex picker rows (other sessions) and a new session's start screen
- * (Codex, OpenCode, Pi: logo, tips, key hints) never are.
+ * Terminal fallback preview; session-picker rows (other sessions) and a new session's start screen
+ * (logo, tips, key hints) are never shown as chat previews.
  */
 function fallbackPreviewLine(pane: HerdrPane | undefined, text: string): string {
-  if (
-    pane &&
-    codexPaneAgentName(pane) &&
-    (isCodexSessionPickerScreen(text) || isFreshCodexScreen(text))
-  ) {
+  if (pane && (isPaneSessionPickerScreen(pane, text) || isFreshPaneScreen(pane, text))) {
     return '';
   }
-  const agentName = pane ? paneAgentName(pane) : '';
-  if (agentName.includes('opencode') && isFreshOpenCodeScreen(text)) return '';
-  if (isPiAgentName(agentName) && isFreshPiScreen(text)) return '';
   return extractPreviewLine(text);
-}
-
-function isCodexOrCopilotWithoutSession(pane: HerdrPane | undefined): boolean {
-  if (!pane) return false;
-  const agentName = paneAgentName(pane);
-  // Always include visible text for Codex, OpenCode and Pi panes so in-place `/resume` or `/new`
-  // switches (even across CWDs or when Herdr still reports the earlier agent_session) resolve
-  // accurately: a new session's start screen shows no chat, not the previous one.
-  if (agentName.includes('codex') || agentName.includes('opencode') || isPiAgentName(agentName)) {
-    return true;
-  }
-  const sessionValue =
-    typeof pane.agent_session?.value === 'string' ? pane.agent_session.value.trim() : '';
-  if (sessionValue) return false;
-  if (agentName.includes('copilot') || agentName.includes('gemini')) {
-    return true;
-  }
-  const title = (
-    (typeof pane.terminal_title_stripped === 'string' && pane.terminal_title_stripped) ||
-    (typeof pane.terminal_title === 'string' && pane.terminal_title) ||
-    ''
-  ).trim();
-  return (
-    /^[◇✦]\s*(?:Ready|Working|Thinking)\b/i.test(title) ||
-    /^π(?:\s|$|-)/.test(title) ||
-    /^opencode(?:\s|$|-)/i.test(title)
-  );
 }
 
 function isAgentPromptFallbackError(err: unknown): boolean {
@@ -752,7 +702,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         lastPreviewRefreshAt: 0,
         previewRefreshPromise: null,
         snapshotDebounceTimer: null,
-        codexPaneChats: new Map(),
+        overlayPaneChats: new Map(),
       };
       machineStates.set(machineId, state);
     }
@@ -785,10 +735,10 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     return { machine, client };
   }
 
-  // While a Codex /resume or /fork picker is open the screen only shows other sessions' titles,
-  // so keep the chat last resolved for this same live pane instead of losing it (or trusting a
-  // stale agent_session). Never infer a session from the picker itself.
-  function reconcileCodexPaneChat(
+  // While an in-place session picker (e.g. Codex /resume or /fork) is open the screen only shows
+  // other sessions' titles, so keep the chat last resolved for this same live pane instead of losing
+  // it (or trusting a stale agent_session). Never infer a session from the picker itself.
+  function reconcilePaneChatOverlay(
     machineId: string,
     pane: HerdrPane,
     visibleText: string,
@@ -796,22 +746,22 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   ): ChatTranscript | null {
     const paneId = pane.pane_id ?? pane.id;
     if (!paneId) return chat;
-    const remembered = getMachineState(machineId).codexPaneChats;
-    const agentName = codexPaneAgentName(pane);
-    if (!agentName) {
+    const remembered = getMachineState(machineId).overlayPaneChats;
+    const adapter = findTranscriptAdapterForPane(pane);
+    if (!adapter?.isSessionPickerScreen) {
       remembered.delete(paneId);
       return chat;
     }
-    const identity = codexPaneIdentity(pane, agentName);
+    const identity = paneChatIdentity(pane, adapter.id);
     let prev = remembered.get(paneId);
     if (prev && prev.identity !== identity) {
       remembered.delete(paneId);
       prev = undefined;
     }
-    if (isCodexSessionPickerScreen(visibleText)) return prev?.chat ?? chat;
+    if (adapter.isSessionPickerScreen(visibleText)) return prev?.chat ?? chat;
     // A blank read says nothing about which chat is open; neither remember nor forget.
     if (!visibleText.trim()) return chat;
-    if (isFreshCodexScreen(visibleText)) {
+    if (adapter.isFreshScreen?.(visibleText)) {
       remembered.delete(paneId);
     } else if (chat) {
       remembered.set(paneId, { identity, chat });
@@ -851,7 +801,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         ...(sharesCwdWithSameAgentPane(machine.id, pane) ? { sharedCwd: true } : {}),
       };
       const chat = await readPaneTranscript(pane, opts);
-      return visibleText === undefined ? chat : reconcileCodexPaneChat(machine.id, pane, visibleText, chat);
+      return visibleText === undefined ? chat : reconcilePaneChatOverlay(machine.id, pane, visibleText, chat);
     }
     if (machine.target && !machine.isCustomClient) {
       return readRemotePaneTranscript(machine.target, pane);
@@ -909,7 +859,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     const mState = getMachineState(machine.id);
     if (!snapshot || snapshot.panes.length === 0) {
       mState.cachedPreviews = {};
-      if (snapshot) mState.codexPaneChats.clear();
+      if (snapshot) mState.overlayPaneChats.clear();
       return mState.cachedPreviews;
     }
 
@@ -939,7 +889,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
           const paneId = pane.pane_id ?? pane.id;
           if (!paneId) continue;
           try {
-            const needsVisibleForTranscript = isCodexOrCopilotWithoutSession(pane);
+            const needsVisibleForTranscript = paneNeedsVisibleText(pane);
             if (!needsVisibleForTranscript) {
               const chatTranscript = await readTranscriptForMachine(machine, pane);
               if (chatTranscript && chatTranscript.updatedAt > 0) {
@@ -992,9 +942,9 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             delete mState.paneActivity[key];
           }
         }
-        for (const key of mState.codexPaneChats.keys()) {
+        for (const key of mState.overlayPaneChats.keys()) {
           if (!activePaneIds.has(key)) {
-            mState.codexPaneChats.delete(key);
+            mState.overlayPaneChats.delete(key);
           }
         }
       }
@@ -2944,7 +2894,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
             }
           }
           let visibleText: string | undefined;
-          if (isCodexOrCopilotWithoutSession(pane)) {
+          if (paneNeedsVisibleText(pane)) {
             try {
               visibleText = await client.readPane(paneId, {
                 source: 'visible',

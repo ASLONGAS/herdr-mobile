@@ -4378,6 +4378,112 @@ describe('Codex paginated history: item rows, line skipping, and UUIDv7 lookup',
       await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it('stitches paginated history_base segments oldest-to-newest with unique message IDs and cycle protection', async () => {
+    clearTranscriptCaches();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-codex-paginated-'));
+    const makeV7 = (iso: string, tail: string) => {
+      const hex = Date.parse(iso).toString(16).padStart(12, '0');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7abc-8def-${tail}`;
+    };
+    const rootId = makeV7('2026-10-30T07:06:49Z', '000000000001');
+    const seg2Id = makeV7('2026-12-17T10:59:03Z', '000000000002');
+    const seg3Id = makeV7('2026-12-22T06:48:26Z', '000000000003');
+    try {
+      const dir1 = path.join(root, '2026', '10', '30');
+      const dir2 = path.join(root, '2026', '12', '17');
+      const dir3 = path.join(root, '2026', '12', '22');
+      await Promise.all([dir1, dir2, dir3].map((d) => fs.promises.mkdir(d, { recursive: true })));
+
+      // Segment 1 (root rollout: ends with -<rootId>.jsonl)
+      const seg1File = path.join(dir1, `rollout-2026-10-30T15-06-49-${rootId}.jsonl`);
+      await fs.promises.writeFile(
+        seg1File,
+        [
+          line('session_meta', { id: rootId, cwd: '/work/demo', history_mode: 'paginated' }),
+          line('turn_context', { model: 'gpt-6.2-sol', effort: 'high' }),
+          userMsg('seg1 question'),
+          assistantMsg('seg1 answer'),
+        ].join('\n') + '\n',
+      );
+
+      // Segment 2 (paginated rollout: ends with _<seg2Id>.jsonl, large base_instructions before history_base)
+      const seg2File = path.join(dir2, `rollout-2026-12-17T18-59-03-${rootId}_${seg2Id}.jsonl`);
+      await fs.promises.writeFile(
+        seg2File,
+        [
+          line('session_meta', {
+            id: rootId,
+            cwd: '/work/demo',
+            base_instructions: { text: 'x'.repeat(24_000) },
+            history_mode: 'paginated',
+            history_base: { thread_id: rootId, end_ordinal_exclusive: 10 },
+          }),
+          userMsg('seg2 question'),
+          assistantMsg('seg2 answer'),
+        ].join('\n') + '\n',
+      );
+
+      // Segment 3 (newest paginated rollout: ends with _<seg3Id>.jsonl)
+      const seg3File = path.join(dir3, `rollout-2026-12-22T14-48-26-${rootId}_${seg3Id}.jsonl`);
+      await fs.promises.writeFile(
+        seg3File,
+        [
+          line('session_meta', {
+            id: rootId,
+            cwd: '/work/demo',
+            base_instructions: { text: 'y'.repeat(24_000) },
+            history_mode: 'paginated',
+            history_base: { thread_id: seg2Id, end_ordinal_exclusive: 20 },
+          }),
+          userMsg('seg3 continue'),
+          assistantMsg('seg3 latest answer'),
+        ].join('\n') + '\n',
+      );
+
+      const chat = await readCodexTranscript(seg3File, 'path', { codexSessionsDir: root });
+      assert.ok(chat);
+      assert.deepEqual(
+        chat.messages.map((m) => [m.role, m.text]),
+        [
+          ['user', 'seg1 question'],
+          ['assistant', 'seg1 answer'],
+          ['user', 'seg2 question'],
+          ['assistant', 'seg2 answer'],
+          ['user', 'seg3 continue'],
+          ['assistant', 'seg3 latest answer'],
+        ],
+      );
+      // All message IDs across stitched segments must be unique for React keys
+      assert.equal(new Set(chat.messages.map((m) => m.id)).size, chat.messages.length);
+      // Inherits settings from older segment when newest segment has no turn_context yet
+      assert.deepEqual(chat.settings, { model: 'gpt-6.2-sol', effort: 'high' });
+
+      // Incremental append to newest segment preserves stitched history
+      await fs.promises.appendFile(seg3File, `${userMsg('seg3 follow-up')}\n`);
+      const updated = await readCodexTranscript(seg3File, 'path', { codexSessionsDir: root });
+      assert.ok(updated);
+      assert.equal(updated.messages.length, 7);
+      assert.equal(updated.messages[0].text, 'seg1 question');
+      assert.equal(updated.messages.at(-1)?.text, 'seg3 follow-up');
+
+      // Cycle guard: self-referencing history_base terminates cleanly
+      const cycId = makeV7('2026-12-22T07:00:00Z', '000000000009');
+      const cycFile = path.join(dir3, `rollout-2026-12-22T15-00-00-${cycId}.jsonl`);
+      await fs.promises.writeFile(
+        cycFile,
+        [
+          line('session_meta', { id: cycId, cwd: '/work/demo', history_base: { thread_id: cycId } }),
+          userMsg('cycle msg'),
+        ].join('\n') + '\n',
+      );
+      const cycChat = await readCodexTranscript(cycFile, 'path', { codexSessionsDir: root });
+      assert.deepEqual(cycChat?.messages.map((m) => m.text), ['cycle msg']);
+    } finally {
+      clearTranscriptCaches();
+      await fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });
 
 describe('Codex new sessions never show another session’s chat', () => {
